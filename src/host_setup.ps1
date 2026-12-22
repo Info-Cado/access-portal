@@ -732,14 +732,18 @@ function Fix-Now($id) {
       Start-Service Spooler
       $feature = 'Printing-PrintToPDFServices-Features'
       $driver = 'Microsoft Print To PDF'
-      Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
+      $restart = (Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop).RestartNeeded
       # The feature can be on while the driver is gone (someone removed it).
       if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
         try { Add-PrinterDriver -Name $driver -ErrorAction Stop }
         catch {
-          Disable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
-          Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
+          $off = (Disable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop).RestartNeeded
+          $on = (Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop).RestartNeeded
+          $restart = $restart -or $off -or $on
         }
+      }
+      if ($restart -and -not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+        throw 'Restart Windows to finish installing Microsoft Print to PDF.'
       }
     }
     'policies' {

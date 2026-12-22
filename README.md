@@ -541,24 +541,36 @@ from any app and the browser gets the document as a PDF:
 
 - **Chrome, Edge and Firefox on a computer:** the print window opens by itself
   as soon as the document has arrived. Turn that off in the menu (*Printing*)
-  to get a **Print** button instead.
+  to get a **Print** button instead (the switch is hidden on phones, tablets and
+  Safari, where it would do nothing).
 - **Phones, tablets and Safari:** a **Print** button appears, because these
   browsers only print after a tap. On iPhone and iPad it opens the share sheet
   (choose *Print*); elsewhere it opens the PDF, to print from there.
 
-Several jobs wait in line and print one at a time. A job that is cancelled half
+Several jobs wait in line and are handled one at a time. The portal keeps the
+line, so after a reload or a lost connection a job is offered again with a
+**Print** button (for up to seven days). A job that is cancelled or cut off half
 way, or is larger than 200 MB, is not saved, and the browser says so. The web
 page cannot skip the browser's own print window.
+
+The printer starts on **A4**. A paper size the user picks for *Portal printer* in
+its printing preferences (A4, A5, A3, Letter or Legal) is remembered, and so is
+another default printer: if the user makes a different printer the default, the
+portal stops making its own the default. This needs the apps to run on the
+portal computer itself. Custom sizes such as 80 mm receipt rolls are not
+supported by the Windows driver.
+
+Programs that print plain text to a dot-matrix printer (a "DOS mode") are turned
+into an A4 PDF: fixed-width letters, 80 or 132 columns fitted to the page, line
+and page breaks kept, bold and underline kept, pictures left out.
 
 Each job is kept in the user's transfer folder, named after the document
 (`<document> <date time>.pdf`). The portal never deletes these files: a printed
 PDF may be the only copy the user keeps. Delete them from the `\\tsclient\P`
 drive when no longer needed.
 
-The usual paper sizes (A4, A5, Letter, Legal, A3…) come from Windows' built-in
-"Microsoft Print To PDF" driver; choose one in the app's page setup. Custom
-sizes such as 80 mm receipt rolls are not supported by that driver. If the
-driver is missing, *This computer* in the app repairs it.
+The driver is Windows' built-in "Microsoft Print To PDF". If it is missing,
+*This computer* in the app repairs it.
 
 **Full screen** sends the Windows key, Alt+Tab and other shortcuts to the
 session (Chrome and Edge); hold Esc to leave. Ctrl+Alt+Del always stays on the
