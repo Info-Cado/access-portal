@@ -65,59 +65,275 @@ fn load(pdf: &[u8]) -> Option<Document> {
     (!PACKED_OBJECTS.get() && !doc.is_encrypted()).then_some(doc)
 }
 
-/// Whether the file holds few enough things to be read in little memory. The
-/// data of streams is not counted.
-fn few_parts(pdf: &[u8]) -> bool {
-    let regular = |c: u8| !b" \t\r\n\x0c\0()<>[]{}/%".contains(&c);
-    let (mut i, mut parts, mut closed) = (0, 0usize, false);
+const BLANK: &[u8] = b" \t\r\n\x0c\0";
+
+/// Where the objects and the tables of objects begin, as found by reading a file
+/// from its start to its end.
+#[derive(Default)]
+struct Found {
+    objects: Vec<usize>,
+    tables: Vec<usize>,
+}
+
+/// Whether the PDF library can be given this file: it will read only what is
+/// counted here, and that is little enough. It goes wherever the file's table of
+/// objects sends it, also into the middle of a stream or a string, so every such
+/// place must be the start of an object counted here. A file written any other
+/// way than the usual one is refused: the two might not read it alike.
+fn bounded(pdf: &[u8]) -> bool {
+    let (Some(table), Some(found)) = (table_start(pdf), walk(pdf)) else { return false };
+    pdf.starts_with(b"%PDF-")
+        && found.tables.binary_search(&table).is_ok()
+        && table_leads_to(pdf, table, &found.objects) == Some(true)
+        && first_object_is_counted(pdf, &found.objects)
+}
+
+/// Where the end of the file says its table of objects is.
+fn table_start(pdf: &[u8]) -> Option<usize> {
+    let end = pdf.iter().rposition(|c| !BLANK.contains(c))? + 1;
+    let line_end = |text: &[u8]| {
+        let cut = if text.ends_with(b"\r\n") { 2 } else { usize::from(text.ends_with(b"\n") || text.ends_with(b"\r")) };
+        (cut > 0).then(|| text.len() - cut)
+    };
+    let text = pdf[..end].strip_suffix(b"%%EOF")?;
+    let text = &text[..line_end(text)?];
+    let digits = text.iter().rev().take_while(|c| c.is_ascii_digit()).count();
+    if !(1..=9).contains(&digits) {
+        return None;
+    }
+    let (text, number) = text.split_at(text.len() - digits);
+    text[..line_end(text)?].ends_with(b"startxref").then(|| std::str::from_utf8(number).ok()?.parse().ok())?
+}
+
+/// Reads the whole file word by word. `None` for more words than can be taken,
+/// for anything the library could read further than this does, and for a file
+/// that has been added to, is locked, or keeps its table of objects in a stream.
+/// The data of a stream is skipped, by exactly the length the library will take.
+fn walk(pdf: &[u8]) -> Option<Found> {
+    let regular = |c: u8| !BLANK.contains(&c) && !b"()<>[]{}/%".contains(&c);
+    let mut found = Found::default();
+    // The brackets that are open.
+    let mut open = Vec::new();
+    // Where the two words before this one began, if they were whole numbers.
+    let mut numbers = [None, None];
+    // The length named by the outer dictionary, and how far into naming it.
+    let (mut length, mut naming) = (None, 0);
+    let (mut after_dictionary, mut in_trailer) = (false, false);
+    let (mut i, mut parts) = (0, 0usize);
     while i < pdf.len() {
-        let c = pdf[i];
+        let (at, c) = (i, pdf[i]);
         i += 1;
+        if BLANK.contains(&c) {
+            continue;
+        }
+        if c == b'%' {
+            i += pdf[i..].iter().position(|c| matches!(c, b'\r' | b'\n')).unwrap_or(pdf.len() - i);
+            continue;
+        }
+        parts += 1;
+        if parts > MAX_PARTS {
+            return None;
+        }
+        let (mut number, mut closes_dictionary) = (None, false);
+        let outer = open == [b'<'];
         match c {
-            b' ' | b'\t' | b'\r' | b'\n' | 0x0c | 0 => continue,
-            b'%' => {
-                i += pdf[i..].iter().position(|c| matches!(c, b'\r' | b'\n')).unwrap_or(pdf.len() - i);
-                continue;
-            }
             b'(' => {
                 let mut depth = 1;
-                while i < pdf.len() && depth > 0 {
-                    match pdf[i] {
+                while depth > 0 {
+                    match *pdf.get(i)? {
                         b'\\' => i += 1,
                         b'(' => depth += 1,
                         b')' => depth -= 1,
                         _ => {}
                     }
+                    if depth > 32 {
+                        return None;
+                    }
                     i += 1;
                 }
-                closed = false;
             }
-            b'<' | b'>' if pdf.get(i) == Some(&c) => {
+            b'<' if pdf.get(i) == Some(&b'<') => {
                 i += 1;
-                closed = c == b'>';
+                if open.is_empty() {
+                    (length, naming) = (None, 0);
+                }
+                open.push(b'<');
+            }
+            b'>' if pdf.get(i) == Some(&b'>') => {
+                i += 1;
+                if open.pop() != Some(b'<') {
+                    return None;
+                }
+                closes_dictionary = open.is_empty();
+                in_trailer &= !closes_dictionary;
             }
             b'<' => {
-                i += pdf[i..].iter().position(|c| *c == b'>').map_or(pdf.len() - i, |at| at + 1);
-                closed = false;
+                i += pdf[i..].iter().position(|c| !c.is_ascii_hexdigit() && !BLANK.contains(c))?;
+                if pdf[i] != b'>' {
+                    return None;
+                }
+                i += 1;
             }
-            c if regular(c) => {
-                let start = i - 1;
+            b'[' => open.push(b'['),
+            b']' => {
+                if open.pop() != Some(b'[') {
+                    return None;
+                }
+            }
+            b'/' => {
                 while i < pdf.len() && regular(pdf[i]) {
                     i += 1;
                 }
-                if closed && &pdf[start..i] == b"stream" {
-                    i += pdf[i..].windows(9).position(|w| w == b"endstream").unwrap_or(pdf.len() - i);
+                let name = plain_name(&pdf[at + 1..i])?;
+                if in_trailer && matches!(&name[..], b"Prev" | b"XRefStm" | b"Encrypt") {
+                    return None;
                 }
-                closed = false;
+                if outer {
+                    // The name is a key, unless it is what `/Length` names.
+                    naming = if naming != 1 && name == b"Length" { 1 } else { 0 };
+                    if naming == 1 {
+                        length = None;
+                    }
+                }
             }
-            _ => closed = false,
+            c if regular(c) => {
+                while i < pdf.len() && regular(pdf[i]) {
+                    i += 1;
+                }
+                let word = &pdf[at..i];
+                if word.iter().all(u8::is_ascii_digit) {
+                    number = Some(at);
+                } else if !is_number(word) {
+                    match word {
+                        b"true" | b"false" | b"null" | b"R" | b"f" | b"n" | b"endobj" | b"endstream" | b"startxref" => {}
+                        b"obj" => {
+                            if let (true, [Some(header), Some(_)]) = (open.is_empty(), numbers) {
+                                found.objects.push(header);
+                            }
+                        }
+                        b"xref" if open.is_empty() => found.tables.push(at),
+                        b"trailer" if open.is_empty() => in_trailer = true,
+                        b"stream" if after_dictionary => i = stream_end(pdf, i, length?)?,
+                        _ => return None,
+                    }
+                }
+            }
+            _ => return None,
         }
-        parts += 1;
-        if parts > MAX_PARTS {
-            return false;
+        // Only a plain number right after `/Length`, with a key or the end of
+        // the dictionary after it, is a length: `5 0 R` is not.
+        if outer && c != b'/' {
+            match (naming, number) {
+                (1, Some(at)) => (length, naming) = (std::str::from_utf8(&pdf[at..i]).ok()?.parse::<usize>().ok(), 2),
+                _ => {
+                    if naming == 2 && !(c == b'>' && closes_dictionary) {
+                        length = None;
+                    }
+                    naming = 0;
+                }
+            }
+        }
+        numbers = [numbers[1], number];
+        after_dictionary = closes_dictionary;
+    }
+    open.is_empty().then_some(found)
+}
+
+/// Where `endstream` follows `length` bytes of data, `at` being just past `stream`.
+fn stream_end(pdf: &[u8], mut at: usize, length: usize) -> Option<usize> {
+    while matches!(pdf.get(at), Some(b' ' | b'\t')) {
+        at += 1;
+    }
+    at += match pdf.get(at..)? {
+        [b'\r', b'\n', ..] => 2,
+        [b'\r' | b'\n', ..] => 1,
+        _ => return None,
+    };
+    let mut end = at.checked_add(length)?;
+    end += match pdf.get(end..)? {
+        [b'\r', b'\n', ..] => 2,
+        [b'\r' | b'\n', ..] => 1,
+        _ => 0,
+    };
+    pdf.get(end..)?.starts_with(b"endstream").then_some(end)
+}
+
+fn is_number(word: &[u8]) -> bool {
+    let word = word.strip_prefix(b"+").or_else(|| word.strip_prefix(b"-")).unwrap_or(word);
+    word.iter().any(u8::is_ascii_digit)
+        && word.iter().all(|c| c.is_ascii_digit() || *c == b'.')
+        && word.iter().filter(|c| **c == b'.').count() <= 1
+}
+
+/// What a name spells, `#41` standing for `A`.
+fn plain_name(written: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = written.split(|c| *c == b'#');
+    let mut name = parts.next()?.to_vec();
+    for part in parts {
+        let code = std::str::from_utf8(part.get(..2)?).ok()?;
+        if !code.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        name.push(u8::from_str_radix(code, 16).ok()?);
+        name.extend_from_slice(&part[2..]);
+    }
+    Some(name)
+}
+
+/// Whether every entry the table says is in use leads to an object that was
+/// counted, and no two to the same one, which would be read once for each. The
+/// table at `table` is read in the one exact form: `None` for any other.
+fn table_leads_to(pdf: &[u8], table: usize, objects: &[usize]) -> Option<bool> {
+    fn line_end(text: &[u8]) -> Option<&[u8]> {
+        let text = text.strip_prefix(b" ").unwrap_or(text);
+        text.strip_prefix(b"\r\n").or_else(|| text.strip_prefix(b"\n")).or_else(|| text.strip_prefix(b"\r"))
+    }
+    fn number(text: &[u8]) -> Option<(usize, &[u8])> {
+        let digits = text.iter().take_while(|c| c.is_ascii_digit()).count();
+        Some((std::str::from_utf8(&text[..digits]).ok()?.parse().ok()?, &text[digits..]))
+    }
+    // Windows points at the line end just before an object.
+    let object_at = |at: usize| (at..=at + 2).find(|header| objects.binary_search(header).is_ok() && pdf.get(at..*header).is_some_and(|between| between.iter().all(|c| BLANK.contains(c))));
+    let mut led_to = BTreeSet::new();
+    let mut rest = line_end(pdf.get(table..)?.strip_prefix(b"xref")?)?;
+    while !rest.starts_with(b"trailer") {
+        let (first, after) = number(rest)?;
+        let (count, after) = number(after.strip_prefix(b" ")?)?;
+        if first > MAX_PARTS || count > MAX_PARTS {
+            return None;
+        }
+        rest = line_end(after)?;
+        for _ in 0..count {
+            let entry = rest.get(..20)?;
+            let digits = entry[..10].iter().chain(&entry[11..16]).all(u8::is_ascii_digit);
+            if !digits || entry[10] != b' ' || entry[16] != b' ' || !matches!(&entry[18..], b" \r" | b" \n" | b"\r\n") {
+                return None;
+            }
+            match entry[17] {
+                b'n' if !object_at(number(entry)?.0).is_some_and(|header| led_to.insert(header)) => return Some(false),
+                b'n' | b'f' => {}
+                _ => return None,
+            }
+            rest = &rest[20..];
         }
     }
-    true
+    Some(true)
+}
+
+/// The library also reads the first thing near the start of a file that looks
+/// like the start of an object, whether or not the table names it.
+fn first_object_is_counted(pdf: &[u8], objects: &[usize]) -> bool {
+    let blank = |c: &u8| b" \t\r\n".contains(c);
+    // Past one or more of what `is` takes.
+    fn past(text: &[u8], is: impl Fn(&u8) -> bool) -> Option<&[u8]> {
+        let count = text.iter().take_while(|c| is(c)).count();
+        (count > 0).then(|| &text[count..])
+    }
+    let header = |text: &[u8]| {
+        let text = past(past(text, u8::is_ascii_digit)?, blank)?;
+        past(past(text, u8::is_ascii_digit)?, blank)?.starts_with(b"obj").then_some(())
+    };
+    (1..pdf.len().min(1024)).all(|at| !blank(&pdf[at - 1]) || header(&pdf[at..]).is_none() || objects.binary_search(&at).is_ok())
 }
 
 /// An entry of a page, which it may take from the pages above it.
@@ -194,7 +410,7 @@ fn drawing(doc: &Document, page: ObjectId) -> Option<Vec<u8>> {
 fn fit(pdf: &[u8], reserve: &mut dyn FnMut(usize) -> bool) -> Option<Vec<u8>> {
     let deadline = Instant::now() + MAX_TIME;
     // The document read in, and the copy written out.
-    if !few_parts(pdf) || !reserve(pdf.len() * 3) {
+    if !bounded(pdf) || !reserve(pdf.len() * 3) {
         return None;
     }
     let mut doc = load(pdf)?;
@@ -726,6 +942,8 @@ pub mod tests {
         }.into());
         let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
         doc.trailer.set("Root", root);
+        // As Windows does it: a plain table of objects, not one in a stream.
+        doc.reference_table.cross_reference_type = lopdf::xref::XrefType::CrossReferenceTable;
         let mut out = Vec::new();
         doc.save_to(&mut out).unwrap();
         out
@@ -864,6 +1082,70 @@ pub mod tests {
         for marks in [format!("{grey}\n{TO_THE_EDGES}"), "0 g 0 0 794 1123 re f 1 g BT /F1 16 Tf 1 0 0 -1 1 14 Tm <00240025> Tj ET".to_owned()] {
             assert!(fitted(&page(&marks)).is_some(), "{marks}");
         }
+    }
+
+    /// A page that would be fitted, with `written` added ahead of its table of
+    /// objects, and the table naming what begins at `999 0 obj` in it.
+    fn with_object(written: &str) -> Vec<u8> {
+        let pdf = page(TO_THE_EDGES);
+        let table = pdf.windows(6).rposition(|w| w == b"\nxref\n").unwrap() + 1;
+        let trailer = pdf.windows(7).rposition(|w| w == b"trailer").unwrap();
+        let at = table + written.find("999 0 obj").unwrap();
+        let mut out = [&pdf[..table], written.as_bytes()].concat();
+        let start = out.len();
+        out.extend_from_slice(&pdf[table..trailer]);
+        out.extend(format!("999 1\n{at:010} 00000 n \n").bytes());
+        out.extend_from_slice(&pdf[trailer..pdf.windows(9).rposition(|w| w == b"startxref").unwrap()]);
+        out.extend(format!("startxref\n{start}\n%%EOF\n").bytes());
+        out
+    }
+
+    fn replaced(pdf: &[u8], old: &str, new: &str) -> Vec<u8> {
+        let at = pdf.windows(old.len()).rposition(|w| w == old.as_bytes()).expect(old);
+        [&pdf[..at], new.as_bytes(), &pdf[at + old.len()..]].concat()
+    }
+
+    #[test]
+    fn the_library_is_not_sent_to_what_was_not_counted() {
+        const OBJECT: &str = "999 0 obj [ [] [] ] endobj\n";
+        let honest = with_object(OBJECT);
+        assert!(bounded(&honest) && fitted(&honest).is_some(), "the harness itself");
+        let at = honest.windows(9).position(|w| w == b"999 0 obj").unwrap();
+        assert!(bounded(&replaced(&honest, &format!("{at:010}"), &format!("{:010}", at - 1))), "as Windows points");
+        let data = |length: usize| with_object(&format!("998 0 obj\n<</Length {length}>>\nstream\n{OBJECT}\nendstream\nendobj\n"));
+        let mut refused = vec![
+            ("in a stream", data(OBJECT.len())),
+            ("in a string", with_object(&format!("998 0 obj ({OBJECT}) endobj\n"))),
+            ("in a hex string", with_object(&format!("998 0 obj <{OBJECT}> endobj\n"))),
+            ("in a comment", with_object(&format!("% {OBJECT}"))),
+            ("length too short", data(OBJECT.len() - 9)),
+            ("length too long", data(OBJECT.len() + 9)),
+            ("length elsewhere", replaced(&data(OBJECT.len()), &format!("/Length {}", OBJECT.len()), "/Length 3 0 R")),
+            ("words run together", with_object("999 0 obj [ truetruenullnull ] endobj\n")),
+            ("numbers run together", with_object("999 0 obj [ 1-1-1-1 ] endobj\n")),
+            ("added to", replaced(&honest, "trailer\n<<", "trailer\n<</Prev 9")),
+            ("added to, spelled oddly", replaced(&honest, "trailer\n<<", "trailer\n<</Pr#65v 9")),
+            ("a second kind of table", replaced(&honest, "trailer\n<<", "trailer\n<</XRefStm 9")),
+            ("locked", replaced(&honest, "trailer\n<<", "trailer\n<</Encrypt 1 0 R")),
+            ("two entries for one object", replaced(&honest, " 00000 n \n", &format!(" 00000 n \n1000 1\n{:010} 00000 n \n", honest.windows(9).position(|w| w == b"999 0 obj").unwrap()))),
+            ("an entry well ahead of its object", {
+                let pdf = with_object("          999 0 obj [] endobj\n");
+                let at = pdf.windows(9).position(|w| w == b"999 0 obj").unwrap();
+                replaced(&pdf, &format!("{at:010}"), &format!("{:010}", at - 8))
+            }),
+            ("an entry between objects", replaced(&honest, " 00000 n \n", " 00000 n \n1000 1\n0000000007 00000 n \n")),
+        ];
+        let table = honest.windows(6).rposition(|w| w == b"\nxref\n").unwrap() + 1;
+        for off in [table - 1, table + 1, 9] {
+            refused.push(("the end points elsewhere", replaced(&honest, &format!("startxref\n{table}"), &format!("startxref\n{off}"))));
+        }
+        for (what, pdf) in refused {
+            assert!(!bounded(&pdf), "{what}");
+            assert_eq!(fitted(&pdf), None, "{what}");
+        }
+        // The first object near the start is read without being in the table.
+        assert!(!first_object_is_counted(b"%PDF-1.7\n(\n1 0 obj [", &[]));
+        assert!(first_object_is_counted(b"%PDF-1.7\n1 0 obj [", &[9]));
     }
 
     /// `count` pages, each drawing `commands` after `page`'s own.
