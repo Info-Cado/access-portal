@@ -363,9 +363,10 @@ pub struct Tiles {
     cache: TileCache,
     /// True once at least one frame has been sent (shadow matches the browser).
     initialized: bool,
-    /// Tiles sent as JPEG in the last batch (high-color non-copyable motion,
-    /// candidates for the H.264 motion-hybrid layer).
-    last_lossy_rects: Vec<InclusiveRectangle>,
+    /// Tiles sent as JPEG in the last batch (`(rect, wire_bytes)`), so the
+    /// motion hybrid knows both which blocks are photographic and how long
+    /// their bytes take on the current link.
+    last_lossy_rects: Vec<(InclusiveRectangle, usize)>,
     /// Persistent worker thread pool (lazily created on first multi-tile wave).
     pool: Option<PackPool>,
     /// Accumulated per-stage CPU timings for diagnostics.
@@ -447,10 +448,10 @@ impl Tiles {
         self.slow_link = on;
     }
 
-    /// Tile rectangles encoded as JPEG in the most recent batch, so the motion
-    /// hybrid only activates on genuine high-color non-copyable motion (video,
-    /// photo animation) rather than crisp UI text or dragged dialogs.
-    pub fn take_lossy_rects(&mut self) -> Vec<InclusiveRectangle> {
+    /// Tile rectangles and byte sizes encoded as JPEG in the most recent batch,
+    /// so the motion hybrid activates on genuine high-color non-copyable motion
+    /// (video, photo animation) based on change cadence and link transmit cost.
+    pub fn take_lossy_rects(&mut self) -> Vec<(InclusiveRectangle, usize)> {
         std::mem::take(&mut self.last_lossy_rects)
     }
 
@@ -763,12 +764,15 @@ impl Tiles {
             for (job, item) in jobs.iter().zip(packed.into_iter()) {
                 if let Some(PackResult { packed: Packed::Encoded { fmt, data, hash }, .. }) = item {
                     if fmt == FMT_JPEG {
-                        self.last_lossy_rects.push(InclusiveRectangle {
-                            left: job.x as u16,
-                            top: job.y as u16,
-                            right: (job.x + job.w).saturating_sub(1) as u16,
-                            bottom: (job.y + job.h).saturating_sub(1) as u16,
-                        });
+                        self.last_lossy_rects.push((
+                            InclusiveRectangle {
+                                left: job.x as u16,
+                                top: job.y as u16,
+                                right: (job.x + job.w).saturating_sub(1) as u16,
+                                bottom: (job.y + job.h).saturating_sub(1) as u16,
+                            },
+                            data.len(),
+                        ));
                     }
                     self.note_sent(job.idx, fmt, job.lossless_only || job.full_tile);
                     self.emit_encoded(&mut out, job.x, job.y, fmt, &data, hash);

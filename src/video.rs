@@ -15,6 +15,7 @@
 //!   block (re)starts video, so a stale packet from a previous run is ignored.
 //! Start/stop of a block are JSON text messages (`vstart` / `vstop`).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -26,15 +27,24 @@ use openh264::OpenH264API;
 /// size (256) so video blocks align to the tile grid and the two never straddle.
 const BLOCK_W: usize = 512;
 const BLOCK_H: usize = 512;
-/// Activity needed before a block switches to video, and the ceiling it climbs to.
-/// A single change adds `STEP_UP`; a quiet cycle subtracts one. So a block needs
-/// sustained motion (a few busy cycles) to become video, and several quiet cycles
-/// to leave it — which stops it flapping on and off.
-const ENTER: u8 = 9;
-const STEP_UP: u8 = 3;
-const CAP: u8 = 15;
-/// Per-block H.264 bitrate ceiling.
+/// How long a block stays eligible as a photographic motion candidate after
+/// emitting a JPEG tile.
+const LOSSY_MEMORY: Duration = Duration::from_secs(2);
+/// Deduplicate strip-level host updates belonging to the same Windows frame.
+const CHANGE_DEDUP: Duration = Duration::from_millis(15);
+/// Sliding window for slow-link motion detection.
+const SLOW_WINDOW: Duration = Duration::from_millis(1200);
+/// Sliding window for fast/normal-link motion detection.
+const FAST_WINDOW: Duration = Duration::from_millis(600);
+/// Tile transmit time (seconds) on the measured link above which even 2 changes
+/// in `SLOW_WINDOW` justify switching the block to H.264.
+const SLOW_WIRE_SECS: f64 = 0.035;
+/// Wall-clock stillness before tearing down an active video block and repainting
+/// crisp lossless tiles.
+const STOP_IDLE: Duration = Duration::from_millis(400);
+/// Per-block H.264 bitrate ceiling (and floor on slow mobile links).
 const BITRATE_BPS: u32 = 2_000_000;
+const MIN_BITRATE_BPS: u32 = 350_000;
 /// Fastest video cadence (~50 fps).
 const MIN_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -54,7 +64,10 @@ struct Block {
     y: usize,
     w: usize, // even, may be 0 at a ragged edge (then never video)
     h: usize, // even
-    activity: u8,
+    last_lossy_at: Option<Instant>,
+    recent_tile_bytes: usize,
+    change_times: VecDeque<Instant>,
+    last_dirty_at: Option<Instant>,
     dirty: bool,
     video: bool,
     seq: u32,
@@ -70,6 +83,50 @@ impl Block {
             right: (self.x + self.w).saturating_sub(1) as u16,
             bottom: (self.y + self.h).saturating_sub(1) as u16,
         }
+    }
+
+    fn record_change(&mut self, now: Instant) {
+        if self.change_times.back().is_some_and(|&t| now.saturating_duration_since(t) < CHANGE_DEDUP) {
+            return;
+        }
+        self.change_times.push_back(now);
+        while self.change_times.len() > 32 {
+            self.change_times.pop_front();
+        }
+    }
+
+    fn should_promote(&mut self, now: Instant, link_rate_bps: Option<f64>) -> bool {
+        if self.w < 16 || self.h < 16 {
+            return false;
+        }
+        if !self.last_lossy_at.is_some_and(|t| now.saturating_duration_since(t) < LOSSY_MEMORY) {
+            self.change_times.clear();
+            self.recent_tile_bytes = 0;
+            return false;
+        }
+        while self.change_times.front().is_some_and(|&t| now.saturating_duration_since(t) > SLOW_WINDOW) {
+            self.change_times.pop_front();
+        }
+        let fast_count = self
+            .change_times
+            .iter()
+            .filter(|&&t| now.saturating_duration_since(t) <= FAST_WINDOW)
+            .count();
+        if fast_count >= 4 {
+            return true;
+        }
+        let slow_count = self.change_times.len();
+        if slow_count >= 2 {
+            if let Some(rate) = link_rate_bps.filter(|&r| r > 0.0) {
+                let wire_secs = self.recent_tile_bytes as f64 / rate;
+                if wire_secs >= SLOW_WIRE_SECS {
+                    return true;
+                }
+            } else if slow_count >= 3 && self.recent_tile_bytes >= 12_000 {
+                return true;
+            }
+        }
+        false
     }
 }
 
@@ -92,14 +149,33 @@ impl Video {
                 // Clamp to the framebuffer and to even dimensions (YUV 4:2:0).
                 let w = (width.min(x + BLOCK_W) - x) & !1;
                 let h = (height.min(y + BLOCK_H) - y) & !1;
-                blocks.push(Block { x, y, w, h, activity: 0, dirty: false, video: false, seq: 0, gen: 0, encoder: None });
+                blocks.push(Block {
+                    x,
+                    y,
+                    w,
+                    h,
+                    last_lossy_at: None,
+                    recent_tile_bytes: 0,
+                    change_times: VecDeque::new(),
+                    last_dirty_at: None,
+                    dirty: false,
+                    video: false,
+                    seq: 0,
+                    gen: 0,
+                    encoder: None,
+                });
             }
         }
         Self { enabled, blocks, last_encode: Instant::now() - MIN_INTERVAL }
     }
 
-    /// Note that the host drew somewhere inside `rect`.
-    pub fn mark(&mut self, rect: &InclusiveRectangle) {
+    /// Record a JPEG-encoded high-color tile inside `rect` along with its wire
+    /// byte size, marking overlapping blocks as photographic motion candidates.
+    pub fn mark_lossy(&mut self, rect: &InclusiveRectangle, tile_bytes: usize) {
+        self.mark_lossy_at(rect, tile_bytes, Instant::now());
+    }
+
+    fn mark_lossy_at(&mut self, rect: &InclusiveRectangle, tile_bytes: usize, now: Instant) {
         if !self.enabled {
             return;
         }
@@ -110,7 +186,39 @@ impl Video {
                 && usize::from(rect.bottom) >= b.y
                 && b.w > 0;
             if overlaps {
+                b.last_lossy_at = Some(now);
+                b.recent_tile_bytes = b.recent_tile_bytes.max(tile_bytes);
+                b.record_change(now);
                 b.dirty = true;
+                b.last_dirty_at = Some(now);
+            }
+        }
+    }
+
+    /// Note a raw host `GraphicsUpdate` inside `rect`. Keeps active video blocks
+    /// fed AND lets photographic candidates track real host frame cadence even
+    /// while a slow link holds back tile batches.
+    pub fn mark_host_update(&mut self, rect: &InclusiveRectangle) {
+        self.mark_host_update_at(rect, Instant::now());
+    }
+
+    fn mark_host_update_at(&mut self, rect: &InclusiveRectangle, now: Instant) {
+        if !self.enabled {
+            return;
+        }
+        for b in &mut self.blocks {
+            let overlaps = usize::from(rect.left) < b.x + b.w
+                && usize::from(rect.right) >= b.x
+                && usize::from(rect.top) < b.y + b.h
+                && usize::from(rect.bottom) >= b.y
+                && b.w > 0;
+            if overlaps {
+                if b.video {
+                    b.dirty = true;
+                    b.last_dirty_at = Some(now);
+                } else if b.last_lossy_at.is_some_and(|t| now.saturating_duration_since(t) < LOSSY_MEMORY) {
+                    b.record_change(now);
+                }
             }
         }
     }
@@ -121,33 +229,42 @@ impl Video {
     }
 
     /// Update motion state and produce encoder output. Runs at most every
-    /// `MIN_INTERVAL`; between runs, `mark` keeps accumulating.
-    pub fn step(&mut self, data: &[u8], stride: usize, bpp: usize) -> Vec<VideoEvent> {
-        if !self.enabled || self.last_encode.elapsed() < MIN_INTERVAL {
+    /// `MIN_INTERVAL`; between runs, `mark_*` keeps accumulating.
+    /// `link_rate_bps` is the measured link speed in bytes/second, if known.
+    pub fn step(&mut self, data: &[u8], stride: usize, bpp: usize, link_rate_bps: Option<f64>) -> Vec<VideoEvent> {
+        self.step_at(data, stride, bpp, link_rate_bps, Instant::now())
+    }
+
+    fn step_at(
+        &mut self,
+        data: &[u8],
+        stride: usize,
+        bpp: usize,
+        link_rate_bps: Option<f64>,
+        now: Instant,
+    ) -> Vec<VideoEvent> {
+        if !self.enabled || now.saturating_duration_since(self.last_encode) < MIN_INTERVAL {
             return Vec::new();
         }
-        self.last_encode = Instant::now();
+        self.last_encode = now;
 
+        let target_bps = link_rate_bps
+            .filter(|&r| r > 0.0)
+            .map_or(BITRATE_BPS, |r| ((r * 8.0 * 0.65) as u32).clamp(MIN_BITRATE_BPS, BITRATE_BPS));
         let mut events = Vec::new();
 
         for (i, b) in self.blocks.iter_mut().enumerate() {
             let block = i as u8;
-            b.activity = if b.dirty {
-                (b.activity + STEP_UP).min(CAP)
-            } else {
-                b.activity.saturating_sub(1)
-            };
-
             if !b.video {
-                // Quiet, or a block too small/ragged to encode: stay on tiles.
-                if b.activity >= ENTER && b.w >= 16 && b.h >= 16 {
-                    match make_encoder() {
+                if b.should_promote(now, link_rate_bps) {
+                    match make_encoder(target_bps) {
                         Some(mut enc) => {
                             enc.force_intra_frame();
                             b.encoder = Some(enc);
                             b.video = true;
                             b.seq = 0;
                             b.gen = b.gen.wrapping_add(1);
+                            b.last_dirty_at = Some(now);
                             let gen = b.gen;
                             events.push(VideoEvent::Start {
                                 block,
@@ -162,12 +279,16 @@ impl Video {
                                 b.seq = 1;
                             }
                         }
-                        None => b.activity = 0, // encoder failed; stay on tiles
+                        None => {
+                            b.change_times.clear();
+                        }
                     }
                 }
-            } else if b.activity == 0 {
+            } else if b.last_dirty_at.is_none_or(|t| now.saturating_duration_since(t) >= STOP_IDLE) {
                 b.encoder = None;
                 b.video = false;
+                b.change_times.clear();
+                b.recent_tile_bytes = 0;
                 events.push(VideoEvent::Stop { block, rect: b.rect() });
             } else if b.dirty {
                 // Encode a frame only when the block actually changed, so a video
@@ -184,9 +305,9 @@ impl Video {
     }
 }
 
-fn make_encoder() -> Option<Encoder> {
+fn make_encoder(bitrate_bps: u32) -> Option<Encoder> {
     let config = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(BITRATE_BPS))
+        .bitrate(BitRate::from_bps(bitrate_bps))
         .max_frame_rate(FrameRate::from_hz(50.0))
         .rate_control_mode(RateControlMode::Bitrate)
         // Required for the bitrate cap to take effect; drops a frame under pressure.
@@ -221,4 +342,53 @@ pub fn packet_message(block: u8, gen: u8, keyframe: bool, seq: u32, data: &[u8])
     msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
     msg.extend_from_slice(data);
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slow_link_promotes_motion_without_fast_tile_rhythm() {
+        let (w, h) = (512u16, 512u16);
+        let frame = vec![128u8; usize::from(w) * usize::from(h) * 4];
+        let rect = InclusiveRectangle { left: 0, top: 0, right: 255, bottom: 255 };
+        let mut vid = Video::new(w, h, true);
+        let t0 = Instant::now();
+        let slow_rate = Some(125_000.0); // 1 Mbit/s
+
+        // First JPEG tile (20 KB = 160 ms wire time on 1 Mbit/s).
+        vid.mark_lossy_at(&rect, 20_000, t0);
+        // 15 empty 20ms ticks pass while the 1 Mbit/s link drains the batch.
+        for k in 1..=15u64 {
+            let evs = vid.step_at(&frame, usize::from(w) * 4, 4, slow_rate, t0 + Duration::from_millis(k * 20));
+            assert!(evs.is_empty(), "single frame should not promote yet");
+        }
+        // Second update arrives 350 ms later: even though 15 quiet step() ticks
+        // ran in between, slow-link motion must promote to H.264 immediately.
+        let t1 = t0 + Duration::from_millis(350);
+        vid.mark_host_update_at(&rect, t1);
+        let evs = vid.step_at(&frame, usize::from(w) * 4, 4, slow_rate, t1 + Duration::from_millis(25));
+        assert!(evs.iter().any(|e| matches!(e, VideoEvent::Start { .. })), "expected slow-link H.264 promotion");
+
+        // After 450 ms of stillness, video must stop so tiles repaint exact pixels.
+        let t2 = t1 + Duration::from_millis(500);
+        let evs2 = vid.step_at(&frame, usize::from(w) * 4, 4, slow_rate, t2);
+        assert!(evs2.iter().any(|e| matches!(e, VideoEvent::Stop { .. })), "expected video stop after stillness");
+    }
+
+    #[test]
+    fn text_only_host_updates_never_promote() {
+        let (w, h) = (512u16, 512u16);
+        let frame = vec![240u8; usize::from(w) * usize::from(h) * 4];
+        let rect = InclusiveRectangle { left: 0, top: 0, right: 255, bottom: 255 };
+        let mut vid = Video::new(w, h, true);
+        let t0 = Instant::now();
+        for k in 0..20u64 {
+            let t = t0 + Duration::from_millis(k * 25);
+            vid.mark_host_update_at(&rect, t);
+            let evs = vid.step_at(&frame, usize::from(w) * 4, 4, Some(125_000.0), t);
+            assert!(evs.is_empty(), "non-lossy text block must never promote to H.264");
+        }
+    }
 }

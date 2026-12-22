@@ -1415,7 +1415,7 @@ async fn session(
         () => {{
             let (fb_data, fb_stride, fb_bpp) = (image.data(), image.stride(), image.bytes_per_pixel());
             if let Some(vid) = video.as_mut() {
-                for event in vid.step(fb_data, fb_stride, fb_bpp) {
+                for event in vid.step(fb_data, fb_stride, fb_bpp, link.rate) {
                     match event {
                         VideoEvent::Start { block, gen, x, y, w, h } => {
                             tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
@@ -1454,8 +1454,8 @@ async fn session(
                             let lossy_rects = t.take_lossy_rects();
                             if !lossy_rects.is_empty() {
                                 let v = video.get_or_insert_with(|| Video::new(fb_w, fb_h, true));
-                                for r in lossy_rects {
-                                    v.mark(&r);
+                                for (r, bytes) in lossy_rects {
+                                    v.mark_lossy(&r, bytes);
                                 }
                             }
                         }
@@ -2167,12 +2167,11 @@ async fn session(
                         t
                     });
                     t.mark(&rect);
-                    // Only keep already-active video blocks fed here; new blocks
-                    // are promoted only when tiles emit high-color lossy JPEGs.
+                    // Keep active video blocks fed AND let photographic candidates
+                    // track real host frame cadence even while a slow link holds
+                    // back tile batches.
                     if let Some(v) = video.as_mut() {
-                        if !v.active_rects().is_empty() {
-                            v.mark(&rect);
-                        }
+                        v.mark_host_update(&rect);
                     }
                     if !in_frame {
                         flush_due = true;
