@@ -320,6 +320,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function measure() {
     var v = view(), i = safe(), W = window.innerWidth, H = window.innerHeight;
     var kbUp = H - v.h > 120;                       // the on-screen keyboard is showing
+    if (coarse) barH = Math.round(i.t + i.b);        // insets change on rotation; the session size uses this
     // The fitted scale comes from the whole window, so the keyboard never shrinks the picture.
     tg.L = { w: W - i.l - i.r, h: H - i.t - i.b };
     var keysH = keysOpen ? 52 : 0, bottom = kbUp ? 0 : i.b;
