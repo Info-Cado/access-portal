@@ -21,20 +21,19 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::db;
 use crate::{host, models::App};
 
-/// The account's rights on the folder and its day folders (`Sun`...): list,
-/// make files and folders, read the folder's own details.
-const FOLDER_RIGHTS: u32 = LIST | ADD_FILE | ADD_FOLDER | READ_ATTRIBUTES | TRAVERSE | SYNCHRONIZE;
-/// The account's rights on every file: write, as Windows' "generic write"
-/// asks for it. No reading, no deleting.
-const FILE_RIGHTS: u32 =
-    ADD_FILE | ADD_FOLDER | WRITE_EA | WRITE_ATTRIBUTES | READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
+/// The account's rights on the folder and its day folders (`Sun`...): list, and
+/// make files and folders. (Reading attributes comes with listing, and Windows
+/// lets everyone pass through folders.)
+const FOLDER_RIGHTS: u32 = LIST | ADD_FILE | ADD_FOLDER | SYNCHRONIZE;
+/// The account's rights on every file: exactly Windows' "generic write", which
+/// is what writing over a backup asks for. No reading, no deleting.
+const FILE_RIGHTS: u32 = ADD_FILE | ADD_FOLDER | WRITE_EA | WRITE_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE;
 
 // Windows' file rights. On a file ADD_FILE is "write data", ADD_FOLDER "append".
 const LIST: u32 = 0x1;
 const ADD_FILE: u32 = 0x2;
 const ADD_FOLDER: u32 = 0x4;
 const WRITE_EA: u32 = 0x10;
-const TRAVERSE: u32 = 0x20;
 const READ_ATTRIBUTES: u32 = 0x80;
 const WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
@@ -681,8 +680,8 @@ mod tests {
 
     #[test]
     fn rights_are_the_documented_ones() {
-        assert_eq!(FOLDER_RIGHTS, 0x1000a7);
-        assert_eq!(FILE_RIGHTS, 0x120196);
+        assert_eq!(FOLDER_RIGHTS, 0x100007);
+        assert_eq!(FILE_RIGHTS, 0x120116);
         assert_eq!(FOLDER_RIGHTS & (DELETE | 0x40 | 0x40000 | 0x80000), 0);
         // Files: no "read data", no delete, no changing permissions or owner.
         assert_eq!(FILE_RIGHTS & (LIST | DELETE | 0x40000 | 0x80000), 0);
@@ -711,7 +710,7 @@ mod tests {
         }
         assert_eq!(
             of(&next, "S-1-5-21-1-2-3-1001"),
-            [&Ace::allow("CI", "0x1000a7", "S-1-5-21-1-2-3-1001"), &Ace::allow("OIIO", "0x120196", "S-1-5-21-1-2-3-1001")]
+            [&Ace::allow("CI", "0x100007", "S-1-5-21-1-2-3-1001"), &Ace::allow("OIIO", "0x120116", "S-1-5-21-1-2-3-1001")]
         );
         assert_eq!(of(&next, "CO"), [&Ace::allow("OIIO", "0x10000", "CO")]);
         // Someone who uses the computer keeps what everyone had, inheritance and all.
