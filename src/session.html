@@ -82,7 +82,8 @@ html.touch #card.open{display:block}
 html.touch:not(.kbd) :is(#fab,#arc button,#card button,#panel button):focus{outline:none}
 html.touch.kbd :is(#fab,#arc button,#card button,#panel button):focus{outline:2px solid #7c9bff;outline-offset:2px}
 /* The print card (bottom of the page on a computer) stays clear of the menu, keys and panel. */
-html.touch #prints{top:calc(env(safe-area-inset-top) + 8px);bottom:auto}
+html.touch #prints{top:calc(env(safe-area-inset-top) + 6px);bottom:auto}
+html.touch #prints div{padding-top:6px;padding-bottom:6px}
 html.touch #arc.open ~ #prints,html.touch #panel:not(.hidden) ~ #prints{visibility:hidden}
 html.touch #keys.open{display:flex}
 #keys{position:fixed;left:0;top:0;width:100%;height:52px;box-sizing:border-box;z-index:12;gap:6px;padding:4px calc(6px + env(safe-area-inset-right)) 4px calc(6px + env(safe-area-inset-left));background:#171c2e;border-top:1px solid #2a3149;overflow-x:auto;overscroll-behavior:contain;white-space:nowrap;touch-action:pan-x;scrollbar-width:none}
@@ -2090,6 +2091,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   // Above the phone's keys, the on-screen keyboard and any notice.
   function placePrint() {
+    // Phones and tablets: the style sheet puts it at the top, clear of the menu
+    // button's home, the keys and the keyboard.
+    if (touchUi) { printCard.style.bottom = ""; return; }
     var v = view(), bottom = Math.max(0, window.innerHeight - v.y - v.h) + barH + 12;
     var notice = document.getElementById("toast");
     if (!notice.classList.contains("hidden")) bottom = Math.max(bottom, window.innerHeight - notice.getBoundingClientRect().top + 8);
@@ -2102,7 +2106,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     window.visualViewport.addEventListener("scroll", placePrint);
   }
   // Where jobs never print by themselves the menu's switch would do nothing.
-  if (!canAutoPrint) document.querySelector('[data-menu="autoprint"]').style.display = "none";
+  if (!canAutoPrint) Array.prototype.forEach.call(document.querySelectorAll('[data-menu="autoprint"],#card [data-t="autoprint"]'), function (b) { b.style.display = "none"; });
 
   // ---- preferences kept in this browser ----
   function pref(name, fallback) {
