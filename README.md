@@ -262,6 +262,32 @@ administrators can open (it holds the key to the stored Windows passwords):
 
 Restart the app (tray icon → Quit, then open it) after changing `portal.env`.
 
+**Going back after an update.** An older version does not start on a database a
+newer one has changed. So before it changes the database, a new version copies
+the data to `backups\<date>-<time>-before-update-<number>\`. If that copy cannot
+be made (a full disk, say), the new version does not start and changes nothing.
+Going back is meant for support. The older version installs the newest offered
+version again by itself, within minutes, so it lasts only while the newer
+version is no longer offered or the computer cannot reach the update service.
+
+To go back:
+
+1. While the new version still runs, delete the Miracle apps (**Apps**), so that
+   Miracle's backup folders get their earlier permissions back. If the older
+   version is from before the native launcher, also follow *Going back to a
+   version from before the native launcher* above.
+2. Quit the app (tray icon → Quit).
+3. In the data folder, delete `portal.db-journal`, `portal.db-wal` and
+   `portal.db-shm` if they are there. This must be done before the next step, or
+   the copied database is damaged. Then copy `portal.db` from the
+   `…-before-update-…` folder dated at that update over `portal.db`. Leave
+   `portal.env`, `tunnel.json` and `install-id` as they are.
+4. Install the older version and open it.
+
+What was changed in the portal after the update is lost. Without such a copy the
+update did not change the database, and none is needed. The newest copy is
+always kept; older ones are removed with the other old backups.
+
 ## Using it
 
 The app has no sign-in of its own: it opens straight away. The Windows
@@ -305,7 +331,9 @@ bottom of the left menu:
   - *Backups* — made daily and kept 14 (configurable), optionally copied to a
     second folder (another drive, OneDrive…); **Back up now**; **Restore** puts
     one back and restarts the app (what was there is saved first). Users'
-    files aren't included;
+    files aren't included. Before an update changes the database, one more
+    copy is made, and the newest such copy is kept besides the 14 (see *Going
+    back after an update* above);
   - *Updates* — the version and **Check now** (updates always install by themselves).
 
 ### Miracle's backup folder
