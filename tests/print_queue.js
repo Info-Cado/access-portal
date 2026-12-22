@@ -7,7 +7,7 @@ const page = fs.readFileSync(path.join(__dirname, "../src/session.html"), "utf8"
 const code = page.slice(page.indexOf("  // ---- printing:"), page.indexOf("  // ---- preferences kept"));
 
 // One session page. `blocks`: print() waits for its window, as some browsers do.
-function open({ blocks = false, fails = false } = {}) {
+function open({ blocks = false, fails = false, agent = "Chrome/1" } = {}) {
   let now = 0, timers = [];
   const world = { struck: [], prints: [], urls: new Set(), errors: [] };
   const setTimeout = (fn, ms) => timers.push({ at: now + (ms || 0), fn });
@@ -34,7 +34,7 @@ function open({ blocks = false, fails = false } = {}) {
   const listeners = {};
   let made = 0;
   const context = {
-    navigator: { userAgent: "Chrome/1", platform: "Win32", maxTouchPoints: 0, pdfViewerEnabled: true },
+    navigator: { userAgent: agent, platform: "Win32", maxTouchPoints: 0, pdfViewerEnabled: true },
     document: { createElement: element, head: element("head"), body, hidden: false, activeElement: null,
       getElementById: element, querySelectorAll: () => [], contains: () => true, addEventListener() {} },
     window: { innerWidth: 1280, addEventListener: (t, f) => { listeners[t] = f; }, open() {} },
@@ -90,6 +90,17 @@ const tests = {
     p.job("a"); p.job("b");                                   // told again after a reconnect
     await p.pass(5000);
     assert.strictEqual(p.prints.length, 2);
+  },
+  async "in Firefox a click while it prepares the pages skips no job"() {
+    const p = open({ agent: "Firefox/1" });
+    ["a", "b"].forEach(p.job);
+    await p.pass(5000);
+    p.click();
+    await p.pass(20000);
+    assert.deepStrictEqual([p.prints.length, p.struck, p.buttons()], [1, [], ["Again Next ✕"]]);
+    p.press("Next");
+    await p.pass(5000);
+    assert.deepStrictEqual([p.prints.length, p.struck], [2, ["a"]]);
   },
   async "the last job goes after its window closed, and takes its frame along"() {
     const p = open();

@@ -36,11 +36,11 @@ pub fn paper_name(kind: u16) -> Option<&'static str> {
     }
 }
 
-/// Run inside the session: give the session printer this paper and, with
-/// `default`, make it the account's stored default. Older programs (accounting
-/// software among them) read that one, not the session's own default.
+/// Run inside the session: give `printer` this paper and, with `default`, make
+/// it the account's stored default. Older programs (accounting software among
+/// them) read that one, not the session's own default.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn paper_script(paper: &str, default: bool) -> String {
+fn paper_script(printer: &str, paper: &str, default: bool) -> String {
     // Without the first line Windows moves the default to the last printer used.
     let default = if default {
         "Set-ItemProperty 'HKCU:\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows' LegacyDefaultPrinterMode 1 -Type DWord; \
@@ -48,33 +48,36 @@ fn paper_script(paper: &str, default: bool) -> String {
     } else {
         ""
     };
+    let printer = printer.replace('\'', "''");
     format!(
         "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
-         Add-Type -AssemblyName System.Printing, ReachFramework, System.Drawing; \
-         foreach ($n in [System.Drawing.Printing.PrinterSettings]::InstalledPrinters) {{ \
-           if ($n -like 'Portal printer (*)') {{ \
-             $q = (New-Object System.Printing.LocalPrintServer).GetPrintQueue($n); \
-             $t = $q.UserPrintTicket; \
-             $t.PageMediaSize = New-Object System.Printing.PageMediaSize([System.Printing.PageMediaSizeName]::{paper}); \
-             $q.UserPrintTicket = $t; $q.Commit(); {default} }} }}"
+         Add-Type -AssemblyName System.Printing, ReachFramework; \
+         $n = '{printer}'; \
+         $q = (New-Object System.Printing.LocalPrintServer).GetPrintQueue($n); \
+         $t = $q.UserPrintTicket; \
+         $t.PageMediaSize = New-Object System.Printing.PageMediaSize([System.Printing.PageMediaSizeName]::{paper}); \
+         $q.UserPrintTicket = $t; $q.Commit(); {default}"
     )
 }
 
 /// Run from the portal: start `inner` as `account`, in its session, and wait.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn task_script(account: &str, inner: &str) -> String {
+fn task_script(account: &str, task: &str, inner: &str) -> String {
     use base64::Engine as _;
     let utf16: Vec<u8> = inner.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
-    let account = account.replace('\'', "''");
+    let (account, task) = (account.replace('\'', "''"), task.replace('\'', "''"));
+    // A new task reads "has not run" (267011) until it starts, then "running"
+    // (267009): both mean wait.
     format!(
         "$ProgressPreference='SilentlyContinue'; $ErrorActionPreference='Stop'; \
-         $at = @{{ TaskPath='\\AccessPortal\\'; TaskName='Printer-{account}' }}; \
+         $at = @{{ TaskPath='\\AccessPortal\\'; TaskName='{task}' }}; \
          $action = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument '--headless powershell.exe -NoProfile -NonInteractive -EncodedCommand {encoded}'; \
          $who = New-ScheduledTaskPrincipal -UserId ($env:COMPUTERNAME + '\\{account}') -LogonType Interactive; \
          Register-ScheduledTask @at -Action $action -Principal $who -Force | Out-Null; \
          try {{ Start-ScheduledTask @at; $until = (Get-Date).AddSeconds(30); \
-           do {{ Start-Sleep -Milliseconds 500 }} while ((Get-ScheduledTask @at).State -ne 'Ready' -and (Get-Date) -lt $until) }} \
+           do {{ Start-Sleep -Milliseconds 500; $last = (Get-ScheduledTaskInfo @at).LastTaskResult }} \
+           while (($last -in 267009, 267011 -or (Get-ScheduledTask @at).State -ne 'Ready') -and (Get-Date) -lt $until) }} \
          finally {{ Unregister-ScheduledTask @at -Confirm:$false }}"
     )
 }
@@ -96,11 +99,11 @@ fn key(sid: &str, path: &str) -> Result<Option<crate::win::Key>> {
 #[cfg(windows)]
 const WINDOWS_KEY: &str = r"Software\Microsoft\Windows NT\CurrentVersion";
 
-/// Set the paper of the session printer of `account`, and return the printer's
-/// name. `None` while Windows hasn't made it yet (or it is on another computer).
+/// The session printer of `account`. `None` while Windows hasn't made it (or it
+/// is on another computer), and when the account has more than one: a
+/// connection can't tell which is its own, so it changes neither.
 #[cfg(windows)]
-pub fn set_paper(account: &str, kind: u16, default: bool) -> Result<Option<String>> {
-    use std::os::windows::process::CommandExt as _;
+pub fn printer(account: &str) -> Result<Option<String>> {
     let Some(user) = crate::win::user_info(account)? else { return Ok(None) };
     let Some(devices) = key(&user.sid, &format!(r"{WINDOWS_KEY}\Devices"))? else { return Ok(None) };
     // Windows names it "Portal printer (redirected 3)", 3 being the session.
@@ -109,23 +112,35 @@ pub fn set_paper(account: &str, kind: u16, default: bool) -> Result<Option<Strin
         .filter(|s| s.user.eq_ignore_ascii_case(account))
         .map(|s| format!(" {})", s.id))
         .collect();
-    let Some(printer) = devices
+    let mut ours = devices
         .value_names()
         .into_iter()
-        .find(|n| n.starts_with("Portal printer (") && ids.iter().any(|id| n.ends_with(id)))
-    else {
-        return Ok(None);
-    };
-    let inner = paper_script(paper_name(kind).unwrap_or("ISOA4"), default && portal_made(&user.sid)?);
+        .filter(|n| n.starts_with("Portal printer (") && ids.iter().any(|id| n.ends_with(id)));
+    Ok(match (ours.next(), ours.next()) {
+        (Some(one), None) => Some(one),
+        _ => None,
+    })
+}
+
+/// Give `printer` this paper.
+#[cfg(windows)]
+pub fn set_paper(account: &str, printer: &str, kind: u16, default: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static TASKS: AtomicU32 = AtomicU32::new(0);
+    let Some(user) = crate::win::user_info(account)? else { anyhow::bail!("no such account") };
+    let inner = paper_script(printer, paper_name(kind).unwrap_or("ISOA4"), default && portal_made(&user.sid)?);
+    // A name of its own, so that no other connection's task cuts this one short.
+    let task = format!("Printer-{account}-{}-{}", std::process::id(), TASKS.fetch_add(1, Ordering::Relaxed));
     let out = std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &task_script(account, &inner)])
+        .args(["-NoProfile", "-NonInteractive", "-Command", &task_script(account, &task, &inner)])
         .creation_flags(0x0800_0000)
         .output()?;
     if !out.status.success() {
         anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim().to_string());
     }
-    let set = look(account, &printer)?.and_then(|s| s.paper) == Some(kind);
-    Ok(set.then_some(printer))
+    anyhow::ensure!(look(account, printer)?.and_then(|s| s.paper) == Some(kind), "Windows did not keep the paper size");
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -146,8 +161,13 @@ pub fn look(account: &str, printer: &str) -> Result<Option<Seen>> {
 }
 
 #[cfg(not(windows))]
-pub fn set_paper(_account: &str, _kind: u16, _default: bool) -> Result<Option<String>> {
+pub fn printer(_account: &str) -> Result<Option<String>> {
     Ok(None)
+}
+
+#[cfg(not(windows))]
+pub fn set_paper(_account: &str, _printer: &str, _kind: u16, _default: bool) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -163,11 +183,12 @@ mod tests {
     /// parsed and tried on Windows.
     #[test]
     fn scripts_are_built() {
-        assert!(!paper_script("ISOA4", false).contains("SetDefaultPrinter"));
-        let script = task_script("o'neil", &paper_script("ISOA4", true));
-        assert!(script.contains("'Printer-o''neil'") && !script.contains('"'));
+        assert!(!paper_script("Portal printer (redirected 3)", "ISOA4", false).contains("SetDefaultPrinter"));
+        let inner = paper_script("Portal printer (redirected 3)", "ISOA4", true);
+        let script = task_script("o'neil", "Printer-o'neil-1", &inner);
+        assert!(script.contains("'Printer-o''neil-1'") && !script.contains('"'));
         let Ok(dir) = std::env::var("PRINT_SCRIPTS") else { return };
-        std::fs::write(format!("{dir}/task.ps1"), task_script("aprint1", &paper_script("ISOA4", true))).unwrap();
-        std::fs::write(format!("{dir}/paper.ps1"), paper_script("ISOA4", true)).unwrap();
+        std::fs::write(format!("{dir}/task.ps1"), task_script("aprint1", "Printer-aprint1-1", &inner)).unwrap();
+        std::fs::write(format!("{dir}/paper.ps1"), inner).unwrap();
     }
 }

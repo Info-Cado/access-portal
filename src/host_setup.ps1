@@ -704,10 +704,16 @@ function Restore-PdfFeature {
   Remove-Item $pdfOff -Force -ErrorAction SilentlyContinue
   $needs
 }
+# After a run that was stopped with the feature off. Under the repairs' lock:
+# while another one holds it, that one is at work and this can wait.
+function Resume-PdfRepair {
+  if (-not ((Test-Path $pdfOff) -and (Test-Admin) -and (Enter-Repair))) { return }
+  try { Restore-PdfFeature | Out-Null } finally { Exit-Repair }
+}
 
 # ---------------------------------------------------------------- fixes
 function Fix($id) {
-  if ($id -notin 'rdp', 'wrapper', 'wrapper-repair') { Fix-Now $id; return }
+  if ($id -notin 'rdp', 'wrapper', 'wrapper-repair', 'pdf') { Fix-Now $id; return }
   if (-not (Enter-Repair)) { throw 'A repair is already running. Try again in a few minutes.' }
   try { Fix-Now $id } finally { Exit-Repair }
 }
@@ -887,14 +893,13 @@ if ($env:AP_ACTION -eq 'info') {
 }
 
 if ($env:AP_ACTION -in 'auto', 'recover') {
+  if ($env:AP_ACTION -eq 'recover') { try { Resume-PdfRepair } catch {} }
   ConvertTo-Json -InputObject $(if ($env:AP_ACTION -eq 'auto') { Auto-Repair } else { Recover-Stopped }) -Compress
   return
 }
 
 $errors = @{}
-if ((Test-Path $pdfOff) -and (Test-Admin)) {
-  try { Restore-PdfFeature | Out-Null } catch { $errors['pdf'] = $_.Exception.Message }
-}
+try { Resume-PdfRepair } catch { $errors['pdf'] = $_.Exception.Message }
 if ($env:AP_ACTION -eq 'fix') {
   if (-not (Test-Admin)) { $errors['admin'] = 'Access Portal is not running as administrator.' }
   else {

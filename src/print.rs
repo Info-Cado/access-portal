@@ -257,30 +257,34 @@ impl Account {
     fn watch(self, alive: Arc<AtomicBool>) {
         let on = || alive.load(Ordering::Relaxed);
         let mut printer = None;
-        let mut failed = 0;
         for _ in 0..30 {
             if !on() {
                 return;
             }
-            match print_session::set_paper(&self.name, self.paper(), !self.chose_other_printer()) {
+            match print_session::printer(&self.name) {
                 Ok(Some(name)) => {
                     printer = Some(name);
                     break;
                 }
                 Ok(None) => {}
-                Err(e) => {
-                    tracing::warn!("could not set the paper size for {}: {e:#}", self.name);
-                    failed += 1;
-                    if failed == 3 {
-                        break;
-                    }
-                }
+                Err(e) => tracing::warn!("could not find the printer of {}: {e:#}", self.name),
             }
             std::thread::sleep(Duration::from_secs(1));
         }
         let Some(printer) = printer else {
             return tracing::warn!("the paper size of {}'s printer was not set", self.name);
         };
+        // Each try starts PowerShell in the user's session: three, then leave it.
+        for _ in 0..3 {
+            if !on() {
+                return;
+            }
+            match print_session::set_paper(&self.name, &printer, self.paper(), !self.chose_other_printer()) {
+                Ok(()) => break,
+                Err(e) => tracing::warn!("could not set the paper size for {}: {e:#}", self.name),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
         let mut last = None;
         while on() {
             match print_session::look(&self.name, &printer) {

@@ -1897,6 +1897,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   var isIOS = /iPhone|iPad|iPod/.test(userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
   var canAutoPrint = !isIOS && !/Android/.test(userAgent) && navigator.pdfViewerEnabled !== false &&
     !(/Safari/.test(userAgent) && !/Chrome|Chromium/.test(userAgent));
+  // Firefox returns from print() at once and then spends a while on the pages
+  // before its window shows, so a click proves nothing there: the user moves on.
+  var printWindowUnknown = /Firefox/.test(userAgent);
   var printQueue = [], printJob = null, printErrors = [], printSeen = {}, printFrames = [], printBack = null;
   var printCard = document.createElement("div");
   printCard.id = "prints"; printCard.className = "hidden";
@@ -1910,6 +1913,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     "#prints span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}" +
     "#prints button{flex:0 0 auto;min-height:26px;min-width:28px;border:0;border-radius:6px;background:#2453d6;color:#fff;font-size:.8rem;padding:0 10px;cursor:pointer}" +
     "#prints button.sec{background:#2a3149}" +
+    "#prints.small div.job span{display:none}#prints.small div.job{padding-left:2px}#prints.small div.error{padding-left:5px;gap:3px}#prints.small div.error button{min-width:22px;padding:0 4px}#prints.small div.error span{white-space:normal;line-height:1.15;font-size:.68rem}" +
     "html.touch #prints{z-index:12;gap:6px}html.touch #prints div{gap:8px;border-radius:10px;padding:6px 8px 6px 14px;font-size:.9rem}" +
     "html.touch #prints button{min-height:44px;min-width:44px;border-radius:8px;font-size:.95rem;padding:0 16px}";
   document.head.appendChild(printStyle);
@@ -2022,7 +2026,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // The print window covers the page: a click or key that reaches the page well
   // after print() means it has closed. Moving the mouse proves nothing.
   function printWindowClosed(e) {
-    if (printCard.contains(e.target)) return;
+    if (printWindowUnknown || printCard.contains(e.target)) return;
     var now = performance.now();
     windowsClosed(printFrames.filter(function (frame) { return frame.at && !frame.closed && now - frame.at >= 3000; }));
   }
@@ -2073,8 +2077,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   function showPrint() {
     printCard.innerHTML = "";
-    function row(label) {
+    function row(label, kind) {
       var d = document.createElement("div"), text = document.createElement("span");
+      d.className = kind;
       text.textContent = text.title = label; d.appendChild(text); printCard.appendChild(d);
       return function (name, cls, act) {
         var b = document.createElement("button"); b.type = "button"; b.textContent = name; b.className = cls;
@@ -2083,7 +2088,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       };
     }
     printErrors.slice(0, 3).forEach(function (error) {
-      var button = row(error.text);
+      var button = row(error.text, "error");
       if (error.job) button("Retry", "", function () {
         printErrors.splice(printErrors.indexOf(error), 1);
         if (printJob && printJob.closed) printJob = null;
@@ -2095,7 +2100,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     });
     var job = printJob;
     if (job) {
-      var button = row(job.noShare ? "Couldn’t share" : job.blob ? job.name : "Preparing…");
+      var button = row(job.noShare ? "Couldn’t share" : job.blob ? job.name : "Preparing…", job.blob && !job.noShare ? "job" : "");
       // Once its window has been opened it is "Again": a second press is a
       // second copy.
       if (job.blob) button(job.shown ? "Again" : "Print", job.shown ? "sec" : "", pressPrint);
@@ -2106,15 +2111,19 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     printCard.classList.toggle("hidden", !printCard.firstChild);
     placePrint();
   }
-  // Beside the portal's menu, leaving the window buttons at the far right; under
-  // it when the window is too narrow for that.
+  // Beside the portal's menu, in the title bar row, leaving the window buttons at
+  // the far right. Where that is narrow the file's name goes, so that the card
+  // still covers none of the program; only a window too narrow even for the
+  // buttons gets it under the menu.
   function placePrint() {
     var style = printCard.style;
     style.left = style.right = style.top = style.alignItems = "";
     if (touchUi) return;
     var menu = document.getElementById("tools").getBoundingClientRect();
-    if (window.innerWidth - menu.right - 156 >= 280) {
-      style.left = Math.round(menu.right + 6) + "px"; style.right = "150px"; style.alignItems = "flex-start";
+    var room = window.innerWidth - menu.right - 6 - 110;
+    printCard.classList.toggle("small", room >= 110 && room < 280);
+    if (room >= 110) {
+      style.left = Math.round(menu.right + 6) + "px"; style.right = "110px"; style.alignItems = "flex-start";
     } else style.top = Math.round(menu.bottom + 4) + "px";
   }
   window.addEventListener("resize", placePrint);
