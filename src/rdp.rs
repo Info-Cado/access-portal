@@ -1392,9 +1392,10 @@ async fn session(
     let mut cursor_cache = CursorCache::new(32);
     // Diagnostics for the tile path, reported once a second.
     let mut tstat = TileStats::default();
-    // Batches on their way (number, when sent, size), the link speed measured
-    // from them, and when the host last drew something.
-    let mut in_flight: std::collections::VecDeque<(u32, std::time::Instant, usize)> = Default::default();
+    // Batches on their way (number, when sent, batch bytes, cumulative bytes
+    // queued on the wire ahead of + including this batch), the link speed
+    // measured from them, and when the host last drew something.
+    let mut in_flight: std::collections::VecDeque<(u32, std::time::Instant, usize, usize)> = Default::default();
     let mut link = LinkMeter::default();
     let mut wan_rtt_s: Option<f64> = None;
     let mut last_update = std::time::Instant::now();
@@ -1436,7 +1437,7 @@ async fn session(
     macro_rules! sendable {
         () => {{
             let inflight = sent_seq.wrapping_sub(acked_seq);
-            let inflight_bytes: usize = in_flight.iter().map(|&(_, _, b)| b).sum();
+            let inflight_bytes: usize = in_flight.iter().map(|&(_, _, b, _)| b).sum();
             let frozen = tiles.as_ref().is_some_and(|t| t.is_frozen());
             let need_present = tiles.as_ref().is_some_and(|t| t.needs_present());
             let limit = if frozen || need_present || inflight_bytes < 16 * 1024 {
@@ -1462,7 +1463,7 @@ async fn session(
             if gfx_lossless && !unacked_gfx_ids.is_empty() {
                 let frozen = tiles.as_ref().is_some_and(|t| t.is_frozen());
                 let dirty = tiles.as_ref().is_some_and(|t| t.has_dirty());
-                let ack_limit = if lan || slow_wan { 2 } else { 3 };
+                let ack_limit = if lan { 2 } else if slow_wan { 1 } else { 2 };
                 let ready = (in_flight.is_empty() && !dirty && !frozen)
                     || (!frozen && in_flight.len() < ack_limit);
                 if ready {
@@ -1568,7 +1569,9 @@ async fn session(
                 sent_seq = sent_seq.wrapping_add(1);
                 tstat.batches += 1;
                 tstat.bytes_out += batch.len();
-                in_flight.push_back((sent_seq, std::time::Instant::now(), batch.len()));
+                let queued_bytes: usize =
+                    in_flight.iter().map(|&(_, _, b, _)| b).sum::<usize>() + batch.len();
+                in_flight.push_back((sent_seq, std::time::Instant::now(), batch.len(), queued_bytes));
                 if let Some(t) = redraw_at.take() {
                     portal_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                 }
@@ -1865,7 +1868,7 @@ async fn session(
                         continue;
                     }
                     Some(ClientMsg::Ack { n, bad }) => {
-                        while let Some(&(seq, at, bytes)) = in_flight.front() {
+                        while let Some(&(seq, at, bytes, queued_bytes)) = in_flight.front() {
                             if seq.wrapping_sub(n) as i32 > 0 {
                                 break;
                             }
@@ -1890,8 +1893,9 @@ async fn session(
                                 }
                             } else if secs > 0.0 {
                                 // Track baseline round-trip time from small/minimum acks
-                                // so WAN throughput divides bytes by actual serialization
-                                // time rather than RTT + serialization (which otherwise
+                                // so WAN throughput divides total pipelined bytes on the
+                                // wire by actual serialization time rather than RTT +
+                                // queueing behind earlier batches (which otherwise
                                 // misclassifies a 5 Mbit/s 80 ms link as < 2 Mbit/s).
                                 wan_rtt_s = Some(match wan_rtt_s {
                                     None => secs,
@@ -1901,7 +1905,7 @@ async fn session(
                                 });
                                 if bytes >= WAN_RATE_SAMPLE_BYTES {
                                     let wire_s = (secs - wan_rtt_s.unwrap_or(0.0) * 0.85).max(0.005);
-                                    let sample = bytes as f64 / wire_s;
+                                    let sample = queued_bytes as f64 / wire_s;
                                     let rate = link.rate.map_or(sample, |r| r * 0.7 + sample * 0.3);
                                     link.rate = Some(rate);
                                     let next_slow = if slow_wan { rate < SLOW_OFF_RATE } else { rate < SLOW_ON_RATE };
@@ -1933,8 +1937,9 @@ async fn session(
                         // Room for another batch: send what has been waiting.
                         if sendable!() {
                             flush_due = true;
+                        } else {
+                            flush_lossless_gfx_acks!();
                         }
-                        flush_lossless_gfx_acks!();
                         continue;
                     }
                     Some(ClientMsg::Resize { w, h, sc }) => {
