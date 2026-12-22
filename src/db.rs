@@ -1,5 +1,6 @@
 //! All SQL lives here. Runtime queries (no compile-time DB needed).
 
+use crate::miracle_backup::{Folder, Grant};
 use anyhow::Result;
 use sqlx::SqlitePool;
 
@@ -267,6 +268,55 @@ pub async fn delete_app(pool: &SqlitePool, id: i64) -> Result<()> {
         .bind(id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+pub async fn set_backup_dir(pool: &SqlitePool, id: i64, dir: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE apps SET backup_dir = ? WHERE id = ?").bind(dir).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn backup_grants(pool: &SqlitePool) -> Result<Vec<Grant>> {
+    Ok(sqlx::query_as::<_, Grant>("SELECT account, sid, folder FROM backup_grants").fetch_all(pool).await?)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn add_backup_grant(pool: &SqlitePool, g: &Grant) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO backup_grants (account, sid, folder) VALUES (?, ?, ?)")
+        .bind(&g.account)
+        .bind(&g.sid)
+        .bind(&g.folder)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn remove_backup_grants(pool: &SqlitePool, folder: &str) -> Result<()> {
+    sqlx::query("DELETE FROM backup_grants WHERE folder = ?").bind(folder).execute(pool).await?;
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn backup_folders(pool: &SqlitePool) -> Result<Vec<Folder>> {
+    Ok(sqlx::query_as::<_, Folder>("SELECT folder, original FROM backup_folders").fetch_all(pool).await?)
+}
+
+/// Keeps what was stored first: that is what the folder goes back to.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn add_backup_folder(pool: &SqlitePool, folder: &str, original: &str) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO backup_folders (folder, original) VALUES (?, ?)")
+        .bind(folder)
+        .bind(original)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn remove_backup_folder(pool: &SqlitePool, folder: &str) -> Result<()> {
+    sqlx::query("DELETE FROM backup_folders WHERE folder = ?").bind(folder).execute(pool).await?;
     Ok(())
 }
 

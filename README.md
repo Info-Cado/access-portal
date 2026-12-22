@@ -354,6 +354,40 @@ bottom of the left menu:
     files aren't included;
   - *Updates* — the version and **Check now** (updates always install by themselves).
 
+### Miracle's backup folder
+
+Miracle writes backups to `MIR90BACKUP` (version 9.x) on a drive root, from
+every company folder. It runs as the user's own Windows account, so what the
+program may do there, the person may too. The portal therefore lets an account
+with a Miracle app write backups but not open them (`src/miracle_backup.rs`):
+
+| The account can | The account cannot |
+|---|---|
+| see backup names, dates and sizes (also in Miracle's Restore window) | open, read or copy a backup |
+| add a backup and make day folders | delete or rename a backup it did not make |
+| write over a backup | change who may use the folder |
+| delete or rename a file it made | |
+
+- Windows cannot tell whose company a backup file is, so **a user can write over
+  another user's backup**.
+- **To restore**, an administrator opens Miracle on the computer and restores as
+  usual. No "Run as administrator" is needed.
+- **People who use Miracle on the computer itself** keep the access the folder
+  gave everyone, unless the portal restricts their account or gave them a Miracle
+  app (then the rules above apply to them everywhere). A new Windows account
+  gets it within 5 minutes.
+- The folder is found from the Miracle program's version and drive. The app
+  form asks for a **Backup folder** only when it cannot be found.
+- It is set up when a user gets the app. When no account needs it any more, the
+  folder's earlier permissions are put back. Changes made to them by hand in
+  between are lost. Removing Access Portal does not do this: remove the Miracle
+  apps first.
+- Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
+  deletes it. The portal removes one that was left behind, which would otherwise
+  stop other users' backups.
+- `MIR90BACKUP_V` next to it is Miracle's own second copy. Miracle locks it
+  itself and the portal does not touch it.
+
 Each user also has a **Full desktop** switch (`src/host.rs`). It changes the
 user's Windows account on this machine: off, Run, the command prompt,
 PowerShell, Task Manager, the registry editor, Control Panel and drive C: are
@@ -642,6 +676,7 @@ get around per-user Windows licensing.
 | `src/web.rs` | router, auth extractors, pages, handlers, file transfer endpoints |
 | `src/api.rs` | admin API, called in-process by the app |
 | `src/host.rs` | Windows accounts: create/delete, Full desktop switch, sign-out; Windows sessions (list, sign out, view); host tuning |
+| `src/miracle_backup.rs` | who may use Miracle's backup folder |
 | `src/presence.rs` | who is connected now; disconnecting a session or messaging it from the app |
 | `src/print.rs` | the "Portal printer": print jobs saved as PDFs in the user's folder |
 | `src/sound.rs` | the session's sound, passed to the browser |

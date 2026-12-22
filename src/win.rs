@@ -405,6 +405,26 @@ pub fn profile_path(sid: &str) -> Option<PathBuf> {
     Some(PathBuf::from(expand_env(&raw)))
 }
 
+/// The SIDs of the people's accounts that have a profile here (every one that
+/// ever signed in, work and domain accounts included).
+pub fn profile_sids() -> Vec<String> {
+    let Ok(Some(list)) = Key::open(reg::HKEY_LOCAL_MACHINE, PROFILE_LIST, false) else { return Vec::new() };
+    let mut sids = Vec::new();
+    for index in 0.. {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let rc = unsafe { reg::RegEnumKeyExW(list.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+        if rc != 0 {
+            break;
+        }
+        let sid = String::from_utf16_lossy(&name[..len as usize]);
+        if (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")) && !sid.ends_with(".bak") {
+            sids.push(sid);
+        }
+    }
+    sids
+}
+
 /// Make the account's profile (folder and settings file) before its first
 /// sign-in, so its settings can be prepared. Returns the folder.
 pub fn create_profile(sid: &str, name: &str) -> Result<PathBuf> {
@@ -906,6 +926,112 @@ pub fn folder_access(path: &Path) -> Option<FolderAccess> {
     }
     unsafe { LocalFree(sd) };
     Some(FolderAccess { protected, full })
+}
+
+/// A file or folder's permission list in Windows' text form (SDDL, `D:...`).
+pub fn dacl_sddl(path: &Path) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    let w = wide_path(path);
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, sec::DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd)
+    };
+    if rc != 0 {
+        bail!("reading the permissions of {}: {}", path.display(), error_text(rc));
+    }
+    let text = sd_to_sddl(sd);
+    unsafe { LocalFree(sd) };
+    text
+}
+
+fn sd_to_sddl(sd: sec::PSECURITY_DESCRIPTOR) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization as az;
+    let mut text: *mut u16 = null_mut();
+    let ok = unsafe {
+        az::ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, az::SDDL_REVISION_1, sec::DACL_SECURITY_INFORMATION, &mut text, null_mut())
+    };
+    if ok == 0 {
+        bail!("reading a permission list: {}", error_text(unsafe { GetLastError() }));
+    }
+    let s = unsafe { from_pwstr(text) };
+    unsafe { LocalFree(text as *mut c_void) };
+    Ok(s)
+}
+
+/// A security descriptor made from its text form; freed on drop.
+struct OwnedSd(sec::PSECURITY_DESCRIPTOR);
+
+impl OwnedSd {
+    fn parse(sddl: &str) -> Result<Self> {
+        use windows_sys::Win32::Security::Authorization as az;
+        let w = wide(sddl);
+        let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+        if unsafe { az::ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), az::SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+            bail!("bad permission list {sddl}: {}", error_text(unsafe { GetLastError() }));
+        }
+        Ok(Self(sd))
+    }
+}
+
+impl Drop for OwnedSd {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+/// The entries of a permission list as Windows itself writes them, so two can
+/// be compared however they were put (without the flags before the entries).
+pub fn sddl_aces(sddl: &str) -> Result<String> {
+    let text = sd_to_sddl(OwnedSd::parse(sddl)?.0)?;
+    let entries = &text[text.find('(').unwrap_or(text.len())..];
+    Ok(format!("{}{entries}", if text.starts_with("D:P") { "P" } else { "" }))
+}
+
+/// Set a folder's permission list from its text form, passing it on to what is
+/// inside. `protected` stops it taking entries from its parent; else the
+/// parent's are added again.
+pub fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<()> {
+    use windows_sys::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
+    let sd = OwnedSd::parse(sddl)?;
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut sec::ACL = null_mut();
+    if unsafe { sec::GetSecurityDescriptorDacl(sd.0, &mut present, &mut dacl, &mut defaulted) } == 0 || present == 0 || dacl.is_null() {
+        bail!("bad permission list {sddl}");
+    }
+    let inheritance = if protected { sec::PROTECTED_DACL_SECURITY_INFORMATION } else { sec::UNPROTECTED_DACL_SECURITY_INFORMATION };
+    let w = wide_path(path);
+    let rc = unsafe {
+        SetNamedSecurityInfoW(w.as_ptr().cast_mut(), SE_FILE_OBJECT, sec::DACL_SECURITY_INFORMATION | inheritance, null_mut(), null_mut(), dacl, null())
+    };
+    if rc != 0 {
+        bail!("Could not set the permissions of {}: {}", path.display(), error_text(rc));
+    }
+    Ok(())
+}
+
+/// The major version a program file says it is (9 for Miracle 9.x).
+pub fn file_major_version(path: &Path) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let w = wide_path(path);
+    let size = unsafe { fs::GetFileVersionInfoSizeW(w.as_ptr(), null_mut()) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { fs::GetFileVersionInfoW(w.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let root = wide("\\");
+    let mut info: *mut c_void = null_mut();
+    let mut len = 0u32;
+    if unsafe { fs::VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) } == 0
+        || info.is_null()
+        || (len as usize) < std::mem::size_of::<fs::VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    let info = unsafe { &*(info as *const fs::VS_FIXEDFILEINFO) };
+    Some(info.dwFileVersionMS >> 16).filter(|major| *major > 0)
 }
 
 /// What a shortcut (.lnk) opens: (program, arguments, working folder). Read

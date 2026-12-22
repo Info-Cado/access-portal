@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::models::User;
 use crate::progress::step;
-use crate::{access, activity, auth, backup, db, host, settings, AppState};
+use crate::{access, activity, auth, backup, db, host, miracle_backup, settings, AppState};
 
 /// The admin routes. Not for the network listener: see the module notes.
 pub fn router() -> Router<AppState> {
@@ -52,6 +52,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/admin/windows-accounts/:name", put(update_windows_account).delete(delete_windows_account))
         .route("/api/admin/windows-accounts/:name/desktop", get(account_desktop_mode).put(set_account_desktop_mode))
         .route("/api/admin/owner-access", post(enable_owner_access).delete(disable_owner_access))
+        .route("/api/admin/miracle-backup", post(find_backup_folder))
         .route("/api/admin/apps", post(create_app))
         .route("/api/admin/apps/:id", put(update_app).delete(delete_app))
 }
@@ -144,7 +145,7 @@ async fn state(State(state): State<AppState>, _: Admin) -> ApiResult {
     let apps: Vec<Value> = db::list_apps(&state.pool)
         .await?
         .into_iter()
-        .map(|a| json!({ "id": a.id, "key": a.key, "name": a.name, "hostname": a.hostname, "port": a.port, "program": a.program, "work_dir": a.work_dir, "profile": a.profile }))
+        .map(|a| json!({ "id": a.id, "key": a.key, "name": a.name, "hostname": a.hostname, "port": a.port, "program": a.program, "work_dir": a.work_dir, "profile": a.profile, "backup_dir": a.backup_dir }))
         .collect();
     Ok(Json(json!({
         "listen": state.config.bind_addr,
@@ -269,6 +270,7 @@ async fn create_user(
         activity::admin(&state.pool, Some(&user), &format!("Created the user{how}")).await;
         // New accounts start restricted: set up their black-screen program now.
         apply_app_access(&state, &user).await?;
+        sync_backups_or_say(&state).await?;
     }
 
     Ok(Json(json!({
@@ -309,6 +311,7 @@ async fn delete_user(
     }
     step(format!("Deleting {}…", user.username));
     db::delete_user(&state.pool, id).await?;
+    sync_backups(&state).await;
     let windows = if options.windows == Some(1) { " and their Windows account" } else { "" };
     activity::admin(&state.pool, Some(&user), &format!("Deleted the user{windows}")).await;
     note_folder_left(&state, Some(&user), &user.win_username, folder_left).await;
@@ -343,6 +346,7 @@ async fn create_windows_account(
         )
         .await;
     }
+    sync_backups(&state).await;
     Ok(Json(json!({ "mode": "app" })))
 }
 
@@ -362,6 +366,7 @@ async fn set_apps(
     check_app_ids(&state, &input.app_ids).await?;
     save_user_apps(&state, id, &input.app_ids).await?;
     apply_app_access(&state, &user).await?;
+    sync_backups_or_say(&state).await?;
     Ok(Json(json!({})))
 }
 
@@ -461,6 +466,7 @@ async fn set_windows_login(
         &input.win_password,
     )
     .await?;
+    sync_backups(&state).await;
     Ok(Json(json!({})))
 }
 
@@ -553,6 +559,7 @@ async fn set_desktop_mode(
     let mode = host::set_desktop_mode(&user.win_username, input.full, launch.as_ref())
         .await
         .map_err(host_error)?;
+    sync_backups(&state).await;
     if mode == "missing" {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -690,6 +697,7 @@ async fn delete_windows_account(
         ));
     }
     let folder_left = host::delete_any_account(&name, files).await.map_err(host_error)?;
+    sync_backups(&state).await;
     let with = if files { " and its files" } else { "" };
     activity::admin(&state.pool, None, &format!("Deleted Windows account {name}{with}")).await;
     note_folder_left(&state, None, &name, folder_left).await;
@@ -748,6 +756,7 @@ async fn set_account_desktop_mode(
     let launch = account_launch(&state, &name).await?;
     step_switch(&name, input.full);
     let mode = host::set_desktop_mode(&name, input.full, launch.as_ref()).await.map_err(host_error)?;
+    sync_backups(&state).await;
     if mode == "missing" {
         return Err(fail(StatusCode::CONFLICT, &format!("There is no Windows account named {name} on this computer.")));
     }
@@ -832,6 +841,7 @@ async fn enable_owner_access(State(state): State<AppState>, _: Admin, Json(input
 async fn disable_owner_access(State(state): State<AppState>, _: Admin) -> ApiResult {
     if let Some(user) = owner_user(&state).await? {
         db::delete_user(&state.pool, user.id).await?;
+        sync_backups(&state).await;
         activity::admin(&state.pool, Some(&user), "Turned off portal access to the owner's account").await;
     }
     settings::set(&state.pool, OWNER_USER_KEY, "").await?;
@@ -1306,6 +1316,9 @@ struct NewApp {
     /// "miracle" for Miracle; empty or "generic" for any other program.
     #[serde(default)]
     profile: String,
+    /// Miracle's backup folder, only when it can't be detected.
+    #[serde(default)]
+    backup_dir: String,
 }
 
 /// Trim a field; empty becomes `None` (no program / no folder set).
@@ -1347,6 +1360,63 @@ fn check_data_folder(work_dir: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Miracle's backup folder to store for an app: none when the portal can tell it
+/// from the program, else the one the administrator picked.
+async fn check_backup_dir(
+    chosen: &str,
+    profile: Option<&str>,
+    program: Option<&str>,
+    work_dir: Option<&str>,
+) -> Result<Option<String>, ApiError> {
+    if profile != Some(host::PROFILE_MIRACLE) {
+        return Ok(None);
+    }
+    if let Some(dir) = opt(chosen) {
+        miracle_backup::check_chosen(dir, program, work_dir).map_err(|why| bad(&why))?;
+        return Ok(Some(dir.to_string()));
+    }
+    if cfg!(windows) && detect_backup(program.unwrap_or_default(), work_dir).await.is_empty() {
+        return Err(bad("Miracle's backup folder couldn't be found. Choose the Miracle program again, or pick the backup folder."));
+    }
+    Ok(None)
+}
+
+async fn detect_backup(program: &str, work_dir: Option<&str>) -> Vec<String> {
+    let (program, work_dir) = (program.to_owned(), work_dir.map(str::to_owned));
+    tokio::task::spawn_blocking(move || miracle_backup::detect(&program, work_dir.as_deref()))
+        .await
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+struct FindBackup {
+    #[serde(default)]
+    program: String,
+    #[serde(default)]
+    work_dir: String,
+}
+
+async fn find_backup_folder(_: Admin, Json(input): Json<FindBackup>) -> ApiResult {
+    let folders = detect_backup(&input.program, opt(&input.work_dir)).await;
+    // Only Windows can look; elsewhere never ask for a folder.
+    Ok(Json(json!({ "folders": folders, "ask": cfg!(windows) && folders.is_empty() })))
+}
+
+/// Give and take away access to Miracle's backup folders after a change. Where
+/// the change itself already happened, a failure here is only logged.
+async fn sync_backups(state: &AppState) {
+    if let Err(e) = miracle_backup::sync(&state.pool, true).await {
+        tracing::warn!("setting up the Miracle backup folders: {e:#}");
+    }
+}
+
+/// The same, telling the administrator when it failed.
+async fn sync_backups_or_say(state: &AppState) -> Result<(), ApiError> {
+    miracle_backup::sync(&state.pool, true).await.map_err(|e| {
+        fail(StatusCode::BAD_GATEWAY, &format!("Saved, but Miracle's backup folder couldn't be set up: {e:#}"))
+    })
+}
+
 async fn create_app(
     State(state): State<AppState>,
     _: Admin,
@@ -1377,10 +1447,12 @@ async fn create_app(
         check_data_folder(dir)?;
     }
     let profile = check_profile(&input.profile, opt(&input.program), opt(&input.work_dir))?;
+    let backup_dir = check_backup_dir(&input.backup_dir, profile, opt(&input.program), opt(&input.work_dir)).await?;
     let id = db::create_app(
         &state.pool, key, name, hostname, port, opt(&input.program), opt(&input.work_dir), profile,
     )
     .await?;
+    db::set_backup_dir(&state.pool, id, backup_dir.as_deref()).await?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1396,6 +1468,9 @@ struct EditApp {
     work_dir: String,
     #[serde(default)]
     profile: String,
+    /// Miracle's backup folder, only when it can't be detected.
+    #[serde(default)]
+    backup_dir: String,
 }
 
 async fn update_app(
@@ -1423,10 +1498,12 @@ async fn update_app(
     if db::app_by_id(&state.pool, id).await?.is_none() {
         return Err(fail(StatusCode::NOT_FOUND, "That app no longer exists."));
     }
+    let backup_dir = check_backup_dir(&input.backup_dir, profile, opt(&input.program), opt(&input.work_dir)).await?;
     db::update_app(
         &state.pool, id, name, hostname, port, opt(&input.program), opt(&input.work_dir), profile,
     )
     .await?;
+    db::set_backup_dir(&state.pool, id, backup_dir.as_deref()).await?;
     // Users who have this app get the new program and folder. Different
     // Windows accounts are set up at once; portal users sharing one account
     // one after another, as before (the last one's program wins).
@@ -1452,6 +1529,7 @@ async fn update_app(
     }))
     .await;
     results.into_iter().collect::<Result<Vec<()>, ApiError>>()?;
+    sync_backups_or_say(state).await?;
     Ok(Json(json!({})))
 }
 
@@ -1461,5 +1539,6 @@ async fn delete_app(
     Path(id): Path<i64>,
 ) -> ApiResult {
     db::delete_app(&state.pool, id).await?;
+    sync_backups(&state).await;
     Ok(Json(json!({})))
 }

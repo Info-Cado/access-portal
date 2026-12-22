@@ -64,5 +64,8 @@ pub struct App {
     /// The kind of program: "miracle" (opened on its company folder and closed
     /// the Miracle way) or generic (`None`/"generic").
     pub profile: Option<String>,
+    /// Miracle's backup folder, when it had to be picked by hand (see
+    /// `miracle_backup`).
+    pub backup_dir: Option<String>,
     pub created_at: i64,
 }
