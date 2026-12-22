@@ -276,6 +276,7 @@ pub async fn set_backup_dir(pool: &SqlitePool, id: i64, dir: Option<&str>) -> Re
     Ok(())
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub async fn backup_grants(pool: &SqlitePool) -> Result<Vec<Grant>> {
     Ok(sqlx::query_as::<_, Grant>("SELECT account, sid, folder FROM backup_grants").fetch_all(pool).await?)
 }
