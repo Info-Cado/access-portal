@@ -892,17 +892,22 @@ fn check(folder: &str, stored: Option<String>, mut who: Who, repair: bool) -> an
     Ok(Closing { original, writers: who.writers, next: (!same).then_some(next), _pin: pin })
 }
 
-/// Set the folder's list, then find what inside still lets a writer in by
-/// permissions of its own, with what it has now.
+/// Set the folder's list (when it needs it), then find what inside still lets a
+/// writer in, with what it has now: by permissions of its own, or, for a file
+/// with a second name, by what the folder of that name passed to it. So this
+/// runs at every check.
 #[cfg(windows)]
 fn write(folder: &str, closing: Closing) -> anyhow::Result<Vec<Child>> {
     let path = std::path::Path::new(folder);
-    let Some(next) = &closing.next else { return Ok(Vec::new()) };
-    crate::win::set_dacl(path, &next.text(), next.protected)?;
-    tracing::info!("set the permissions of the Miracle backup folder {folder}");
+    if let Some(next) = &closing.next {
+        crate::win::set_dacl(path, &next.text(), next.protected)?;
+        tracing::info!("set the permissions of the Miracle backup folder {folder}");
+    }
     let mut open = Vec::new();
     let found = inside(path)?;
-    report_outside_names(&found, folder);
+    if closing.next.is_some() {
+        report_outside_names(&found, folder);
+    }
     for (child, is_dir) in found {
         // Which file this is, before its permissions are read.
         let Ok((volume, file)) = crate::win::file_id(&child) else {
@@ -917,7 +922,9 @@ fn write(folder: &str, closing: Closing) -> anyhow::Result<Vec<Child>> {
             }
             continue;
         };
-        let its_own = acl.protected || acl.aces.iter().any(|a| !a.inherited());
+        let its_own = acl.protected
+            || acl.aces.iter().any(|a| !a.inherited())
+            || !is_dir && crate::win::file_names(&child).is_ok_and(|names| names.len() > 1);
         if its_own && lets_in(&child, is_dir, &acl, &closing.writers)? {
             open.push(Child {
                 path: child.to_string_lossy().into_owned(),
@@ -1222,6 +1229,15 @@ mod tests {
         assert_eq!(can(&other_name) & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "the other name opens a backup");
         assert!(name_outside(&dir.join("Sun").join("cmp0003.zip"), &folder).unwrap().is_some());
         assert!(name_outside(&dir.join("Sun").join("cmp0001.zip"), &folder).unwrap().is_none());
+        // Someone rewrites the permissions where the other name is: the usual
+        // check (no repair) closes the backup again.
+        crate::win::set_dacl(&outside, &format!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{WRITER})"), true).unwrap();
+        assert_ne!(can(&other_name) & LIST, 0, "Windows passes it on to the other name");
+        let who = Who { writers: vec![WRITER.into()], admins: host::admin_accounts(), ..Who::default() };
+        let usual = check(&folder, Some(original.clone()), who, false).unwrap();
+        let found = write(&folder, usual).unwrap();
+        shut(&found, &[WRITER.to_string()]).unwrap();
+        assert_eq!(can(&other_name) & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "still open");
         for name in [r"Sun\cmp0001.zip", r"Mon\cmp0002.zip"] {
             let file = dir.join(name);
             let owner = crate::win::owner_sid(&file).unwrap();
@@ -1229,6 +1245,7 @@ mod tests {
             assert_eq!(can & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "{name}: {can:x}");
             assert_ne!(can & ADD_FILE, 0, "{name}: {can:x}");
         }
+        let theirs = elsewhere();
         // Something else under a recorded name is not touched.
         let mut swapped = open.clone();
         for child in &mut swapped {
@@ -1239,7 +1256,7 @@ mod tests {
         assert_eq!(crate::win::dacl_sddl(&dir.join("Mon")).unwrap(), day);
         give_back(&folder, &original, &open).unwrap();
         assert_eq!(all(), before);
-        assert_eq!(elsewhere(), untouched, "giving back went through the junction");
+        assert_eq!(elsewhere()[1..], theirs[1..], "giving back went through the junction");
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();

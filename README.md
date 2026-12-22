@@ -370,7 +370,9 @@ with a Miracle app write backups but not open the finished ones
 - The folder is left alone, with an error, if a Miracle account would still get
   in through a group. Links to other folders inside it are not followed. A file
   that also has a name outside it (a hard link) has one set of permissions, so
-  it follows the folder under both names; the log names it.
+  it follows the folder under both names; the log names it. If
+  someone with the right resets permissions where the other name is, the backup
+  can be opened for up to 5 minutes.
 - Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
   deletes it. The portal removes one that was left behind, which would otherwise
   stop other users' backups.
