@@ -51,11 +51,8 @@ pub const BATCH_FLAG_REPAIR: u8 = 2;
 const TILE_CACHE_SLOTS: usize = 192;
 /// Only cache lossless PNG tiles at least this big; tiny diffs aren't worth a slot.
 const TILE_CACHE_MIN_BYTES: usize = 256;
-/// Skip SHA-256 hashing for tiny sub-tiles that are too small to cache.
+/// Skip hashing for tiny sub-tiles that are too small to cache.
 const TILE_CACHE_MIN_PIXELS: usize = 16 * 16;
-/// Maximum time updated tiles may wait offscreen before being presented during
-/// sustained high-rate updates on a constrained link.
-const MAX_UNPRESENTED: std::time::Duration = std::time::Duration::from_millis(100);
 /// Many-colour regions smaller than this are not worth a lossy pass.
 const MIN_LOSSY_PIXELS: usize = 64 * 64;
 const JPEG_QUALITY: u8 = 90;
@@ -125,15 +122,19 @@ pub struct Tiles {
     /// Tiles that must be resent as a whole, losslessly — used when a video block
     /// goes quiet and its area needs a crisp repaint (the shadow there is stale).
     force: Vec<bool>,
-    /// Snapshot of tiles dirty at the start of the current multi-batch sweep;
-    /// once every tile in this mask has been sent, we present even if newer
-    /// changes arrived while sending (prevents present starvation).
+    /// Snapshot of tiles dirty at the start of the current multi-batch sweep.
+    /// When a frame spills past one batch budget, `frame` is frozen into `frozen`
+    /// and newer host updates queue into `pending_dirty`/`pending_force` until
+    /// every tile in `sweep_mask` has been sent and presented whole (zero tearing,
+    /// zero starvation).
     sweep_mask: Vec<bool>,
     sweep_active: bool,
+    frozen: Vec<u8>,
+    frozen_active: bool,
+    pending_dirty: Vec<bool>,
+    pending_force: Vec<bool>,
     /// True when at least one tile has been sent offscreen since the last present.
     unpresented: bool,
-    /// When the browser was last told to present its offscreen surface.
-    last_present: std::time::Instant,
     /// Set by `reset_cache_and_repaint`; cleared on the first emitted repair batch.
     repair_pending: bool,
     /// Where the next batch starts, so every tile gets its turn.
@@ -186,8 +187,11 @@ impl Tiles {
             force: vec![false; cols * rows],
             sweep_mask: vec![false; cols * rows],
             sweep_active: false,
+            frozen: Vec::new(),
+            frozen_active: false,
+            pending_dirty: vec![false; cols * rows],
+            pending_force: vec![false; cols * rows],
             unpresented: false,
-            last_present: std::time::Instant::now(),
             repair_pending: false,
             cursor: 0,
             lan,
@@ -237,8 +241,13 @@ impl Tiles {
         for ty in y0..=y1 {
             for tx in x0..=x1 {
                 let idx = ty * self.cols + tx;
-                self.dirty[idx] = true;
-                self.force[idx] = true;
+                if self.frozen_active {
+                    self.pending_dirty[idx] = true;
+                    self.pending_force[idx] = true;
+                } else {
+                    self.dirty[idx] = true;
+                    self.force[idx] = true;
+                }
             }
         }
     }
@@ -254,13 +263,26 @@ impl Tiles {
         let y1 = usize::from(rect.bottom).min(self.height - 1) / TILE;
         for ty in y0..=y1 {
             for tx in x0..=x1 {
-                self.dirty[ty * self.cols + tx] = true;
+                let idx = ty * self.cols + tx;
+                if self.frozen_active {
+                    self.pending_dirty[idx] = true;
+                } else {
+                    self.dirty[idx] = true;
+                }
             }
         }
     }
 
     pub fn has_dirty(&self) -> bool {
-        self.dirty.iter().any(|d| *d)
+        self.sweep_active
+            || self.dirty.iter().any(|d| *d)
+            || self.pending_dirty.iter().any(|d| *d)
+    }
+
+    /// True while a multi-batch frozen frame is mid-sweep and needs more batches
+    /// to present whole.
+    pub fn is_frozen(&self) -> bool {
+        self.frozen_active
     }
 
     /// True when earlier batches sent offscreen pixels without `BATCH_FLAG_PRESENT`
@@ -280,9 +302,30 @@ impl Tiles {
         self.lossy.fill(false);
         self.sweep_mask.fill(false);
         self.sweep_active = false;
+        self.frozen_active = false;
+        self.pending_dirty.fill(false);
+        self.pending_force.fill(false);
         self.unpresented = false;
         self.repair_pending = true;
         self.cursor = 0;
+    }
+
+    fn finish_frozen_sweep(&mut self) {
+        self.sweep_active = false;
+        self.sweep_mask.fill(false);
+        if self.frozen_active {
+            self.frozen_active = false;
+            for i in 0..self.dirty.len() {
+                if self.pending_dirty[i] {
+                    self.dirty[i] = true;
+                    self.pending_dirty[i] = false;
+                }
+                if self.pending_force[i] {
+                    self.force[i] = true;
+                    self.pending_force[i] = false;
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -314,18 +357,34 @@ impl Tiles {
         out.push(0); // flags (filled in once we know whether dirty tiles remain)
         let mut count: u16 = 0;
 
-        // Snapshot the current dirty set when starting a fresh sweep so we always
-        // present once every originally-dirty tile has been sent (no starvation).
-        if !refine && !self.sweep_active && self.has_dirty() {
-            self.sweep_mask.copy_from_slice(&self.dirty);
-            self.sweep_active = true;
+        // Snapshot the current dirty set when starting a fresh sweep. If this
+        // frame needs more than one batch, we freeze `frame` into `self.frozen`
+        // at the end of batch 1 so every remaining batch comes from the exact
+        // same frame snapshot (zero tearing) and finishes in finite batches
+        // even under continuous host changes (zero starvation).
+        if !refine && !self.sweep_active {
+            if !self.dirty.iter().any(|d| *d) && self.pending_dirty.iter().any(|d| *d) {
+                for i in 0..self.dirty.len() {
+                    if self.pending_dirty[i] {
+                        self.dirty[i] = true;
+                        self.pending_dirty[i] = false;
+                    }
+                    if self.pending_force[i] {
+                        self.force[i] = true;
+                        self.pending_force[i] = false;
+                    }
+                }
+            }
+            if self.dirty.iter().any(|d| *d) {
+                self.sweep_mask.copy_from_slice(&self.dirty);
+                self.sweep_active = true;
+                self.cursor = 0;
+            }
         }
 
-        // Exact scroll / window-drag copy detection: when a large area moved
-        // verbatim from the previous frame, emit a 17-byte FMT_COPY before tile
-        // diffing so moved tiles cost 0 bytes and 0 PNG CPU. Every copied pixel
-        // is verified byte-for-byte equal before emitting.
-        if !refine && self.initialized && self.cursor == 0 {
+        // Exact scroll / window-drag copy detection at the start of a fresh sweep
+        // (never mid-sweep on a frozen frame).
+        if !refine && !self.frozen_active && self.initialized && self.cursor == 0 {
             if let Some(cp) = self.detect_copy(frame, stride, bpp, skip) {
                 self.apply_copy(cp, stride, bpp);
                 put_copy(&mut out, cp);
@@ -335,7 +394,7 @@ impl Tiles {
 
         // Collect changed tiles in parallel waves up to `budget` actual bytes so
         // cache hits (2 bytes each) never split a small UI update across batches
-        // while keeping SHA-256 and PNG/JPEG packing off the session thread.
+        // while keeping hashing and PNG/JPEG packing off the session thread.
         self.last_lossy_rects.clear();
         let allow_lossy = !self.lossless_link;
         let comp = if self.lan && self.lossless_link {
@@ -349,15 +408,16 @@ impl Tiles {
         let total = self.dirty.len();
         let mut visited = 0usize;
         while visited < total && usize::from(count) < usize::from(u16::MAX) {
-            if (count > 0 && out.len() >= budget) || (!self.has_dirty() && !refine) {
+            let any_sweep = self.sweep_active && self.sweep_mask.iter().any(|m| *m);
+            if (count > 0 && out.len() >= budget) || (!any_sweep && !refine) {
                 break;
             }
             let mut jobs: Vec<Job> = Vec::new();
             let mut guess = 0usize;
             while visited < total {
                 let idx = self.cursor;
-                let is_dirty = self.dirty[idx];
-                if !is_dirty && !(refine && self.lossy[idx]) {
+                let in_sweep = if self.sweep_active { self.sweep_mask[idx] } else { self.dirty[idx] };
+                if !in_sweep && !(refine && self.lossy[idx]) {
                     self.cursor = (self.cursor + 1) % total;
                     visited += 1;
                     continue;
@@ -391,10 +451,11 @@ impl Tiles {
                     continue;
                 }
 
-                let (bx0, by0, bx1, by1, lossless_only) = if is_dirty && !self.force[idx] {
+                let src_frame: &[u8] = if self.frozen_active { &self.frozen } else { frame };
+                let (bx0, by0, bx1, by1, lossless_only) = if in_sweep && !self.force[idx] {
                     self.dirty[idx] = false;
                     self.sweep_mask[idx] = false;
-                    match self.changed_box(frame, stride, bpp, x0, y0, x1, y1) {
+                    match changed_box_buf(&self.shadow, src_frame, stride, bpp, x0, y0, x1, y1) {
                         Some((a, b, c, d)) => (a, b, c, d, false),
                         None => continue,
                     }
@@ -411,7 +472,7 @@ impl Tiles {
                 let mut rgb = Vec::with_capacity(w * h * 3);
                 for y in by0..by1 {
                     let row = y * stride + bx0 * bpp;
-                    let src = &frame[row..row + w * bpp];
+                    let src = &src_frame[row..row + w * bpp];
                     self.shadow[row..row + w * bpp].copy_from_slice(src);
                     for px in src.chunks_exact(bpp) {
                         rgb.extend_from_slice(&px[..3]);
@@ -465,20 +526,26 @@ impl Tiles {
             }
         }
 
-        let no_dirty = !self.has_dirty();
-        let sweep_finished = self.sweep_active && !self.sweep_mask.iter().any(|m| *m);
-        let present_due = refine || no_dirty || sweep_finished || self.last_present.elapsed() >= MAX_UNPRESENTED;
+        let sweep_remaining = self.sweep_active && self.sweep_mask.iter().any(|m| *m);
+        let sweep_finished = self.sweep_active && !sweep_remaining;
+        let present_due = refine || sweep_finished || !self.sweep_active;
+
+        // If this fresh sweep spilled past one batch budget, freeze the frame now
+        // so all remaining batches come from the exact same picture (zero tearing).
+        if !refine && sweep_remaining && !self.frozen_active {
+            if self.frozen.len() != frame.len() {
+                self.frozen.resize(frame.len(), 0);
+            }
+            self.frozen.copy_from_slice(frame);
+            self.frozen_active = true;
+        }
 
         if count == 0 {
             if self.unpresented && present_due {
                 self.unpresented = false;
-                self.last_present = std::time::Instant::now();
-                if no_dirty {
+                if sweep_finished || !self.sweep_active {
+                    self.finish_frozen_sweep();
                     self.cursor = 0;
-                }
-                if sweep_finished || no_dirty {
-                    self.sweep_active = false;
-                    self.sweep_mask.fill(false);
                 }
                 let mut flags = BATCH_FLAG_PRESENT;
                 if self.repair_pending {
@@ -489,10 +556,9 @@ impl Tiles {
                 out[7] = flags;
                 return Some(out);
             }
-            if no_dirty {
+            if sweep_finished || !self.sweep_active {
+                self.finish_frozen_sweep();
                 self.cursor = 0;
-                self.sweep_active = false;
-                self.sweep_mask.fill(false);
             }
             return None;
         }
@@ -506,14 +572,10 @@ impl Tiles {
         if present_due {
             flags |= BATCH_FLAG_PRESENT;
             self.unpresented = false;
-            self.last_present = std::time::Instant::now();
-            self.sweep_active = false;
-            self.sweep_mask.fill(false);
+            self.finish_frozen_sweep();
+            self.cursor = 0;
         } else {
             self.unpresented = true;
-        }
-        if no_dirty {
-            self.cursor = 0;
         }
         out[7] = flags;
         Some(out)
@@ -1053,44 +1115,45 @@ impl Tiles {
         }
     }
 
-    /// Smallest box inside the tile that differs from what the browser has.
-    #[allow(clippy::too_many_arguments)]
-    fn changed_box(
-        &self,
-        frame: &[u8],
-        stride: usize,
-        bpp: usize,
-        x0: usize,
-        y0: usize,
-        x1: usize,
-        y1: usize,
-    ) -> Option<(usize, usize, usize, usize)> {
-        let (mut top, mut bottom) = (usize::MAX, 0);
-        let (mut left, mut right) = (usize::MAX, 0);
-        for y in y0..y1 {
-            let start = y * stride + x0 * bpp;
-            let end = y * stride + x1 * bpp;
-            let (new, old) = (&frame[start..end], &self.shadow[start..end]);
-            if new == old {
-                continue;
-            }
-            top = top.min(y);
-            bottom = y + 1;
-            let first = new
-                .chunks_exact(bpp)
-                .zip(old.chunks_exact(bpp))
-                .position(|(a, b)| a != b)
-                .unwrap_or(0);
-            let last = new
-                .chunks_exact(bpp)
-                .zip(old.chunks_exact(bpp))
-                .rposition(|(a, b)| a != b)
-                .unwrap_or(x1 - x0 - 1);
-            left = left.min(x0 + first);
-            right = right.max(x0 + last + 1);
+}
+
+/// Smallest box inside the tile that differs from what the browser has.
+#[allow(clippy::too_many_arguments)]
+fn changed_box_buf(
+    shadow: &[u8],
+    frame: &[u8],
+    stride: usize,
+    bpp: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let (mut top, mut bottom) = (usize::MAX, 0);
+    let (mut left, mut right) = (usize::MAX, 0);
+    for y in y0..y1 {
+        let start = y * stride + x0 * bpp;
+        let end = y * stride + x1 * bpp;
+        let (new, old) = (&frame[start..end], &shadow[start..end]);
+        if new == old {
+            continue;
         }
-        (top != usize::MAX).then_some((left, top, right, bottom))
+        top = top.min(y);
+        bottom = y + 1;
+        let first = new
+            .chunks_exact(bpp)
+            .zip(old.chunks_exact(bpp))
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        let last = new
+            .chunks_exact(bpp)
+            .zip(old.chunks_exact(bpp))
+            .rposition(|(a, b)| a != b)
+            .unwrap_or(x1 - x0 - 1);
+        left = left.min(x0 + first);
+        right = right.max(x0 + last + 1);
     }
+    (top != usize::MAX).then_some((left, top, right, bottom))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1826,6 +1889,72 @@ mod tests {
         assert_eq!(ops4[0].2, FMT_COPY, "horizontal window drag must emit FMT_COPY first");
         browser.apply_batch(&b4);
         browser.assert_matches_rgba(&frame4);
+    }
+
+    #[test]
+    fn frozen_frame_never_tears_or_starves_under_slow_budget() {
+        let (w, h) = (768usize, 512usize);
+        let make_frame = |tag: u8| {
+            let mut f = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let p = (y * w + x) * 4;
+                    let ink = ((x * 13 + y * 7 + usize::from(tag) * 31) % 19) < 5;
+                    let c = if ink { [tag.wrapping_mul(40), 20, 200u8.wrapping_sub(tag * 30), 255] } else { [245, 245, 245, 255] };
+                    f[p..p + 4].copy_from_slice(&c);
+                }
+            }
+            f
+        };
+        let f1 = make_frame(1);
+        let f2 = make_frame(2);
+        let mut tiles = Tiles::new(w as u16, h as u16, f1.len(), false);
+        tiles.set_lossless_link(true); // force lossless so exact match holds immediately
+        let mut browser = VirtualBrowser::new(w, h);
+
+        // Start Frame 1 with a tiny budget (1500 B) so it spans multiple batches.
+        let mut live = f1.clone();
+        tiles.mark(&whole(w as u16, h as u16));
+        let b1 = tiles.next_batch(&live, w * 4, 4, 1, 1500, false, &[]).unwrap();
+        assert_eq!(b1[7] & BATCH_FLAG_PRESENT, 0, "first partial batch must not present");
+        assert!(tiles.is_frozen(), "multi-batch frame must freeze");
+        browser.apply_batch(&b1);
+
+        // Overwrite live framebuffer with Frame 2 mid-sweep AND sleep >110ms (past old MAX_UNPRESENTED).
+        live.copy_from_slice(&f2);
+        tiles.mark(&whole(w as u16, h as u16));
+        std::thread::sleep(std::time::Duration::from_millis(115));
+
+        // Drain the rest of Frame 1: must NOT present mid-sweep, must present exact Frame 1 at the end.
+        let mut seq = 2u32;
+        let mut presented_f1 = false;
+        for _ in 0..32 {
+            let b = tiles.next_batch(&live, w * 4, 4, seq, 1500, false, &[]).unwrap();
+            seq += 1;
+            browser.apply_batch(&b);
+            if b[7] & BATCH_FLAG_PRESENT != 0 {
+                presented_f1 = true;
+                browser.assert_matches_rgba(&f1);
+                break;
+            }
+        }
+        assert!(presented_f1, "frozen Frame 1 must finish and present without starving");
+        assert!(!tiles.is_frozen(), "freeze must clear after Frame 1 presents");
+        assert!(tiles.has_dirty(), "Frame 2 pending dirty marks must be preserved");
+
+        // Now drain Frame 2: must present exact Frame 2.
+        let mut presented_f2 = false;
+        for _ in 0..32 {
+            let b = tiles.next_batch(&live, w * 4, 4, seq, 1500, false, &[]).unwrap();
+            seq += 1;
+            browser.apply_batch(&b);
+            if b[7] & BATCH_FLAG_PRESENT != 0 {
+                presented_f2 = true;
+                browser.assert_matches_rgba(&f2);
+                break;
+            }
+        }
+        assert!(presented_f2, "Frame 2 must finish and present whole");
     }
 }
 
