@@ -545,6 +545,31 @@ impl Key {
         }
     }
 
+    /// The names of the key's values.
+    pub fn value_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for index in 0.. {
+            let mut name = [0u16; 512];
+            let mut len = name.len() as u32;
+            let rc = unsafe {
+                reg::RegEnumValueW(self.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+            };
+            if rc != 0 {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        names
+    }
+
+    /// A REG_BINARY value.
+    pub fn get_binary(&self, name: &str) -> Option<Vec<u8>> {
+        match self.query(name)? {
+            (reg::REG_BINARY, data) => Some(data),
+            _ => None,
+        }
+    }
+
     /// A REG_SZ or REG_EXPAND_SZ value, as stored (not expanded).
     pub fn get_string(&self, name: &str) -> Option<String> {
         match self.query(name)? {

@@ -33,6 +33,7 @@ pub fn router(state: AppState) -> Router {
         .route("/files", get(files_list))
         .route("/files/upload", post(files_upload).layer(DefaultBodyLimit::disable()))
         .route("/files/dl/:name", get(files_download))
+        .route("/files/printed/:id", post(print_done))
         .layer(axum::middleware::from_fn(refuse_cross_site))
         .with_state(state)
 }
@@ -1047,6 +1048,16 @@ async fn files_upload(
             .await;
     }
     Ok(Json(serde_json::json!({"name": final_name, "size": total})).into_response())
+}
+
+/// The browser has dealt with a print job; don't offer it again.
+async fn print_done(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    crate::print::done(&user_files_dir(&state, &user).await?, &id);
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[derive(Deserialize)]
