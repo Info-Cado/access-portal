@@ -320,6 +320,11 @@ fn hex(rights: u32) -> String {
     format!("0x{rights:x}")
 }
 
+/// The part of an account's SID naming who made it (a computer or a domain).
+fn issuer(sid: &str) -> &str {
+    sid.rsplit_once('-').map_or(sid, |(issuer, _)| issuer)
+}
+
 /// Delete Miracle's test file from `folder` if it was left there.
 fn remove_stale_probe(folder: &std::path::Path) -> bool {
     let probe = folder.join(PROBE);
@@ -548,8 +553,11 @@ fn other_accounts(errors: &mut Vec<String>) -> Vec<(String, String)> {
             }
         }
     }
+    // This computer's own accounts share the part before the last number, so a
+    // profile with it that is not listed belongs to a deleted account.
+    let here: HashSet<String> = known.iter().map(|s| issuer(s).to_string()).collect();
     for sid in crate::win::profile_sids() {
-        if !known.contains(&sid) {
+        if !here.contains(issuer(&sid)) {
             accounts.push((String::new(), sid));
         }
     }
