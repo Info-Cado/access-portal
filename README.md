@@ -494,14 +494,16 @@ from any app and the browser gets the document as a PDF:
 - **Chrome, Edge and Firefox on a computer:** the print window opens by itself
   as soon as the document has arrived. Turn that off in the menu (*Printing*)
   to get a **Print** button instead (the switch is hidden on phones, tablets and
-  Safari, where it would do nothing).
+  Safari, where it would do nothing). **Again** prints the same document once
+  more. The notice sits in the title bar row, beside the portal's menu.
 - **Phones, tablets and Safari:** a **Print** button appears, because these
   browsers only print after a tap. On iPhone and iPad it opens the share sheet
   (choose *Print*); elsewhere it opens the PDF, to print from there.
 
 Several jobs wait in line and are handled one at a time. The portal keeps the
 line, so after a reload or a lost connection a job is offered again with a
-**Print** button (for up to seven days). A job that is cancelled or cut off half
+**Print** button (for up to seven days). Where the browser's print window does
+not hold the page up, the next job waits for a click or a key. A job that is cancelled or cut off half
 way, or is larger than 200 MB, is not saved, and the browser says so. The web
 page cannot skip the browser's own print window.
 
@@ -514,7 +516,10 @@ supported by the Windows driver.
 
 Programs that print plain text to a dot-matrix printer (a "DOS mode") are turned
 into an A4 PDF: fixed-width letters, 80 or 132 columns fitted to the page, line
-and page breaks kept, bold and underline kept, pictures left out.
+and page breaks kept, bold and underline kept, pictures left out. UTF-8 and
+UTF-16 text is read too (the rupee sign prints as "Rs."). Text in Gujarati, Hindi
+and other scripts has no built-in font here: the program must print it in
+Windows mode. Text jobs are limited to 32 MB and 3000 pages.
 
 Each job is kept in the user's transfer folder, named after the document
 (`<document> <date time>.pdf`). The portal never deletes these files: a printed
