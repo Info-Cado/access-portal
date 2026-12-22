@@ -425,17 +425,19 @@ function Repair-Tests {
   Expect 'reinstall works' "$(Click 'wrapper-repair') $script:up $(PolicyValue $ts 'fDenyTSConnections')" 'done True 0'
 
   # --- an antivirus removes the DLL again while a failed reinstall is undone
-  function Lose-Dll($pro) {
+  function Lose-Dll($pro, $too) {
     Computer (Merge-Settings $older (Take-Sections (CrLf $good) $version @($patchCodes.Keys)) $version) @{}
-    $script:pro = $pro; $script:installFails = $true
-    $script:onSleep = { if (CutOff) { Remove-Item "$wrapDir\rdpwrap.dll" -ErrorAction SilentlyContinue } }
+    $script:pro = $pro; $script:installFails = $true; $script:alsoFails = $too
+    $script:onSleep = { if (CutOff) { Remove-Item "$wrapDir\rdpwrap.dll" -ErrorAction SilentlyContinue; if ($script:alsoFails) { & $script:alsoFails } } }
     $script:lost = Click 'wrapper-repair'
   }
   Lose-Dll $true
-  Like 'DLL lost: said' $lost "*Not everything could be put back (RDP Wrapper's program file). Windows' own Remote Desktop is used until then*click Repair*"
+  $own = "Windows' own Remote Desktop is used until RDP Wrapper is repaired. It lets in one person at a time."
+  $allow = 'llow RDP Wrapper in the antivirus and click Repair in Settings > This computer.'
+  Like 'DLL lost: said, with the antivirus advice once' $lost "RDP Wrapper did not install*and click Repair. Not everything could be put back ($dllGone). $own"
   Expect "DLL lost: Windows' own is used, and it works" "$(ServiceDll) up=$script:up $script:helper note=$(CutOff)" "$windowsDll up=True Running note=True"
   $was = State; $script:starts = 0
-  foreach ($n in 1, 2) { Like "DLL lost: automatic check $n says it" (Auto-Repair).detail "An earlier repair was cut off. *click Repair*" }
+  foreach ($n in 1, 2) { Like "DLL lost: automatic check $n says it" (Auto-Repair).detail "An earlier repair was cut off. Not everything could be put back ($dllGone). $own A$allow" }
   Expect 'DLL lost: and leaves the working one alone' "$(State) $script:starts" "$was 0"
   Like 'DLL lost, still blocked: the next click fails too' (Click) '*Everything was put back as it was.'
   Expect "DLL lost, still blocked: no worse" "$(ServiceDll) up=$script:up $script:helper note=$(CutOff)" "$windowsDll up=True Running note=False"
@@ -445,10 +447,25 @@ function Repair-Tests {
   Expect 'DLL lost, its copy too: a click still works' "$(Click) up=$script:up note=$(CutOff)" 'done up=True note=False'
   # Windows Home listens to nobody without RDP Wrapper, so there the automatic check does try.
   Lose-Dll $false
-  Like 'DLL lost, Home: automatic check' (Auto-Repair).detail '*could not repair it. An earlier repair was cut off.*click Repair*'
+  Like 'DLL lost, Home: does not say that somebody can connect' $lost "RDP Wrapper did not install*and click Repair. Not everything could be put back ($dllGone)."
+  Like 'DLL lost, Home: automatic check' (Auto-Repair).detail "*could not repair it. An earlier repair was cut off. Not everything could be put back ($dllGone). A$allow"
   Expect 'DLL lost, Home: never a missing file' "$(ServiceDll) $(CutOff)" "$windowsDll True"
   $script:onSleep = $null
   Expect 'DLL lost, Home, then allowed: put back' "$((Auto-Repair).result) up=$script:up $(ServiceDll) note=$(CutOff)" "repaired up=True $wrapDir\rdpwrap.dll note=False"
+
+  # The service does not start either: then a restart is needed as well.
+  Lose-Dll $true { $script:cannotStart = $true }
+  Like 'DLL lost, no start: said' $lost "*and click Repair. Not everything could be put back ($dllGone, the service does not start). Restart the computer first."
+  Like 'DLL lost, no start: automatic check' (Auto-Repair).detail "*Not everything could be put back ($dllGone, the service does not start). Restart the computer, a$allow"
+
+  # --- a note that cannot be read while the DLL is gone: the registration first, the
+  # note last, so that a click that is cut off in between loses nothing
+  Computer $older @{ a = $good }; $script:pro = $true; Save-State $true; Stop-RemoteDesktop; Remove-Item "$wrapDir\rdpwrap.dll"; [IO.File]::WriteAllText("$undoDir\state.json", '{')
+  function script:Move-Item { $script:seen = "$(ServiceDll) up=$script:up note=$(CutOff)"; throw 'cut off here' }
+  Expect 'unreadable, DLL gone: cut off at the move' (Click) 'cut off here'
+  Expect 'unreadable, DLL gone: safe by then' $script:seen "$windowsDll up=True note=True"
+  Remove-Item function:Move-Item
+  Expect 'unreadable, DLL gone: the next click finishes' "$(Click) up=$script:up note=$(CutOff) $(ServiceDll)" "done up=True note=False $wrapDir\rdpwrap.dll"
 
   # --- a note that cannot be read: a click goes on, the automatic check does not
   foreach ($text in '{"worked":tr', "`0`0`0", '', '{}') {

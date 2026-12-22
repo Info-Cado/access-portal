@@ -484,12 +484,19 @@ function Undo-State($click) {
   @($wrong | Select-Object -Unique) -join ', '
 }
 function CutOff { Test-Path "$undoDir\state.json" }
-function PutBackText($wrong) {
+# $said is what the admin reads before it, so that no advice comes twice.
+function PutBackText($wrong, $said) {
   if (-not $wrong) { return 'Everything was put back as it was.' }
   $next = if ($wrong -eq $unreadable) { 'Click Fix in Settings > This computer.' }
-    elseif ($wrong.Contains($dllGone)) { "Windows' own Remote Desktop is used until then, which lets in one person at a time. Allow RDP Wrapper in the antivirus and click Repair in Settings > This computer." }
-    else { 'Restart the computer; Access Portal then tries again.' }
-  "Not everything could be put back ($wrong). $next"
+    elseif (-not $wrong.Contains($dllGone)) { 'Restart the computer; Access Portal then tries again.' }
+    else {
+      # Not on Windows Home, and not when the service does not start.
+      if (Wait-Works 10) { "Windows' own Remote Desktop is used until RDP Wrapper is repaired. It lets in one person at a time." }
+      $more = $wrong -ne $dllGone
+      if ("$said" -like '*click Repair*') { if ($more) { 'Restart the computer first.' } }
+      else { "$(if ($more) { 'Restart the computer, allow' } else { 'Allow' }) RDP Wrapper in the antivirus and click Repair in Settings > This computer." }
+    }
+  (@("Not everything could be put back ($wrong).") + @($next)) -join ' '
 }
 
 # After a repair that was cut off (a power cut, say): tidy up if it had in fact
@@ -507,11 +514,12 @@ function Recover-Repair($click) {
   # The installer, which comes next, brings that file itself.
   if ($click -and $wrong -eq $dllGone) { return }
   if ($click -and $wrong -eq $unreadable) {
-    Remove-Item "$wrapDir\undo-unreadable" -Recurse -Force -ErrorAction SilentlyContinue
-    Move-Item $undoDir "$wrapDir\undo-unreadable" -Force -ErrorAction Stop
-    # As it was left, except that the service can run.
+    # As it was left, except that the service can run. The note goes last: if this is
+    # cut off, the next click does it again.
     if ((ServiceDll) -like '*rdpwrap.dll' -and -not (Test-Path "$wrapDir\rdpwrap.dll")) { Set-ItemProperty $termService ServiceDll $windowsDll -Type ExpandString }
     if ((ServiceStatus) -eq 'Stopped' -and (WhyOff) -ne 'service') { try { Start-RemoteDesktop } catch {} }
+    Remove-Item "$wrapDir\undo-unreadable" -Recurse -Force -ErrorAction SilentlyContinue
+    Move-Item $undoDir "$wrapDir\undo-unreadable" -Force -ErrorAction Stop
     return
   }
   if ($wrong -and (CutOff)) { throw "An earlier repair was cut off. $(PutBackText $wrong)" }
@@ -632,7 +640,7 @@ function Install-Wrapper($force, $auto) {
       if (-not $works) { throw "Remote Desktop does not answer with the settings for this Windows build ($version). $(if ($auto) { $clickFix } else { 'Try again in a few days.' })" }
     } catch {
       $what = try { Check-Space $_; "$_" } catch { "$_" }
-      throw "$what $(PutBackText (Undo-State (-not $auto)))"
+      throw "$what $(PutBackText (Undo-State (-not $auto)) $what)"
     }
     Close-Repair
     $true
