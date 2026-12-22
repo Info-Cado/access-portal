@@ -57,7 +57,7 @@ use serde_json::json;
 use crate::activity::Actor;
 use crate::tiles::Tiles;
 use crate::transport::{Incoming, Transport};
-use crate::video::{packet_message, Video, VideoEvent};
+use crate::video::{packet_message_grouped, Video, VideoEvent};
 use tokio::net::TcpStream;
 
 type TlsFramed = MovableTokioFramed<ironrdp_tls::TlsStream<TcpStream>>;
@@ -1434,8 +1434,9 @@ async fn session(
                             tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
                             send_json(io, json!({"t": "vstart", "b": block, "g": gen, "x": x, "y": y, "w": w, "h": h})).await?;
                         }
-                        VideoEvent::Packet { block, gen, keyframe, seq, data } => {
-                            io.send_binary(packet_message(block, gen, keyframe, seq, &data)).await?;
+                        VideoEvent::Packet { block, gen, keyframe, seq, group_id, group_count, data } => {
+                            io.send_binary(packet_message_grouped(block, gen, keyframe, seq, group_id, group_count, &data))
+                                .await?;
                         }
                         VideoEvent::Stop { block, rect } => {
                             // The browser's video pixels linger there; redraw it crisply.

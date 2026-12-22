@@ -52,8 +52,10 @@ const MIN_INTERVAL: Duration = Duration::from_millis(20);
 pub enum VideoEvent {
     /// A block became video: create a decoder for it at this position.
     Start { block: u8, gen: u8, x: u16, y: u16, w: u16, h: u16 },
-    /// One encoded frame for a block.
-    Packet { block: u8, gen: u8, keyframe: bool, seq: u32, data: Vec<u8> },
+    /// One encoded frame for a block. When `group_count > 1`, `group_id` ties all
+    /// blocks encoded from the same host framebuffer snapshot so the browser
+    /// presents them together with zero inter-block tearing.
+    Packet { block: u8, gen: u8, keyframe: bool, seq: u32, group_id: u32, group_count: u8, data: Vec<u8> },
     /// A block went quiet: tear its decoder down. The caller then sends a crisp
     /// tile for the area so it is lossless again.
     Stop { block: u8, rect: InclusiveRectangle },
@@ -134,6 +136,7 @@ pub struct Video {
     enabled: bool,
     blocks: Vec<Block>,
     last_encode: Instant,
+    frame_id: u32,
 }
 
 impl Video {
@@ -166,7 +169,7 @@ impl Video {
                 });
             }
         }
-        Self { enabled, blocks, last_encode: Instant::now() - MIN_INTERVAL }
+        Self { enabled, blocks, last_encode: Instant::now() - MIN_INTERVAL, frame_id: 0 }
     }
 
     /// Record a JPEG-encoded high-color tile inside `rect` along with its wire
@@ -275,7 +278,15 @@ impl Video {
                                 h: b.h as u16,
                             });
                             if let Some(data) = encode_block(b, data, stride, bpp) {
-                                events.push(VideoEvent::Packet { block, gen, keyframe: true, seq: 0, data });
+                                events.push(VideoEvent::Packet {
+                                    block,
+                                    gen,
+                                    keyframe: true,
+                                    seq: 0,
+                                    group_id: 0,
+                                    group_count: 1,
+                                    data,
+                                });
                                 b.seq = 1;
                             }
                         }
@@ -296,10 +307,33 @@ impl Video {
                 if let Some(data) = encode_block(b, data, stride, bpp) {
                     let seq = b.seq;
                     b.seq = b.seq.wrapping_add(1);
-                    events.push(VideoEvent::Packet { block, gen: b.gen, keyframe: false, seq, data });
+                    events.push(VideoEvent::Packet {
+                        block,
+                        gen: b.gen,
+                        keyframe: false,
+                        seq,
+                        group_id: 0,
+                        group_count: 1,
+                        data,
+                    });
                 }
             }
             b.dirty = false;
+        }
+        let pkt_count = events.iter().filter(|e| matches!(e, VideoEvent::Packet { .. })).count();
+        if pkt_count > 1 {
+            self.frame_id = self.frame_id.wrapping_add(1);
+            if self.frame_id == 0 {
+                self.frame_id = 1;
+            }
+            let gid = self.frame_id;
+            let gcount = pkt_count.min(63) as u8;
+            for ev in &mut events {
+                if let VideoEvent::Packet { group_id, group_count, .. } = ev {
+                    *group_id = gid;
+                    *group_count = gcount;
+                }
+            }
         }
         events
     }
@@ -331,7 +365,32 @@ fn encode_block(b: &mut Block, frame: &[u8], stride: usize, bpp: usize) -> Optio
     (!out.is_empty()).then_some(out)
 }
 
-/// Build one video packet's binary message.
+/// Build one video packet's binary message (single-block kind 3, or grouped kind 10).
+pub fn packet_message_grouped(
+    block: u8,
+    gen: u8,
+    keyframe: bool,
+    seq: u32,
+    group_id: u32,
+    group_count: u8,
+    data: &[u8],
+) -> Vec<u8> {
+    if group_count <= 1 || group_id == 0 {
+        return packet_message(block, gen, keyframe, seq, data);
+    }
+    let mut msg = Vec::with_capacity(data.len() + 16);
+    msg.push(10);
+    msg.push(block);
+    msg.push(gen);
+    msg.push((u8::from(keyframe)) | (group_count.min(63) << 1));
+    msg.extend_from_slice(&seq.to_le_bytes());
+    msg.extend_from_slice(&group_id.to_le_bytes());
+    msg.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    msg.extend_from_slice(data);
+    msg
+}
+
+/// Build one single-block video packet's binary message.
 pub fn packet_message(block: u8, gen: u8, keyframe: bool, seq: u32, data: &[u8]) -> Vec<u8> {
     let mut msg = Vec::with_capacity(data.len() + 12);
     msg.push(3);

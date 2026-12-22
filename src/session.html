@@ -602,6 +602,52 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   var VCODEC = "avc1.42E01E";
   var decoders = {}; // block index -> decoder state
+  var vgroups = {};  // group_id -> { expected, items: [{b, d, frame}], timer }
+  function vgroupDiscard(gid) {
+    var g = vgroups[gid];
+    if (!g) return;
+    if (g.timer) clearTimeout(g.timer);
+    delete vgroups[gid];
+    for (var i = 0; i < g.items.length; i++) {
+      try { g.items[i].frame.close(); } catch (e) {}
+    }
+  }
+  function vgroupFlush(gid) {
+    var g = vgroups[gid];
+    if (!g) return;
+    if (g.timer) clearTimeout(g.timer);
+    delete vgroups[gid];
+    // Drop any older incomplete groups so frames never jump backwards.
+    for (var k in vgroups) {
+      if (((gid - (+k)) | 0) > 0) vgroupDiscard(+k);
+    }
+    var items = g.items;
+    if (!items.length) return;
+    draw = draw.then(function () {
+      var minX = 1e9, minY = 1e9, maxX = 0, maxY = 0, drew = 0;
+      var surf = tileSurface();
+      for (var i = 0; i < items.length; i++) {
+        var it = items[i], d = it.d, f = it.frame;
+        if (!d.closed && decoders[it.b] === d) {
+          try {
+            surf.ctx.drawImage(f, d.x, d.y);
+            if (d.x < minX) minX = d.x;
+            if (d.y < minY) minY = d.y;
+            if (d.x + d.w > maxX) maxX = d.x + d.w;
+            if (d.y + d.h > maxY) maxY = d.y + d.h;
+            drew++;
+          } catch (e) {}
+        }
+        try { f.close(); } catch (e) {}
+      }
+      if (drew > 0 && tilePresented && !tileDamaged && maxX > minX && maxY > minY) {
+        ctx.drawImage(surf.canvas, minX, minY, maxX - minX, maxY - minY, minX, minY, maxX - minX, maxY - minY);
+        gstats.frames++;
+        painted();
+        if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+      }
+    });
+  }
   function vstop(b) {
     var d = decoders[b];
     if (d) {
@@ -609,15 +655,37 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} d.pendingFrame = null; }
       try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
       delete decoders[b];
+      for (var k in vgroups) {
+        var g = vgroups[k];
+        for (var i = g.items.length - 1; i >= 0; i--) {
+          if (g.items[i].d === d) {
+            try { g.items[i].frame.close(); } catch (e) {}
+            g.items.splice(i, 1);
+          }
+        }
+        if (g.expected > 1) g.expected--;
+        if (g.items.length >= g.expected) vgroupFlush(+k);
+      }
     }
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
-    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, pendingFrame: null, drawScheduled: false };
+    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, pendingFrame: null, drawScheduled: false, outMeta: [] };
     try {
       d.dec = new VideoDecoder({
         output: function (frame) {
+          var meta = d.outMeta.shift() || { gid: 0, expected: 1 };
           if (d.closed || decoders[b] !== d) { frame.close(); return; }
+          if (meta.expected > 1 && meta.gid) {
+            var grp = vgroups[meta.gid];
+            if (!grp) {
+              grp = { expected: meta.expected, items: [], timer: setTimeout(function () { vgroupFlush(meta.gid); }, 35) };
+              vgroups[meta.gid] = grp;
+            }
+            grp.items.push({ b: b, d: d, frame: frame });
+            if (grp.items.length >= grp.expected) vgroupFlush(meta.gid);
+            return;
+          }
           // Keep at most one decoded frame waiting on `draw` so slow image decodes
           // never let video frames pile up in memory while preserving strict order
           // behind any earlier tile batches (including FMT_COPY).
@@ -653,18 +721,24 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     } catch (e) { d.dec = null; }
     decoders[b] = d;
   }
-  function videoPacket(buf) {
+  function videoPacket(buf, grouped) {
     var v = new DataView(buf);
-    var b = v.getUint8(1), gen = v.getUint8(2), key = v.getUint8(3) === 1, seq = v.getUint32(4, true), len = v.getUint32(8, true);
+    var b = v.getUint8(1), gen = v.getUint8(2), fl = v.getUint8(3);
+    var key = (fl & 1) === 1, gcount = grouped ? (fl >> 1) : 1;
+    var seq = v.getUint32(4, true);
+    var gid = grouped ? v.getUint32(8, true) : 0;
+    var len = v.getUint32(grouped ? 12 : 8, true);
+    var off = grouped ? 16 : 12;
     var d = decoders[b];
     if (!d || !d.dec || d.gen !== gen) return; // no decoder, or a stale packet from a previous run
     if (seq < d.next) return;                 // already delivered (channel is reliable)
-    d.buf[seq] = { key: key, data: new Uint8Array(buf.slice(12, 12 + len)) };
+    d.buf[seq] = { key: key, gid: gid, gcount: gcount, data: new Uint8Array(buf.slice(off, off + len)) };
     // Release frames to the decoder strictly in sequence order.
     while (d.buf[d.next]) {
       var f = d.buf[d.next]; delete d.buf[d.next];
       if (d.started || f.key) {                // a decoder must start on a keyframe
         d.started = true;
+        d.outMeta.push({ gid: f.gid, expected: f.gcount });
         try { d.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: d.next * 33000, data: f.data })); } catch (e) { vstop(b); break; }
       }
       d.next++;
@@ -960,6 +1034,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     }); return; }
     if (m.t === "size") {
       for (var vb in decoders) vstop(vb);
+      for (var vg in vgroups) vgroupDiscard(+vg);
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
         sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
@@ -1017,7 +1092,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (kind === 8) { remoteImage(buf); return; }   // a picture copied in the session
     if (kind === 5) { gvideo(buf); return; }        // Windows' H.264 picture
     if (kind === 6) { gpixels(buf); return; }       // pixels the portal decoded
-    if (kind === 3) { videoPacket(buf); return; }   // one H.264 frame for a block
+    if (kind === 3) { videoPacket(buf, false); return; }   // one H.264 frame for a single block
+    if (kind === 10) { videoPacket(buf, true); return; }   // grouped multi-block H.264 frame
     if (kind !== 2) return;
     // A batch of changed tiles: decode them all, draw onto the offscreen surface,
     // and present the finished frame whole when the batch marks the frame complete.
