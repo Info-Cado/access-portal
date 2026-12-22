@@ -138,6 +138,12 @@ const LAN_REFINE_BYTES: usize = 128 * 1024;
 /// Photo areas are made lossless once the screen has been still this long
 /// (sooner would resend areas that are still moving).
 const REFINE_AFTER: Duration = Duration::from_millis(150);
+/// Strip-burst coalescing for hosts that send legacy 64-pixel bitmap strips
+/// without SurfaceCommands frame markers: wait briefly after a tall/band-aligned
+/// strip for sibling strips of the same Windows frame so motion never tears,
+/// while single small updates (typing/caret) flush immediately with 0 ms delay.
+const STRIP_QUIET: Duration = Duration::from_millis(4);
+const STRIP_MAX_HOLD: Duration = Duration::from_millis(9);
 /// Local network: measured link speeds (bytes a second, including the
 /// browser's unpacking) at which photo areas go lossless straight away, and
 /// below which they go back to JPEG first. Wired gigabit is well above the
@@ -1132,6 +1138,60 @@ fn fastpath_frame_markers(payload: &[u8]) -> (bool, bool) {
     (saw_begin, saw_end)
 }
 
+/// True when a legacy bitmap update looks like one horizontal band of a taller
+/// Windows frame (64-pixel strips), so a brief coalesce window should collect
+/// sibling strips before flushing. Small typing/caret rects return `false` and
+/// flush immediately with zero added delay.
+fn is_likely_strip(r: &ironrdp_pdu::geometry::InclusiveRectangle) -> bool {
+    let h = u32::from(r.bottom).saturating_sub(u32::from(r.top)) + 1;
+    let w = u32::from(r.right).saturating_sub(u32::from(r.left)) + 1;
+    h >= 48 || (w >= 96 && ((u32::from(r.bottom) + 1) % 64 == 0 || u32::from(r.top) % 64 == 0))
+}
+
+/// High-resolution sleep for strip-burst coalescing (~0.5 ms precision on
+/// Windows via `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`, without changing the
+/// global system timer period).
+#[cfg(windows)]
+async fn sleep_hires(d: Duration) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+    };
+    let ticks = -((d.as_nanos() / 100).max(1) as i64);
+    let _ = tokio::task::spawn_blocking(move || unsafe {
+        let h = CreateWaitableTimerExW(
+            std::ptr::null(),
+            std::ptr::null(),
+            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        );
+        if !h.is_null() {
+            if SetWaitableTimer(h, &ticks, 0, None, std::ptr::null(), 0) != 0 {
+                WaitForSingleObject(h, INFINITE);
+            }
+            CloseHandle(h);
+        } else {
+            std::thread::sleep(d);
+        }
+    })
+    .await;
+}
+
+#[cfg(not(windows))]
+async fn sleep_hires(d: Duration) {
+    tokio::time::sleep(d).await;
+}
+
+fn spawn_strip_timer(wait: Duration) -> tokio::sync::oneshot::Receiver<()> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        sleep_hires(wait).await;
+        let _ = tx.send(());
+    });
+    rx
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
     result: ConnectionResult,
@@ -1226,6 +1286,11 @@ async fn session(
     let mut saw_frame_markers = false;
     let mut in_frame = false;
     let mut frame_started_at = std::time::Instant::now();
+    // Bounded strip-burst coalescing when the host sends legacy 64px strips
+    // without FrameMarker: holds flush for a few ms until sibling strips arrive.
+    let mut strip_deadline: Option<std::time::Instant> = None;
+    let mut strip_burst_start: Option<std::time::Instant> = None;
+    let mut strip_wait: Option<tokio::sync::oneshot::Receiver<()>> = None;
     // Something is waiting to be sent. The host draws one frame as a burst of
     // updates; the loop below takes everything the host has already delivered
     // first and sends the moment nothing more is queued. No timer is involved,
@@ -1883,15 +1948,36 @@ async fn session(
             }
             // Reached only when neither the host nor the browser has anything
             // waiting (the branches above are tried first).
-            _ = std::future::ready(()), if flush_due && !in_frame => {
+            _ = std::future::ready(()), if flush_due && !in_frame && strip_deadline.is_none() => {
                 send_pending!();
+                continue;
+            }
+            _ = async {
+                match strip_wait.as_mut() {
+                    Some(rx) => { let _ = rx.await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                strip_wait = None;
+                if let Some(dl) = strip_deadline {
+                    let now = std::time::Instant::now();
+                    if now < dl {
+                        strip_wait = Some(spawn_strip_timer(dl - now));
+                        continue;
+                    }
+                }
+                strip_deadline = None;
+                strip_burst_start = None;
+                if flush_due && !in_frame {
+                    send_pending!();
+                }
                 continue;
             }
             _ = ticker.tick() => {
                 if in_frame && frame_started_at.elapsed() >= Duration::from_millis(80) {
                     in_frame = false;
                 }
-                if !in_frame {
+                if !in_frame && strip_deadline.is_none() {
                     send_pending!();
                 }
                 if last_keepalive.elapsed() >= KEEPALIVE {
@@ -2005,6 +2091,15 @@ async fn session(
                     }
                     if !in_frame {
                         flush_due = true;
+                        if !saw_frame_markers && (strip_burst_start.is_some() || is_likely_strip(&rect)) {
+                            let now = std::time::Instant::now();
+                            let start = *strip_burst_start.get_or_insert(now);
+                            let dl = (now + STRIP_QUIET).min(start + STRIP_MAX_HOLD);
+                            strip_deadline = Some(dl);
+                            if strip_wait.is_none() {
+                                strip_wait = Some(spawn_strip_timer(dl.saturating_duration_since(now)));
+                            }
+                        }
                     }
                     if let Some(t) = input_at.take() {
                         host_ms.push(t.elapsed().as_secs_f32() * 1000.0);
@@ -2066,6 +2161,9 @@ async fn session(
                                 tiles = None;
                                 video = None;
                                 in_frame = false;
+                                strip_deadline = None;
+                                strip_burst_start = None;
+                                strip_wait = None;
                                 (sent_seq, acked_seq) = (0, 0);
                                 // Numbering starts over: batches still on their way are forgotten.
                                 in_flight.clear();
@@ -2710,5 +2808,17 @@ mod tests {
         assert_eq!(fastpath_frame_markers(&make_pdu(FrameAction::Begin, 1)), (true, false));
         assert_eq!(fastpath_frame_markers(&make_pdu(FrameAction::End, 1)), (false, true));
         assert_eq!(fastpath_frame_markers(&[]), (false, false));
+    }
+
+    #[test]
+    fn strip_coalesce_skips_typing_and_catches_64px_bands() {
+        use ironrdp_pdu::geometry::InclusiveRectangle;
+        // Single typed character or short caret box: immediate 0 ms flush.
+        assert!(!is_likely_strip(&InclusiveRectangle { left: 120, top: 1020, right: 140, bottom: 1041 }));
+        assert!(!is_likely_strip(&InclusiveRectangle { left: 100, top: 1020, right: 320, bottom: 1041 }));
+        // 64-pixel horizontal strip from Windows legacy bitmap encoder: coalesce.
+        assert!(is_likely_strip(&InclusiveRectangle { left: 400, top: 192, right: 700, bottom: 255 }));
+        // Top piece of a tall dialog ending cleanly on a 64-pixel band boundary: coalesce.
+        assert!(is_likely_strip(&InclusiveRectangle { left: 400, top: 224, right: 700, bottom: 255 }));
     }
 }
