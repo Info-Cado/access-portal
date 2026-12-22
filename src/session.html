@@ -592,7 +592,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     ctx.drawImage(tileSurf.canvas, 0, 0);
   }
   var VCODEC = "avc1.42E01E";
-  var decoders = {};                     // block index -> decoder state
+  var decoders = {}, vPresentPending = false; // block index -> decoder state
   function vstop(b) {
     var d = decoders[b];
     if (d) { try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {} delete decoders[b]; }
@@ -605,9 +605,16 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         output: function (frame) {
           try {
             tileSurface().ctx.drawImage(frame, d.x, d.y);
-            ctx.drawImage(tileSurf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
-            painted();
-            if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+            if (!vPresentPending) {
+              vPresentPending = true;
+              requestAnimationFrame(function () {
+                vPresentPending = false;
+                tilePresent();
+                gstats.frames++;
+                painted();
+                if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+              });
+            }
           } catch (e) {}
           frame.close();
         },

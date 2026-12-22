@@ -71,7 +71,7 @@ impl Config {
             ice_credential: var("ICE_CREDENTIAL", ""),
             session_size: parse_session_size(&var("SESSION_SIZE", "auto")),
             video: var("VIDEO", "on") != "off",
-            egfx: var("EGFX", "on") != "off",
+            egfx: var("EGFX", "off") == "on",
             lan_mode: var("LAN_MODE", "on") != "off",
             session_ttl_secs: var("SESSION_TTL_SECS", "28800").parse().unwrap_or(28800),
             max_failed: var("MAX_FAILED", "5").parse().unwrap_or(5),

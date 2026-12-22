@@ -46,15 +46,19 @@ host with the stored Windows credentials, decodes the screen, and streams what
 changed to the browser; mouse and keyboard travel back the same way. The page is
 `src/session.html`.
 
-### The screen: Windows' own H.264 (`src/gfx.rs`)
+### The screen: tiles + motion hybrid (`src/tiles.rs`, `src/video.rs`) and optional Windows H.264 (`src/gfx.rs`)
 
-Sessions use Windows' graphics pipeline (MS-RDPEGFX). Windows encodes the
-screen as H.264 on the host's graphics card (NVIDIA, Intel or AMD encoder) at up
-to 60 frames a second, and the portal passes it to the browser untouched; the
-browser decodes it with its own hardware decoder (WebCodecs). The portal only
-decodes the few lossless updates Windows sends (ClearCodec, planar) and passes
-fills, copies and cache commands through, so each browser applies exactly what
-Windows drew, in order.
+By default (`EGFX=off`), both local-network and internet sessions stream the
+screen through Windows' `SurfaceCommands` (`FrameMarker` Begin/End +
+`FrameAcknowledge`) into the portal's tile + motion-hybrid encoder. This keeps
+ClearType text bit-exact lossless on every link, eliminates strip-by-strip
+tearing, reuses repeated tiles from a browser cache, and moves scrolled tables
+or dragged windows as an exact 17-byte surface copy (`FMT_COPY`) instead of
+re-encoding them.
+
+Windows' graphics pipeline (MS-RDPEGFX, `EGFX=on`) remains available as an
+opt-in mode: Windows encodes the screen as H.264 (AVC444) on the host's graphics
+card at up to 60 frames a second, and the portal forwards it to WebCodecs.
 
 - Windows on this kind of host sends H.264 as AVC444: two 4:2:0 pictures per
   frame in one stream. The browser decodes both and draws the main view, a full
@@ -127,10 +131,14 @@ The screen is a grid of 256-pixel tiles. Only the part of a tile that really
 differs from what the browser already shows is sent:
 
 - uniform solid-colour regions as a 16-byte fill command (no PNG encode or decode);
-- text and UI (up to 256 colours) as palette PNG with no row filter: lossless and
-  very small, on both local-network and internet links;
-- photo-like areas as JPEG first and a lossless PNG once things go quiet, unless
-  the lossless tile is nearly as small, in which case it is sent straight away;
+- scrolled tables and dragged windows as a verified, byte-for-byte exact 17-byte
+  surface copy command (`FMT_COPY`) before tile diffing;
+- text and UI (up to 256 colours) as palette PNG with link-aware compression
+  (`Fast` + `Adaptive` on gigabit LAN, `Balanced` + `NoFilter` on Wi-Fi/normal
+  internet, `High` + `NoFilter` on slow links under 2 Mbit/s), packed in
+  parallel across CPU cores;
+- photo-like areas as JPEG 4:4:4 first and a lossless PNG once the screen has
+  been still for 150 ms with no batches in flight;
 - repeated lossless tiles (for example closing a dialog or switching tabs) hit a
   192-slot SHA-256 content-addressed cache in the browser and resend as a 2-byte
   reference.

@@ -51,11 +51,7 @@ const TILE_CACHE_MIN_BYTES: usize = 256;
 /// Many-colour regions smaller than this are not worth a lossy pass.
 const MIN_LOSSY_PIXELS: usize = 64 * 64;
 const JPEG_QUALITY: u8 = 90;
-/// Local network: a many-colour area whose fast lossless picture is bigger than
-/// a quarter of its raw pixels is photo-like (text and windows pack to well
-/// under a tenth), and worth a JPEG first.
-const PHOTO_SHARE: usize = 4;
-/// Local network: tiles packed on at most this many cores at once.
+/// Tiles packed on at most this many cores at once.
 const MAX_THREADS: usize = 8;
 
 /// Content-addressed lossless tile cache mirrored on the browser.
@@ -121,10 +117,15 @@ pub struct Tiles {
     lan: bool,
     /// Local network: the link is fast enough for lossless photos too.
     lossless_link: bool,
+    /// Slow internet link (< ~2 Mbit/s): spend more PNG CPU for fewer bytes.
+    slow_link: bool,
     /// Exact content-addressed cache of recently sent lossless PNG tiles.
     cache: TileCache,
     /// True once at least one frame has been sent (shadow matches the browser).
     initialized: bool,
+    /// Tiles sent as JPEG in the last batch (high-color non-copyable motion,
+    /// candidates for the H.264 motion-hybrid layer).
+    last_lossy_rects: Vec<InclusiveRectangle>,
 }
 
 /// One changed area of a tile, waiting to be packed.
@@ -156,8 +157,10 @@ impl Tiles {
             cursor: 0,
             lan,
             lossless_link: false,
+            slow_link: false,
             cache: TileCache::new(TILE_CACHE_SLOTS),
             initialized: false,
+            last_lossy_rects: Vec::new(),
         }
     }
 
@@ -165,6 +168,19 @@ impl Tiles {
     /// losslessly at once (otherwise they go as JPEG first).
     pub fn set_lossless_link(&mut self, on: bool) {
         self.lossless_link = on;
+    }
+
+    /// Internet: whether the link is slow enough (< ~2 Mbit/s) to use higher
+    /// PNG compression (`High` + `NoFilter`) to save extra bytes.
+    pub fn set_slow_link(&mut self, on: bool) {
+        self.slow_link = on;
+    }
+
+    /// Tile rectangles encoded as JPEG in the most recent batch, so the motion
+    /// hybrid only activates on genuine high-color non-copyable motion (video,
+    /// photo animation) rather than crisp UI text or dragged dialogs.
+    pub fn take_lossy_rects(&mut self) -> Vec<InclusiveRectangle> {
+        std::mem::take(&mut self.last_lossy_rects)
     }
 
     /// Some tiles were sent as JPEG and wait for their lossless version.
@@ -253,11 +269,11 @@ impl Tiles {
             }
         }
 
-        // Local network: areas are collected first and packed together on
-        // several cores. Their packed size is not known yet, so the budget is
-        // checked against a rough guess.
+        // Collect all changed tiles up to `budget` and pack them in parallel
+        // across cores on both local-network and internet links.
         let mut jobs: Vec<Job> = Vec::new();
         let mut guess = 0usize;
+        self.last_lossy_rects.clear();
 
         let total = self.dirty.len();
         for step in 0..total {
@@ -334,24 +350,31 @@ impl Tiles {
                 continue;
             }
 
-            if self.lan {
-                // Indexed/text tiles pack much smaller than raw, photos about half.
-                guess += rgb.len() / 2;
-                jobs.push(Job { idx, x: bx0, y: by0, w, h, rgb, hash, lossless_only, full_tile });
-                continue;
-            }
-            let Some((fmt, data)) = encode(&rgb, w, h, !lossless_only) else {
-                continue;
-            };
-            self.note_sent(idx, fmt, lossless_only || full_tile);
-            self.emit_encoded(&mut out, bx0, by0, fmt, &data, hash);
-            count += 1;
+            // Estimate packed size conservatively so batches respect `budget`
+            // while still packing a full UI frame in parallel across cores.
+            guess += if self.lan { rgb.len() / 2 } else { (rgb.len() / 6).max(2048) };
+            jobs.push(Job { idx, x: bx0, y: by0, w, h, rgb, hash, lossless_only, full_tile });
         }
 
         if !jobs.is_empty() {
             let allow_lossy = !self.lossless_link;
-            for (job, packed) in jobs.iter().zip(pack_all(&jobs, allow_lossy)) {
+            let comp = if self.lan && self.lossless_link {
+                png::Compression::Fast
+            } else if !self.lan && self.slow_link {
+                png::Compression::High
+            } else {
+                png::Compression::Balanced
+            };
+            for (job, packed) in jobs.iter().zip(pack_all(&jobs, allow_lossy, comp)) {
                 let Some((fmt, data)) = packed else { continue };
+                if fmt == FMT_JPEG {
+                    self.last_lossy_rects.push(InclusiveRectangle {
+                        left: job.x as u16,
+                        top: job.y as u16,
+                        right: (job.x + job.w).saturating_sub(1) as u16,
+                        bottom: (job.y + job.h).saturating_sub(1) as u16,
+                    });
+                }
                 self.note_sent(job.idx, fmt, job.lossless_only || job.full_tile);
                 self.emit_encoded(&mut out, job.x, job.y, fmt, &data, job.hash);
                 count += 1;
@@ -1010,15 +1033,15 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
     Some((palette, indices))
 }
 
-/// Local network: pack every job, spread over several cores when there is
-/// enough to do. Results are in the jobs' order.
-fn pack_all(jobs: &[Job], allow_lossy: bool) -> Vec<Option<(u8, Vec<u8>)>> {
+/// Pack every job, spread over several cores when there is enough to do.
+/// Results are returned in the jobs' order.
+fn pack_all(jobs: &[Job], allow_lossy: bool, comp: png::Compression) -> Vec<Option<(u8, Vec<u8>)>> {
     let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
     // Starting threads costs more than packing a few small areas.
     let threads = if pixels < 128 * 128 { 1 } else { cores.min(jobs.len()) };
     if threads <= 1 {
-        return jobs.iter().map(|j| pack_lan(j, allow_lossy)).collect();
+        return jobs.iter().map(|j| pack_tile(j, allow_lossy, comp)).collect();
     }
     let mut results: Vec<Option<(u8, Vec<u8>)>> = (0..jobs.len()).map(|_| None).collect();
     // Hand out jobs round robin, so big and small areas mix on every core.
@@ -1030,7 +1053,7 @@ fn pack_all(jobs: &[Job], allow_lossy: bool) -> Vec<Option<(u8, Vec<u8>)>> {
                         .enumerate()
                         .skip(t)
                         .step_by(threads)
-                        .map(|(i, j)| (i, pack_lan(j, allow_lossy)))
+                        .map(|(i, j)| (i, pack_tile(j, allow_lossy, comp)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -1046,30 +1069,35 @@ fn pack_all(jobs: &[Job], allow_lossy: bool) -> Vec<Option<(u8, Vec<u8>)>> {
     results
 }
 
-/// Local network: palette PNG for UI/text (<= 256 colours, smaller AND faster
-/// than 24-bit RGB PNG), otherwise fast RGB PNG or a JPEG for photo-like areas
-/// when lossy is allowed and the JPEG is less than half the size.
-///
-/// On links under 320 Mbit/s (`allow_lossy` = true, e.g. Wi-Fi), palette tiles
-/// use `Balanced` + `NoFilter` (~3.8x smaller than 24-bit RGB `Fast` in ~2.5 ms
-/// across 8 cores, saving far more radio time than the CPU cost). On gigabit
-/// (`allow_lossy` = false), `Fast` + `Adaptive` (~2.1x smaller in <0.5 ms).
-fn pack_lan(job: &Job, allow_lossy: bool) -> Option<(u8, Vec<u8>)> {
+/// Pick the cheapest faithful encoding for one tile at the link's compression tier:
+/// - `<= 256` colours (text/UI): lossless indexed palette PNG (`Fast` + `Adaptive`
+///   on gigabit, `Balanced` + `NoFilter` on Wi-Fi/internet, `High` + `NoFilter`
+///   on slow internet links).
+/// - `> 256` colours (photos/gradients): on non-gigabit links, try JPEG 4:4:4
+///   first (~0.3 ms) and send it directly when clearly photographic, avoiding a
+///   wasteful throwaway RGB PNG encode; otherwise encode lossless RGB PNG.
+fn pack_tile(job: &Job, allow_lossy: bool, comp: png::Compression) -> Option<(u8, Vec<u8>)> {
     let (w, h, rgb) = (job.w, job.h, &job.rgb);
     if let Some((palette, indices)) = extract_palette(rgb, w, h) {
-        let comp = if allow_lossy { png::Compression::Balanced } else { png::Compression::Fast };
         return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), comp)
             .map(|d| (FMT_PNG, d));
     }
-    let exact = png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)?;
-    if allow_lossy && !job.lossless_only && w * h >= MIN_LOSSY_PIXELS && exact.len() > rgb.len() / PHOTO_SHARE {
+    if allow_lossy && !job.lossless_only && w * h >= MIN_LOSSY_PIXELS {
         if let Some(lossy) = jpeg(rgb, w, h) {
+            // Clearly photographic (JPEG is under 1/6 of raw RGB): skip the
+            // slow throwaway RGB PNG encode; sharpening replaces it once still.
+            if lossy.len() * 6 < rgb.len() {
+                return Some((FMT_JPEG, lossy));
+            }
+            let exact = png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)?;
             if lossy.len() * 2 < exact.len() {
                 return Some((FMT_JPEG, lossy));
             }
+            return Some((FMT_PNG, exact));
         }
     }
-    Some((FMT_PNG, exact))
+    let rgb_comp = if matches!(comp, png::Compression::Fast) { png::Compression::Fast } else { png::Compression::Balanced };
+    png_image(w, h, png::ColorType::Rgb, rgb, None, rgb_comp).map(|d| (FMT_PNG, d))
 }
 
 /// JPEG without chroma subsampling, so coloured edges (text on photos) stay sharp.
@@ -1082,28 +1110,6 @@ fn jpeg(rgb: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
     encoder.encode(rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
     Some(out)
-}
-
-/// Pick the cheapest faithful encoding for one RGB region.
-fn encode(rgb: &[u8], w: usize, h: usize, allow_lossy: bool) -> Option<(u8, Vec<u8>)> {
-    // Up to 256 distinct colours: a palette image is lossless and compresses far
-    // better than full colour. This is the common case for text and UI.
-    if let Some((palette, indices)) = extract_palette(rgb, w, h) {
-        return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), png::Compression::Balanced)
-            .map(|d| (FMT_PNG, d));
-    }
-    if allow_lossy && w * h >= MIN_LOSSY_PIXELS {
-        if let Some(out) = jpeg(rgb, w, h) {
-            // A lossy tile is followed later by a lossless one, so it only pays
-            // off when it is much smaller. Otherwise send the lossless tile now.
-            let lossless = png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Balanced);
-            return match lossless {
-                Some(exact) if exact.len() <= out.len() * 2 => Some((FMT_PNG, exact)),
-                _ => Some((FMT_JPEG, out)),
-            };
-        }
-    }
-    png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Balanced).map(|d| (FMT_PNG, d))
 }
 
 /// Losslessly encode a 24-bit RGB rectangle as a PNG, using an indexed palette

@@ -122,20 +122,21 @@ struct Extras {
 /// Windows currently shows only the first character of a longer name sent by
 /// the RDP library, so a one-letter name keeps the path predictable.
 pub const DRIVE_NAME: &str = "P";
-/// Soft cap on one batch of screen updates. Small batches keep a slow link
-/// responsive: what is not sent yet stays pending and is superseded by newer
-/// pixels instead of queueing up behind them.
-const BATCH_BYTES: usize = 48 * 1024;
+/// Soft cap on one batch of screen updates over the internet. Large enough that
+/// a typical UI frame (Page Down, dialog open) fits in one batch (one RTT),
+/// while still capping huge full-screen photo changes.
+const BATCH_BYTES: usize = 256 * 1024;
+/// Smaller batch cap on slow internet / mobile links (< 2 Mbit/s).
+const SLOW_BATCH_BYTES: usize = 128 * 1024;
 /// On the local network the link is never the bottleneck: send everything
 /// that changed at once, so the browser paints the whole change in one go
 /// instead of a strip at a time.
 const LAN_BATCH_BYTES: usize = 64 * 1024 * 1024;
-/// Local network: lossless refreshes of photo areas sent as JPEG go in pieces
-/// of about this size, one at a time, so a new change never waits long behind
-/// one (about 20 ms on Wi-Fi).
+/// Lossless refreshes of photo areas sent as JPEG go in pieces of about this
+/// size, one at a time, so a new change never waits long behind one.
 const LAN_REFINE_BYTES: usize = 128 * 1024;
-/// Local network: photo areas are made lossless once the screen has been still
-/// this long (sooner would resend areas that are still moving).
+/// Photo areas are made lossless once the screen has been still this long
+/// (sooner would resend areas that are still moving).
 const REFINE_AFTER: Duration = Duration::from_millis(150);
 /// Local network: measured link speeds (bytes a second, including the
 /// browser's unpacking) at which photo areas go lossless straight away, and
@@ -143,8 +144,13 @@ const REFINE_AFTER: Duration = Duration::from_millis(150);
 /// first; Wi-Fi is usually below the second.
 const LOSSLESS_ON_RATE: f64 = 40e6;
 const LOSSLESS_OFF_RATE: f64 = 20e6;
+/// Internet: measured link speeds (bytes a second) below which we switch to
+/// higher PNG compression (`High` + `NoFilter`) and smaller batches.
+const SLOW_ON_RATE: f64 = 250_000.0;  // 2 Mbit/s
+const SLOW_OFF_RATE: f64 = 375_000.0; // 3 Mbit/s
 /// Batches smaller than this say more about the round trip than the speed.
 const RATE_SAMPLE_BYTES: usize = 128 * 1024;
+const WAN_RATE_SAMPLE_BYTES: usize = 32 * 1024;
 /// How many batches may be on their way to the browser at once. With the
 /// unordered direct channel, a lost batch is resent without blocking the others,
 /// so a few in flight keeps a high-latency link busy without bloating it.
@@ -1132,8 +1138,10 @@ async fn session(
     // never use them, saving ~33 MB RAM at 4K on connect and resize).
     let mut tiles: Option<Tiles> = None;
     let mut video: Option<Video> = None;
-    // A whole screen change goes as one batch on the local network.
-    let batch_bytes = if lan { LAN_BATCH_BYTES } else { BATCH_BYTES };
+    // A whole screen change goes as one batch on the local network; on the
+    // internet the cap adapts to measured link speed.
+    let mut batch_bytes = if lan { LAN_BATCH_BYTES } else { BATCH_BYTES };
+    let mut slow_wan = false;
     tracing::debug!("session start: video_ok={video_ok}");
     // Graphics pipeline: frames Windows sent so far, acknowledged as the browser draws them.
     let mut gfx_frames_drawn: u32 = 0;
@@ -1226,7 +1234,7 @@ async fn session(
             let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
             let refine = refine_due!();
             if sendable!() {
-                let budget = if refine && lan { LAN_REFINE_BYTES } else { batch_bytes };
+                let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
                 if let Some(batch) = tiles.as_mut().and_then(|t| {
                     t.next_batch(
                         image.data(),
@@ -1238,6 +1246,17 @@ async fn session(
                         &skip,
                     )
                 }) {
+                    if video_ok {
+                        if let Some(t) = tiles.as_mut() {
+                            let lossy_rects = t.take_lossy_rects();
+                            if !lossy_rects.is_empty() {
+                                let v = video.get_or_insert_with(|| Video::new(image.width(), image.height(), true));
+                                for r in lossy_rects {
+                                    v.mark(&r);
+                                }
+                            }
+                        }
+                    }
                     sent_seq = sent_seq.wrapping_add(1);
                     tstat.batches += 1;
                     tstat.bytes_out += batch.len();
@@ -1557,6 +1576,23 @@ async fn session(
                                         "local link measured at {:.0} Mbit/s: photo areas {}",
                                         link.rate.unwrap_or(0.0) * 8.0 / 1e6,
                                         if fast { "lossless at once" } else { "as JPEG first" }
+                                    );
+                                }
+                            } else if bytes >= WAN_RATE_SAMPLE_BYTES && secs > 0.0 {
+                                let sample = bytes as f64 / secs;
+                                let rate = link.rate.map_or(sample, |r| r * 0.7 + sample * 0.3);
+                                link.rate = Some(rate);
+                                let next_slow = if slow_wan { rate < SLOW_OFF_RATE } else { rate < SLOW_ON_RATE };
+                                if next_slow != slow_wan {
+                                    slow_wan = next_slow;
+                                    batch_bytes = if slow_wan { SLOW_BATCH_BYTES } else { BATCH_BYTES };
+                                    if let Some(t) = tiles.as_mut() {
+                                        t.set_slow_link(slow_wan);
+                                    }
+                                    tracing::debug!(
+                                        "internet link measured at {:.1} Mbit/s: {} compression",
+                                        rate * 8.0 / 1e6,
+                                        if slow_wan { "high" } else { "balanced" }
                                     );
                                 }
                             }
@@ -1883,12 +1919,16 @@ async fn session(
                     let t = tiles.get_or_insert_with(|| {
                         let mut t = Tiles::new(image.width(), image.height(), image.data().len(), lan);
                         t.set_lossless_link(link.lossless);
+                        t.set_slow_link(slow_wan);
                         t
                     });
                     t.mark(&rect);
-                    if video_ok {
-                        let v = video.get_or_insert_with(|| Video::new(image.width(), image.height(), true));
-                        v.mark(&rect);
+                    // Only keep already-active video blocks fed here; new blocks
+                    // are promoted only when tiles emit high-color lossy JPEGs.
+                    if let Some(v) = video.as_mut() {
+                        if !v.active_rects().is_empty() {
+                            v.mark(&rect);
+                        }
                     }
                     if !in_frame {
                         flush_due = true;
@@ -2122,11 +2162,11 @@ impl LinkMeter {
     }
 }
 
-/// Whether JPEG areas should be sharpened now: nothing new to send and some
-/// JPEG areas left, and on the local network the screen has been still for a
-/// moment and no batch is on its way.
-fn refine_due(lan: bool, dirty: bool, lossy: bool, still: Duration, in_flight: u32) -> bool {
-    !dirty && lossy && (!lan || (still >= REFINE_AFTER && in_flight == 0))
+/// Whether JPEG areas should be sharpened now: nothing new to send, some
+/// JPEG areas left, the screen has been still for a moment, and no batch is
+/// still in flight (prevents wasting bandwidth sharpening during motion).
+fn refine_due(_lan: bool, dirty: bool, lossy: bool, still: Duration, in_flight: u32) -> bool {
+    !dirty && lossy && still >= REFINE_AFTER && in_flight == 0
 }
 
 /// Per-second counters for the tile path (diagnostics only).
@@ -2434,8 +2474,9 @@ mod tests {
         assert!(!refine_due(true, false, true, still, 1), "a batch is on its way");
         assert!(!refine_due(true, true, true, still, 0), "new changes go first");
         assert!(!refine_due(true, false, false, still, 0), "nothing to sharpen");
-        // Over the internet: as before, as soon as nothing new is waiting.
-        assert!(refine_due(false, false, true, moving, 3));
+        // Over the internet: also waits for stillness and empty flight window.
+        assert!(!refine_due(false, false, true, moving, 3));
+        assert!(refine_due(false, false, true, still, 0));
     }
 
     #[test]

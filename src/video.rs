@@ -37,8 +37,8 @@ const STEP_UP: u8 = 3;
 const CAP: u8 = 15;
 /// Per-block H.264 bitrate ceiling.
 const BITRATE_BPS: u32 = 2_000_000;
-/// Fastest video cadence (~33 fps).
-const MIN_INTERVAL: Duration = Duration::from_millis(30);
+/// Fastest video cadence (~50 fps).
+const MIN_INTERVAL: Duration = Duration::from_millis(20);
 
 /// What the session loop should do with the browser after a `step`.
 pub enum VideoEvent {
@@ -192,7 +192,7 @@ impl Video {
 fn make_encoder() -> Option<Encoder> {
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(BITRATE_BPS))
-        .max_frame_rate(FrameRate::from_hz(33.0))
+        .max_frame_rate(FrameRate::from_hz(50.0))
         .rate_control_mode(RateControlMode::Bitrate)
         // Required for the bitrate cap to take effect; drops a frame under pressure.
         .skip_frames(true);
