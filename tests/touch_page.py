@@ -32,9 +32,9 @@ stub = r'''<script>
     x.fillStyle = "#222"; for (var r = 0; 90 + r * 26 < h - 70; r++) { x.fillText("Item " + (r + 1), 32, 90 + r * 26); x.fillRect(22, 98 + r * 26, w - 44, 1); }
     x.fillStyle = "#101828"; x.fillRect(0, h - 44, w, 44);
     c.toBlob(function (bl) { bl.arrayBuffer().then(function (ab) {
-      var m = new Uint8Array(16 + ab.byteLength), v = new DataView(m.buffer);
-      v.setUint8(0, 2); v.setUint32(1, ++ws.seq, true); v.setUint16(5, 1, true); v.setUint32(12, ab.byteLength, true);
-      m.set(new Uint8Array(ab), 16); ws.onmessage({ data: m.buffer });
+      var m = new Uint8Array(17 + ab.byteLength), v = new DataView(m.buffer);
+      v.setUint8(0, 2); v.setUint32(1, ++ws.seq, true); v.setUint16(5, 1, true); v.setUint8(7, 1); v.setUint32(13, ab.byteLength, true);
+      m.set(new Uint8Array(ab), 17); ws.onmessage({ data: m.buffer });
     }); });
   }
   window.WebSocket = function (u) {

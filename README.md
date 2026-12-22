@@ -62,6 +62,12 @@ Windows drew, in order.
 - Each picture is drawn once, clipped to the areas Windows says changed.
 - Surfaces are drawn off screen and copied to the visible screen when Windows
   ends the frame, so a half-drawn frame (part new, part old) is never shown.
+  When a single unscaled surface is mapped, only the dirty bounding box is
+  copied to the visible canvas.
+- When an `EndFrame` immediately follows an H.264 picture, its frame id is
+  fused into the binary header instead of sending a separate JSON message.
+- Decoded lossless updates (ClearCodec, planar, uncompressed) are sent as
+  24-bit palette/RGB PNGs rather than 32-bit RGBA.
 - Frames are acknowledged to Windows only after the browser drew them, so a slow
   link gets fewer frames rather than a growing delay.
 - The session loop serves the browser before the host, so input and
@@ -120,17 +126,30 @@ ms). `LAN_MODE=off` turns local network mode off.
 The screen is a grid of 256-pixel tiles. Only the part of a tile that really
 differs from what the browser already shows is sent:
 
-- text and UI (up to 256 colours) as palette PNG: lossless and very small;
+- uniform solid-colour regions as a 16-byte fill command (no PNG encode or decode);
+- text and UI (up to 256 colours) as palette PNG with no row filter: lossless and
+  very small, on both local-network and internet links;
 - photo-like areas as JPEG first and a lossless PNG once things go quiet, unless
-  the lossless tile is nearly as small, in which case it is sent straight away.
+  the lossless tile is nearly as small, in which case it is sent straight away;
+- repeated lossless tiles (for example closing a dialog or switching tabs) hit a
+  192-slot SHA-256 content-addressed cache in the browser and resend as a 2-byte
+  reference.
+
+Multi-batch screen updates assemble onto an offscreen canvas and present whole
+once the final batch of the frame arrives, avoiding strip-by-strip tearing.
+Pointer shapes are also cached across cursor switches (32-slot SHA-256 cache) so
+moving between text and buttons sends a short reference instead of re-encoding
+PNGs.
 
 An idle screen sends nothing. Updates go in small batches, and the browser
 acknowledges each one; the portal never has more than two on the way. On a slow
 link, changes therefore wait as flags instead of queued data, and the newest
 pixels are what gets sent next.
 
-The session is 1920x1080 by default and scaled to fit the browser window. Set
-`SESSION_SIZE=auto` to make the session follow the window size instead.
+By default the session matches the viewer's native display area (CSS size ×
+`devicePixelRatio`) with the matching Windows scale factor, drawn 1:1 with no
+resampling. Set `SESSION_SIZE=1920x1080` (or another `WxH`) for a fixed size
+instead.
 
 ### Motion hybrid (`src/video.rs`)
 
@@ -152,10 +171,13 @@ tile stream. Set `VIDEO=off` to disable it.
 ### Peer-to-peer link (`src/transport.rs`)
 
 The session page first tries a direct WebRTC data channel to the portal (UDP,
-peer to peer). Signalling is one HTTPS request to `/rtc/<app>`. If no direct path
-comes up within a few seconds it falls back to a WebSocket on `/ws/<app>`,
-carrying exactly the same messages. Hovering the Files button shows which one is
-in use.
+peer to peer). Codec capability checks (`VideoDecoder` and `AudioDecoder`) run
+in parallel with WebRTC offer creation and ICE gathering, and both sides stop
+waiting shortly after ICE candidates stop arriving so a slow or blocked STUN
+server cannot stall connection setup. Signalling is one HTTPS request to
+`/rtc/<app>`. If no direct path comes up within 3.5 seconds (or ICE reports
+failure) it falls back to a WebSocket on `/ws/<app>`, carrying exactly the same
+messages. Hovering the Files button shows which one is in use.
 
 The direct channel is **ordered and reliable** (like the WebSocket), because
 video and drawing commands need their order: a lost packet is resent and
@@ -491,12 +513,15 @@ The buttons at the top right of a session:
 when the browser can decode it, else plain PCM (1.4 Mbit/s), and only while
 something plays. Browsers start audio after the first click or key press.
 
-**Size and quality.** By default the session is 1920×1080 and the browser
-scales it. *Fit to window* (on by default on phones and tablets) makes the
-Windows session exactly the size of the browser window, following it when it
-changes. *Quality*: *Auto* lowers the resolution by a third after 10 seconds
-of a slow link (over 200 ms, or no replies) and restores it after a minute of a
-good one; *Sharp* never lowers it; *Fast* always does.
+**Size and quality.** By default *Fit to window* is on (unless a fixed
+`SESSION_SIZE` is configured): the Windows session matches the real physical
+pixels of the browser window (CSS size × `devicePixelRatio`) with the matching
+Windows DPI scale factor, drawn 1:1 with no resampling, and follows window
+resizes, monitor changes, browser zoom and full screen. Turning *Fit to window*
+off uses a fixed size scaled to fill the window. *Quality*: *Auto* only lowers
+the resolution by a third after sustained congestion (over 350 ms or no replies
+for 10 seconds while the tab is visible and connected) and restores it after a
+minute of a healthy link; *Sharp* never lowers it; *Fast* always does.
 
 **Second screen.** Opens a second window showing the session's second monitor
 (the session gets two monitors side by side). In Chrome and Edge it opens on

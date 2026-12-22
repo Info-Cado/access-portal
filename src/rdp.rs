@@ -65,6 +65,8 @@ pub struct Target {
     pub password: String,
     pub width: u16,
     pub height: u16,
+    /// Windows desktop scale factor in percent (100..=500), matching the viewer's display density.
+    pub scale: Option<u32>,
     /// Tell the browser why a session failed (admins only).
     pub show_errors: bool,
     /// Whether the session follows the browser window's size.
@@ -154,11 +156,78 @@ const FILE_CHUNK: u32 = 256 * 1024;
 /// Largest file copied out of the session.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Clamp a browser-reported viewport to something an RDP server accepts.
+/// Maximum single-session dimensions that stay within both MS-RDPEDISP and
+/// H.264 High Profile Level 5.2 (4096x2304 / 36,864 macroblocks, covering 4K
+/// 3840x2160, 4K 16:10 3840x2400, DCI 4K 4096x2160, and portrait phones).
+const MAX_WIDTH: u32 = 4096;
+const MAX_HEIGHT: u32 = 2400;
+const MAX_AREA: u64 = 4096 * 2304;
+const MIN_DIM: u32 = 320;
+
+/// Valid Windows Remote Desktop DPI scale steps (percent).
+const WINDOWS_SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// Snap any percentage to the closest Windows DPI scale step (`100..=500`).
+pub fn snap_scale_factor(scale: u32) -> u32 {
+    let clamped = scale.clamp(100, 500);
+    WINDOWS_SCALES
+        .into_iter()
+        .min_by_key(|&step| step.abs_diff(clamped))
+        .unwrap_or(100)
+}
+
+/// Companion `deviceScaleFactor` (100, 140 or 180) required alongside
+/// `desktopScaleFactor` by MS-RDPBCGR 2.2.1.3.2 / MS-RDPEDISP 2.2.2.2.1.
+pub fn device_scale_factor(desktop_scale: u32) -> u32 {
+    if desktop_scale >= 180 {
+        180
+    } else if desktop_scale >= 140 {
+        140
+    } else {
+        100
+    }
+}
+
+/// Approximate physical display dimensions in millimetres matching `(w, h)` at
+/// `desktop_scale`% (at 96 logical DPI), clamped to MS-RDPEDISP's `10..=10000` mm.
+pub fn physical_dims_mm(w: u32, h: u32, desktop_scale: u32) -> (u32, u32) {
+    let dpi = 96.0 * (f64::from(desktop_scale.clamp(100, 500)) / 100.0);
+    let pw = ((f64::from(w) / dpi) * 25.4).round() as u32;
+    let ph = ((f64::from(h) / dpi) * 25.4).round() as u32;
+    (pw.clamp(10, 10_000), ph.clamp(10, 10_000))
+}
+
+/// Clamp a browser-reported viewport to something Windows RDP and H.264 accept,
+/// scaling both axes proportionally when over protocol/encoder limits so the
+/// aspect ratio is never distorted.
 pub fn sane_size(w: u32, h: u32) -> (u16, u16) {
-    let w = w.clamp(800, 3840) as u16;
-    let h = h.clamp(600, 2160) as u16;
-    (w - w % 4, h - h % 2)
+    let (w, h, _) = sane_size_and_scale(w, h, None);
+    (w, h)
+}
+
+/// Like [`sane_size`], and scales the requested Windows DPI factor down
+/// proportionally if the dimensions had to be reduced to fit protocol limits.
+pub fn sane_size_and_scale(w: u32, h: u32, scale: Option<u32>) -> (u16, u16, Option<u32>) {
+    let mut fw = f64::from(w.max(MIN_DIM));
+    let mut fh = f64::from(h.max(MIN_DIM));
+    let mut ratio = 1.0f64;
+    if fw > f64::from(MAX_WIDTH) {
+        ratio = ratio.min(f64::from(MAX_WIDTH) / fw);
+    }
+    if fh > f64::from(MAX_HEIGHT) {
+        ratio = ratio.min(f64::from(MAX_HEIGHT) / fh);
+    }
+    if fw * fh * ratio * ratio > MAX_AREA as f64 {
+        ratio = ratio.min((MAX_AREA as f64 / (fw * fh)).sqrt());
+    }
+    fw *= ratio;
+    fh *= ratio;
+    let cw = (fw.round() as u32).clamp(MIN_DIM, MAX_WIDTH) as u16;
+    let ch = (fh.round() as u32).clamp(MIN_DIM, MAX_HEIGHT) as u16;
+    let out_w = (cw & !3).max(MIN_DIM as u16);
+    let out_h = (ch & !1).max(MIN_DIM as u16);
+    let out_scale = scale.map(|s| snap_scale_factor((f64::from(s) * ratio).round() as u32));
+    (out_w, out_h, out_scale)
 }
 
 #[derive(Deserialize)]
@@ -182,9 +251,9 @@ enum ClientMsg {
     /// focus lost: release everything that is held down
     #[serde(rename = "rel")]
     ReleaseAll,
-    /// the browser window changed size
+    /// the browser window changed size (or display scale factor)
     #[serde(rename = "resize")]
-    Resize { w: u32, h: u32 },
+    Resize { w: u32, h: u32, #[serde(default)] sc: Option<u32> },
     /// text the user copied on their own computer
     #[serde(rename = "clip")]
     Clip { s: String },
@@ -203,9 +272,9 @@ enum ClientMsg {
     /// sound on or off for this browser
     #[serde(rename = "snd")]
     Sound { on: bool },
-    /// the session's screens: one entry per monitor, left to right
+    /// the session's screens: one entry per monitor, left to right, with optional per-monitor scale factors
     #[serde(rename = "monitors")]
-    Monitors { m: Vec<(u32, u32)> },
+    Monitors { m: Vec<(u32, u32)>, #[serde(default)] sc: Option<Vec<u32>> },
     /// measuring the link: answered at once with {"t":"pong","n":n}
     #[serde(rename = "ping")]
     Ping { n: f64 },
@@ -444,13 +513,14 @@ impl NetworkClient for NoNetwork {
 }
 
 fn config(target: &Target) -> Config {
+    let scale = snap_scale_factor(target.scale.unwrap_or(100));
     Config {
         desktop_size: DesktopSize { width: target.width, height: target.height },
         monitor_layout: None,
-        desktop_scale_factor: 0,
-        desktop_physical_size: None,
+        desktop_scale_factor: scale,
+        desktop_physical_size: Some(physical_dims_mm(u32::from(target.width), u32::from(target.height), scale)),
         desktop_orientation: None,
-        device_scale_factor: None,
+        device_scale_factor: Some(device_scale_factor(scale)),
         monitor_extended_layout: None,
         relative_mouse_input: false,
         // NLA only: never fall back to the graphical logon screen.
@@ -625,7 +695,8 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
     });
     let outcome = match connected {
         Ok((result, framed, clip_rx, gfx, extras)) => {
-            session(result, framed, clip_rx, target.resizable, target.video_ok && gfx.is_none(), target.lan, gfx, extras, io.as_mut()).await
+            let initial_scale = snap_scale_factor(target.scale.unwrap_or(100));
+            session(result, framed, clip_rx, target.resizable, initial_scale, target.video_ok && gfx.is_none(), target.lan, gfx, extras, io.as_mut()).await
         }
         Err(e) => Err(e),
     };
@@ -664,23 +735,67 @@ fn png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> anyhow::R
     Ok(out)
 }
 
+/// Encode one graphics-pipeline H.264 picture message (binary kind `5`).
+///
+/// Format (little endian):
+///   `[5][surface u16][flags u8][rects u16][frame_id u32 if flags & 4]`
+///   `[x, y, w, h u16 each rect][Annex B bytes]`
+///   flags: `1` = draw, `2` = keyframe, `4` = fused EndFrame follows immediately
+fn encode_gfx_video(
+    surface: u16,
+    draw: bool,
+    key: bool,
+    rects: &[crate::gfx::Rect],
+    data: &[u8],
+    end_frame: Option<u32>,
+) -> Vec<u8> {
+    let mut flags = u8::from(draw) | (u8::from(key) << 1);
+    let extra = if end_frame.is_some() {
+        flags |= 4;
+        4
+    } else {
+        0
+    };
+    let mut msg = Vec::with_capacity(6 + extra + rects.len() * 8 + data.len());
+    msg.push(5);
+    msg.extend_from_slice(&surface.to_le_bytes());
+    msg.push(flags);
+    msg.extend_from_slice(&(rects.len() as u16).to_le_bytes());
+    if let Some(id) = end_frame {
+        msg.extend_from_slice(&id.to_le_bytes());
+    }
+    for &(x, y, w, h) in rects {
+        for v in [x, y, w, h] {
+            msg.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    msg.extend_from_slice(data);
+    msg
+}
+
 /// Graphics-pipeline operations to the browser. Consecutive commands go as one
 /// JSON message; pictures and pixels as binary messages between them, so the
-/// browser sees everything in Windows' order.
+/// browser sees everything in Windows' order. When an `EndFrame` immediately
+/// follows a video picture, its frame id is fused into the binary header so
+/// every video frame saves one JSON message and transport round-trip.
 ///
 /// Binary formats (little endian):
-///   H.264 picture: [5][surface u16][flags u8: 1 = draw, 2 = keyframe][rects u16]
-///                  [x, y, w, h u16 each rect][Annex B bytes]
-///   pixels:        [6][surface u16][x u16][y u16][w u16][h u16][PNG]
+///   H.264 picture: `[5][surface u16][flags u8: 1 = draw, 2 = keyframe, 4 = fused EndFrame]`
+///                  `[rects u16][frame_id u32 if flags & 4][x, y, w, h u16 each rect][Annex B bytes]`
+///   pixels:        `[6][surface u16][x u16][y u16][w u16][h u16][PNG]`
 async fn send_gfx_ops(io: &mut dyn Transport, ops: Vec<crate::gfx::Op>) -> anyhow::Result<()> {
     use crate::gfx::Op;
     let mut batch: Vec<serde_json::Value> = Vec::new();
-    for op in ops {
+    let mut iter = ops.into_iter().peekable();
+    while let Some(op) = iter.next() {
         let json = match op {
             Op::Reset { width, height } => json!({"o": "reset", "w": width, "h": height}),
             Op::CreateSurface { id, width, height } => json!({"o": "cs", "id": id, "w": width, "h": height}),
             Op::DeleteSurface { id } => json!({"o": "ds", "id": id}),
-            Op::MapSurface { id, x, y } => json!({"o": "ms", "id": id, "x": x, "y": y}),
+            Op::MapSurface { id, x, y, target_w, target_h } => match (target_w, target_h) {
+                (Some(tw), Some(th)) => json!({"o": "ms", "id": id, "x": x, "y": y, "tw": tw, "th": th}),
+                _ => json!({"o": "ms", "id": id, "x": x, "y": y}),
+            },
             Op::Fill { surface, rgb, rects } => json!({"o": "fill", "s": surface, "c": rgb, "r": rects}),
             Op::Copy { from, to, rect, points } => json!({"o": "copy", "f": from, "s": to, "r": rect, "p": points}),
             Op::ToCache { surface, slot, rect } => json!({"o": "tc", "s": surface, "slot": slot, "r": rect}),
@@ -691,28 +806,28 @@ async fn send_gfx_ops(io: &mut dyn Transport, ops: Vec<crate::gfx::Op>) -> anyho
                 if !batch.is_empty() {
                     send_json(io, json!({"t": "g", "ops": std::mem::take(&mut batch)})).await?;
                 }
-                let mut msg = Vec::with_capacity(6 + rects.len() * 8 + data.len());
-                msg.push(5);
-                msg.extend_from_slice(&surface.to_le_bytes());
-                msg.push(u8::from(draw) | (u8::from(key) << 1));
-                msg.extend_from_slice(&(rects.len() as u16).to_le_bytes());
-                for (x, y, w, h) in rects {
-                    for v in [x, y, w, h] {
-                        msg.extend_from_slice(&v.to_le_bytes());
+                let fused_end = if matches!(iter.peek(), Some(Op::EndFrame { .. })) {
+                    match iter.next() {
+                        Some(Op::EndFrame { id }) => Some(id),
+                        _ => None,
                     }
-                }
-                msg.extend_from_slice(&data);
+                } else {
+                    None
+                };
+                let msg = encode_gfx_video(surface, draw, key, &rects, &data, fused_end);
                 io.send_binary(msg).await?;
                 continue;
             }
-            Op::Pixels { surface, rect: (x, y, w, h), rgba } => {
+            Op::Pixels { surface, rect: (x, y, w, h), rgb } => {
                 if !batch.is_empty() {
                     send_json(io, json!({"t": "g", "ops": std::mem::take(&mut batch)})).await?;
                 }
                 if w == 0 || h == 0 {
                     continue;
                 }
-                let image = png(u32::from(w), u32::from(h), png::ColorType::Rgba, &rgba)?;
+                let Some(image) = crate::tiles::encode_lossless_png(&rgb, usize::from(w), usize::from(h)) else {
+                    continue;
+                };
                 let mut msg = Vec::with_capacity(11 + image.len());
                 msg.push(6);
                 for v in [surface, x, y, w, h] {
@@ -901,12 +1016,17 @@ async fn session(
     mut framed: TlsFramed,
     clip_rx: std::sync::mpsc::Receiver<ClipEvent>,
     resizable: bool,
+    initial_scale: u32,
     video_ok: bool,
     lan: bool,
     gfx: Option<crate::gfx::SharedRef>,
     mut extras: Extras,
     io: &mut dyn Transport,
 ) -> anyhow::Result<String> {
+    let mut current_scale = initial_scale;
+    // If a resize arrives before Display Control capabilities are received from
+    // Windows, remember it and apply it as soon as the channel is ready.
+    let mut pending_resize: Option<(u16, u16, u32)> = None;
     let mut notices = extras.notices.take();
     let mut sound_on = true;
     // Clipboard: what the user copied on their computer, what we asked the host
@@ -956,11 +1076,14 @@ async fn session(
     send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
 
     let mut input = Database::new();
-    let mut tiles = Tiles::new(image.width(), image.height(), image.data().len(), lan);
+    // Allocate the tile shadow framebuffer and motion-hybrid encoders lazily,
+    // only when legacy GraphicsUpdate bitmaps actually arrive (EGFX sessions
+    // never use them, saving ~33 MB RAM at 4K on connect and resize).
+    let mut tiles: Option<Tiles> = None;
+    let mut video: Option<Video> = None;
     // A whole screen change goes as one batch on the local network.
     let batch_bytes = if lan { LAN_BATCH_BYTES } else { BATCH_BYTES };
     tracing::debug!("session start: video_ok={video_ok}");
-    let mut video = Video::new(image.width(), image.height(), video_ok);
     // Graphics pipeline: frames Windows sent so far, acknowledged as the browser draws them.
     let mut gfx_frames_drawn: u32 = 0;
     // Diagnostics: when each frame's end reached the browser, and per-second counts.
@@ -983,6 +1106,7 @@ async fn session(
     let mut redraw_at: Option<std::time::Instant> = None;
     let (mut host_ms, mut portal_ms): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut last_cursor = String::new();
+    let mut cursor_cache = CursorCache::new(32);
     // Diagnostics for the tile path, reported once a second.
     let mut tstat = TileStats::default();
     // Batches on their way (number, when sent, size), the link speed measured
@@ -1007,47 +1131,56 @@ async fn session(
     // network the screen has been still for a moment and no batch is on its way.
     macro_rules! refine_due {
         () => {
-            refine_due(lan, tiles.has_dirty(), tiles.has_lossy(), last_update.elapsed(), sent_seq.wrapping_sub(acked_seq))
+            tiles.as_ref().is_some_and(|t| {
+                refine_due(lan, t.has_dirty(), t.has_lossy(), last_update.elapsed(), sent_seq.wrapping_sub(acked_seq))
+            })
         };
     }
     // Whether a batch can go right now.
     macro_rules! sendable {
         () => {
-            sent_seq.wrapping_sub(acked_seq) < MAX_IN_FLIGHT && (tiles.has_dirty() || refine_due!())
+            sent_seq.wrapping_sub(acked_seq) < MAX_IN_FLIGHT
+                && (tiles.as_ref().is_some_and(|t| t.has_dirty()) || refine_due!())
         };
     }
 
     macro_rules! send_pending {
         () => {{
-            for event in video.step(&image) {
-                match event {
-                    VideoEvent::Start { block, gen, x, y, w, h } => {
-                        tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
-                        send_json(io, json!({"t": "vstart", "b": block, "g": gen, "x": x, "y": y, "w": w, "h": h})).await?;
-                    }
-                    VideoEvent::Packet { block, gen, keyframe, seq, data } => {
-                        io.send_binary(packet_message(block, gen, keyframe, seq, &data)).await?;
-                    }
-                    VideoEvent::Stop { block, rect } => {
-                        // The browser's video pixels linger there; redraw it crisply.
-                        tiles.invalidate(&rect);
-                        send_json(io, json!({"t": "vstop", "b": block})).await?;
+            if let Some(vid) = video.as_mut() {
+                for event in vid.step(&image) {
+                    match event {
+                        VideoEvent::Start { block, gen, x, y, w, h } => {
+                            tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
+                            send_json(io, json!({"t": "vstart", "b": block, "g": gen, "x": x, "y": y, "w": w, "h": h})).await?;
+                        }
+                        VideoEvent::Packet { block, gen, keyframe, seq, data } => {
+                            io.send_binary(packet_message(block, gen, keyframe, seq, &data)).await?;
+                        }
+                        VideoEvent::Stop { block, rect } => {
+                            // The browser's video pixels linger there; redraw it crisply.
+                            if let Some(t) = tiles.as_mut() {
+                                t.invalidate(&rect);
+                            }
+                            send_json(io, json!({"t": "vstop", "b": block})).await?;
+                        }
                     }
                 }
             }
-            let skip = video.active_rects();
+            let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
             let refine = refine_due!();
             if sendable!() {
                 let budget = if refine && lan { LAN_REFINE_BYTES } else { batch_bytes };
-                if let Some(batch) = tiles.next_batch(
-                    image.data(),
-                    image.stride(),
-                    image.bytes_per_pixel(),
-                    sent_seq.wrapping_add(1),
-                    budget,
-                    refine,
-                    &skip,
-                ) {
+                if let Some(batch) = tiles.as_mut().and_then(|t| {
+                    t.next_batch(
+                        image.data(),
+                        image.stride(),
+                        image.bytes_per_pixel(),
+                        sent_seq.wrapping_add(1),
+                        budget,
+                        refine,
+                        &skip,
+                    )
+                }) {
                     sent_seq = sent_seq.wrapping_add(1);
                     tstat.batches += 1;
                     tstat.bytes_out += batch.len();
@@ -1361,7 +1494,9 @@ async fn session(
                             // to arrive and be unpacked (smoothed).
                             if lan {
                                 if let Some(fast) = link.sample(bytes, secs) {
-                                    tiles.set_lossless_link(fast);
+                                    if let Some(t) = tiles.as_mut() {
+                                        t.set_lossless_link(fast);
+                                    }
                                     tracing::debug!(
                                         "local link measured at {:.0} Mbit/s: photo areas {}",
                                         link.rate.unwrap_or(0.0) * 8.0 / 1e6,
@@ -1379,13 +1514,23 @@ async fn session(
                         }
                         continue;
                     }
-                    Some(ClientMsg::Resize { w, h }) => {
-                        // The host answers with a Deactivation-Reactivation at the new size.
-                        let (w, h) = sane_size(w, h);
-                        if resizable && (w, h) != (image.width(), image.height()) {
-                            if let Some(frame) = stage.encode_resize(u32::from(w), u32::from(h), None, None) {
-                                let frame = frame.map_err(|e| anyhow!("RDP resize error: {e:#}"))?;
-                                framed.write_all(&frame).await.context("writing to the host")?;
+                    Some(ClientMsg::Resize { w, h, sc }) => {
+                        // The host answers with a Deactivation-Reactivation at the new size/scale.
+                        let (w, h, sc) = sane_size_and_scale(w, h, sc.or(Some(current_scale)));
+                        let scale = sc.unwrap_or(current_scale);
+                        if resizable && ((w, h) != (image.width(), image.height()) || scale != current_scale) {
+                            let phys = Some(physical_dims_mm(u32::from(w), u32::from(h), scale));
+                            match stage.encode_resize(u32::from(w), u32::from(h), Some(scale), phys) {
+                                Some(frame) => {
+                                    let frame = frame.map_err(|e| anyhow!("RDP resize error: {e:#}"))?;
+                                    framed.write_all(&frame).await.context("writing to the host")?;
+                                    current_scale = scale;
+                                    pending_resize = None;
+                                }
+                                None => {
+                                    // DisplayControl channel not ready yet: apply once capabilities arrive.
+                                    pending_resize = Some((w, h, scale));
+                                }
                             }
                         }
                         continue;
@@ -1501,18 +1646,27 @@ async fn session(
                         sound_on = on;
                         continue;
                     }
-                    Some(ClientMsg::Monitors { m }) => {
+                    Some(ClientMsg::Monitors { m, sc }) => {
                         // Two (or more) monitors side by side; one goes back to a plain resize.
-                        let monitors: Vec<(u32, u32)> = m.into_iter().take(4).map(|(w, h)| {
-                            let (w, h) = sane_size(w, h);
-                            (u32::from(w), u32::from(h))
+                        let scales = sc.unwrap_or_default();
+                        let monitors: Vec<(u32, u32, u32)> = m.into_iter().take(4).enumerate().map(|(i, (w, h))| {
+                            let req_sc = scales.get(i).copied().unwrap_or(current_scale);
+                            let (w, h, out_sc) = sane_size_and_scale(w, h, Some(req_sc));
+                            (u32::from(w), u32::from(h), out_sc.unwrap_or(100))
                         }).collect();
                         let frame = if monitors.len() <= 1 {
-                            let (w, h) = monitors.first().copied().unwrap_or((u32::from(image.width()), u32::from(image.height())));
-                            stage.encode_resize(w, h, None, None)
+                            let (w, h, s) = monitors
+                                .first()
+                                .copied()
+                                .unwrap_or((u32::from(image.width()), u32::from(image.height()), current_scale));
+                            current_scale = s;
+                            stage.encode_resize(w, h, Some(s), Some(physical_dims_mm(w, h, s)))
                         } else {
                             match monitor_layout(&monitors) {
-                                Ok(layout) => stage.encode_monitor_layout(&layout),
+                                Ok(layout) => {
+                                    current_scale = monitors[0].2;
+                                    stage.encode_monitor_layout(&layout)
+                                }
                                 Err(e) => {
                                     tracing::warn!("monitor layout: {e:#}");
                                     None
@@ -1640,8 +1794,16 @@ async fn session(
                 ActiveStageOutput::GraphicsUpdate(rect) => {
                     tstat.updates += 1;
                     last_update = std::time::Instant::now();
-                    tiles.mark(&rect);
-                    video.mark(&rect);
+                    let t = tiles.get_or_insert_with(|| {
+                        let mut t = Tiles::new(image.width(), image.height(), image.data().len(), lan);
+                        t.set_lossless_link(link.lossless);
+                        t
+                    });
+                    t.mark(&rect);
+                    if video_ok {
+                        let v = video.get_or_insert_with(|| Video::new(image.width(), image.height(), true));
+                        v.mark(&rect);
+                    }
                     flush_due = true;
                     if let Some(t) = input_at.take() {
                         host_ms.push(t.elapsed().as_secs_f32() * 1000.0);
@@ -1652,25 +1814,15 @@ async fn session(
                 | ActiveStageOutput::PointerHidden
                 | ActiveStageOutput::PointerBitmap(_) => {
                     let msg = match &output {
-                        ActiveStageOutput::PointerDefault => Some(json!({"t": "cur", "k": "default"})),
-                        ActiveStageOutput::PointerHidden => Some(json!({"t": "cur", "k": "none"})),
-                        ActiveStageOutput::PointerBitmap(p) if p.width > 0 && p.height > 0 => png(
-                            u32::from(p.width),
-                            u32::from(p.height),
-                            png::ColorType::Rgba,
-                            &p.bitmap_data,
-                        )
-                        .ok()
-                        .map(|data| {
-                            json!({
-                                "t": "cur", "k": "png", "d": STANDARD.encode(data),
-                                "x": p.hotspot_x, "y": p.hotspot_y,
-                            })
-                        }),
+                        ActiveStageOutput::PointerDefault => Some(json!({"t": "cur", "k": "default"}).to_string()),
+                        ActiveStageOutput::PointerHidden => Some(json!({"t": "cur", "k": "none"}).to_string()),
+                        ActiveStageOutput::PointerBitmap(p) if p.width > 0 && p.height > 0 => {
+                            cursor_cache.message(p.width, p.height, p.hotspot_x, p.hotspot_y, &p.bitmap_data)
+                        }
                         _ => None,
                     };
                     // The host re-sends the same shape constantly; only forward changes.
-                    if let Some(msg) = msg.map(|m| m.to_string()) {
+                    if let Some(msg) = msg {
                         if msg != last_cursor {
                             io.send_text(msg.clone()).await?;
                             last_cursor = msg;
@@ -1709,10 +1861,9 @@ async fn session(
                                     static_channel_chunk_size,
                                 );
                                 send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
-                                // New framebuffer, blank on both sides: start over.
-                                tiles = Tiles::new(image.width(), image.height(), image.data().len(), lan);
-                                tiles.set_lossless_link(link.lossless);
-                                video = Video::new(image.width(), image.height(), video_ok);
+                                // New framebuffer, blank on both sides: start over lazily.
+                                tiles = None;
+                                video = None;
                                 (sent_seq, acked_seq) = (0, 0);
                                 // Numbering starts over: batches still on their way are forgotten.
                                 in_flight.clear();
@@ -1727,6 +1878,19 @@ async fn session(
                 }
                 ActiveStageOutput::Terminate(reason) => return Ok(reason.description()),
                 _ => {}
+            }
+        }
+
+        // Flush any resize that arrived before DisplayControl capabilities were received.
+        if let Some((w, h, scale)) = pending_resize {
+            if stage.display_control_capabilities().is_some() {
+                pending_resize = None;
+                let phys = Some(physical_dims_mm(u32::from(w), u32::from(h), scale));
+                if let Some(frame) = stage.encode_resize(u32::from(w), u32::from(h), Some(scale), phys) {
+                    let frame = frame.map_err(|e| anyhow!("RDP resize error: {e:#}"))?;
+                    framed.write_all(&frame).await.context("writing to the host")?;
+                    current_scale = scale;
+                }
             }
         }
 
@@ -1765,12 +1929,17 @@ async fn session(
                 send_gfx_ops(io, ops).await?;
             }
             if gfx_report_at.elapsed() >= Duration::from_secs(1) {
+                let s = std::mem::take(&mut shared.lock().unwrap().stats);
                 if gfx_in > 0 {
                     gfx_react.sort_by(f64::total_cmp);
                     tracing::debug!(
-                        "graphics: {gfx_in} frames from Windows, {gfx_acked} drawn, browser draw+ack {:.1} ms avg, {} KB video, {moves_in} mouse moves in, input -> next frame median {:.0} ms",
+                        "graphics: {gfx_in} frames from Windows, {gfx_acked} drawn, browser draw+ack {:.1} ms avg, {} KB video (420:{} main:{} aux:{} pix:{} KB), {moves_in} mouse moves in, input -> next frame median {:.0} ms",
                         if gfx_acked > 0 { gfx_ack_ms / f64::from(gfx_acked) } else { 0.0 },
                         gfx_bytes / 1024,
+                        s.avc420_bytes / 1024,
+                        s.avc444_main_bytes / 1024,
+                        s.avc444_aux_bytes / 1024,
+                        s.pixels_bytes / 1024,
                         gfx_react.get(gfx_react.len() / 2).copied().unwrap_or(0.0)
                     );
                     gfx_react.clear();
@@ -1779,6 +1948,57 @@ async fn session(
                 gfx_report_at = std::time::Instant::now();
             }
         }
+    }
+}
+
+/// Exact SHA-256 cache of pointer shapes mirrored in the browser. Switching
+/// between arrow, I-beam and hand cursors while moving over text sends a 24-byte
+/// reference instead of re-encoding and sending a base64 PNG every time.
+struct CursorCache {
+    slots: Vec<Option<[u8; 32]>>,
+    by_hash: std::collections::HashMap<[u8; 32], u16>,
+    next_slot: usize,
+}
+
+impl CursorCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: vec![None; capacity],
+            by_hash: std::collections::HashMap::with_capacity(capacity),
+            next_slot: 0,
+        }
+    }
+
+    fn key(w: u16, h: u16, hx: u16, hy: u16, rgba: &[u8]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut hsh = Sha256::new();
+        for v in [w, h, hx, hy] {
+            hsh.update(v.to_le_bytes());
+        }
+        hsh.update(rgba);
+        hsh.finalize().into()
+    }
+
+    fn message(&mut self, w: u16, h: u16, hx: u16, hy: u16, rgba: &[u8]) -> Option<String> {
+        let key = Self::key(w, h, hx, hy, rgba);
+        if let Some(&id) = self.by_hash.get(&key) {
+            return Some(json!({"t": "cur", "k": "ref", "id": id}).to_string());
+        }
+        let data = png(u32::from(w), u32::from(h), png::ColorType::Rgba, rgba).ok()?;
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % self.slots.len();
+        if let Some(old) = self.slots[slot].replace(key) {
+            self.by_hash.remove(&old);
+        }
+        let id = slot as u16;
+        self.by_hash.insert(key, id);
+        Some(
+            json!({
+                "t": "cur", "k": "png", "id": id, "d": STANDARD.encode(data),
+                "x": hx, "y": hy,
+            })
+            .to_string(),
+        )
     }
 }
 
@@ -1844,17 +2064,25 @@ impl Default for TileStats {
     }
 }
 
-/// Monitors side by side, the first one primary.
-fn monitor_layout(monitors: &[(u32, u32)]) -> anyhow::Result<ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout> {
-    use ironrdp_displaycontrol::pdu::{DisplayControlMonitorLayout, MonitorLayoutEntry};
+/// Monitors side by side, the first one primary, carrying `(width, height, scale_percent)`.
+fn monitor_layout(monitors: &[(u32, u32, u32)]) -> anyhow::Result<ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout> {
+    use ironrdp_displaycontrol::pdu::{DeviceScaleFactor, DisplayControlMonitorLayout, MonitorLayoutEntry};
     let mut entries = Vec::new();
     let mut left = 0i32;
-    for (i, &(w, h)) in monitors.iter().enumerate() {
+    for (i, &(w, h, sc)) in monitors.iter().enumerate() {
+        let sc = snap_scale_factor(sc);
+        let (pw, ph) = physical_dims_mm(w, h, sc);
         let entry = if i == 0 {
             MonitorLayoutEntry::new_primary(w, h).map_err(|e| anyhow!("{e}"))?
         } else {
             MonitorLayoutEntry::new_secondary(w, h).map_err(|e| anyhow!("{e}"))?.with_position(left, 0).map_err(|e| anyhow!("{e}"))?
         };
+        let entry = entry
+            .with_desktop_scale_factor(sc)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_device_scale_factor(DeviceScaleFactor::from_desktop_scale_factor(sc))
+            .with_physical_dimensions(pw, ph)
+            .map_err(|e| anyhow!("{e}"))?;
         entries.push(entry);
         left += w as i32;
     }
@@ -2116,5 +2344,129 @@ mod tests {
         assert!(!refine_due(true, false, false, still, 0), "nothing to sharpen");
         // Over the internet: as before, as soon as nothing new is waiting.
         assert!(refine_due(false, false, true, moving, 3));
+    }
+
+    #[test]
+    fn sane_size_handles_1080p_1440p_4k_phones_and_limits() {
+        // Common desktop sizes pass through 1:1 (aligned to 4x2).
+        assert_eq!(sane_size(1920, 1080), (1920, 1080));
+        assert_eq!(sane_size(2560, 1440), (2560, 1440));
+        assert_eq!(sane_size(3840, 2160), (3840, 2160));
+        assert_eq!(sane_size(3840, 2400), (3840, 2400));
+        // Portrait phones keep portrait orientation instead of forcing 800px width.
+        assert_eq!(sane_size(1179, 2556), (1104, 2400));
+        assert_eq!(sane_size(540, 1200), (540, 1200));
+        // 5K Retina (5120x2880 @ 200%) scales proportionally to fit H.264 Level 5.2 area,
+        // and adjusts scale factor proportionally so UI keeps the same physical size.
+        let (w, h, sc) = sane_size_and_scale(5120, 2880, Some(200));
+        assert!(u32::from(w) <= MAX_WIDTH && u32::from(h) <= MAX_HEIGHT);
+        assert!(u64::from(w) * u64::from(h) <= MAX_AREA);
+        // Aspect ratio preserved (16:9 within rounding).
+        assert!(((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() < 0.02);
+        assert_eq!(sc, Some(150));
+    }
+
+    #[test]
+    fn scale_snapping_and_physical_mm() {
+        assert_eq!(snap_scale_factor(80), 100);
+        assert_eq!(snap_scale_factor(100), 100);
+        assert_eq!(snap_scale_factor(130), 125);
+        assert_eq!(snap_scale_factor(145), 150);
+        assert_eq!(snap_scale_factor(200), 200);
+        assert_eq!(snap_scale_factor(600), 500);
+        assert_eq!(device_scale_factor(100), 100);
+        assert_eq!(device_scale_factor(125), 100);
+        assert_eq!(device_scale_factor(150), 140);
+        assert_eq!(device_scale_factor(200), 180);
+        // 3840x2160 at 200% == 1920x1080 logical == ~508x286 mm
+        assert_eq!(physical_dims_mm(3840, 2160, 200), (508, 286));
+    }
+
+    #[test]
+    fn cursor_cache_deduplicates_alternating_shapes() {
+        let mut cache = CursorCache::new(4);
+        let arrow = vec![255u8; 16 * 16 * 4];
+        let mut ibeam = vec![0u8; 16 * 16 * 4];
+        ibeam[0] = 128;
+
+        let m1 = cache.message(16, 16, 1, 1, &arrow).unwrap();
+        assert!(m1.contains("\"k\":\"png\"") && m1.contains("\"id\":0"));
+        let m2 = cache.message(16, 16, 8, 8, &ibeam).unwrap();
+        assert!(m2.contains("\"k\":\"png\"") && m2.contains("\"id\":1"));
+        // Switching back to arrow and ibeam sends tiny references instead of PNGs.
+        let m3 = cache.message(16, 16, 1, 1, &arrow).unwrap();
+        assert_eq!(m3, "{\"id\":0,\"k\":\"ref\",\"t\":\"cur\"}");
+        let m4 = cache.message(16, 16, 8, 8, &ibeam).unwrap();
+        assert_eq!(m4, "{\"id\":1,\"k\":\"ref\",\"t\":\"cur\"}");
+        assert!(m3.len() * 3 < m1.len());
+    }
+
+    #[test]
+    fn gfx_video_fuses_end_frame_cleanly() {
+        let rects = vec![(0u16, 0u16, 1920u16, 1080u16)];
+        let nal = vec![0u8, 0, 0, 1, 0x65, 0x88];
+
+        let unfused = encode_gfx_video(7, true, true, &rects, &nal, None);
+        assert_eq!(unfused[0], 5);
+        assert_eq!(u16::from_le_bytes([unfused[1], unfused[2]]), 7);
+        assert_eq!(unfused[3], 3); // draw (1) | key (2)
+        assert_eq!(u16::from_le_bytes([unfused[4], unfused[5]]), 1);
+        assert_eq!(&unfused[6 + 8..], &nal[..]);
+
+        let fused = encode_gfx_video(7, true, false, &rects, &nal, Some(42));
+        assert_eq!(fused[0], 5);
+        assert_eq!(fused[3], 5); // draw (1) | fused EndFrame (4)
+        assert_eq!(u16::from_le_bytes([fused[4], fused[5]]), 1);
+        assert_eq!(u32::from_le_bytes([fused[6], fused[7], fused[8], fused[9]]), 42);
+        assert_eq!(&fused[10 + 8..], &nal[..]);
+    }
+
+    #[tokio::test]
+    async fn send_gfx_ops_fuses_adjacent_video_and_end_frame() {
+        struct RecordingTransport {
+            texts: Vec<String>,
+            bins: Vec<Vec<u8>>,
+        }
+        #[async_trait::async_trait]
+        impl Transport for RecordingTransport {
+            async fn recv(&mut self) -> Incoming {
+                Incoming::Closed
+            }
+            async fn send_text(&mut self, text: String) -> anyhow::Result<()> {
+                self.texts.push(text);
+                Ok(())
+            }
+            async fn send_binary(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+                self.bins.push(data);
+                Ok(())
+            }
+            async fn close(&mut self) {}
+        }
+
+        let mut io = RecordingTransport { texts: Vec::new(), bins: Vec::new() };
+        let ops = vec![
+            crate::gfx::Op::Video {
+                surface: 1,
+                draw: true,
+                key: true,
+                rects: vec![(0, 0, 1280, 720)],
+                data: vec![0, 0, 0, 1, 0x65],
+            },
+            crate::gfx::Op::Video {
+                surface: 1,
+                draw: false,
+                key: false,
+                rects: vec![],
+                data: vec![0, 0, 0, 1, 0x41],
+            },
+            crate::gfx::Op::EndFrame { id: 99 },
+        ];
+        send_gfx_ops(&mut io, ops).await.unwrap();
+        // Zero JSON messages needed: stream1 is unfused, stream2 fuses EndFrame(99).
+        assert!(io.texts.is_empty(), "expected no separate ef JSON message, got {:?}", io.texts);
+        assert_eq!(io.bins.len(), 2);
+        assert_eq!(io.bins[0][3] & 4, 0, "first video op is not fused");
+        assert_eq!(io.bins[1][3] & 4, 4, "second video op fuses EndFrame");
+        assert_eq!(u32::from_le_bytes(io.bins[1][6..10].try_into().unwrap()), 99);
     }
 }
