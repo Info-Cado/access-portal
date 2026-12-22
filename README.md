@@ -435,7 +435,9 @@ with a Miracle app write backups but not open the finished ones
     permission it has, so people without a Miracle app lose nothing. Accounts
     with a Miracle app are refused reading it and changing who may; they can
     still write over it. So another person's file that is linked in cannot be
-    read by Miracle accounts until one of its names is gone. The administrator
+    read by Miracle accounts until one of its names is gone. If only the name in
+    the folder goes and its old permissions would let such an account read it,
+    the refusal stays until the folder is given back. The administrator
     sees a warning. While it is linked in, it does not follow later changes of
     its own parent folder.
   - A link made in the instant between the portal's look and Windows passing the
