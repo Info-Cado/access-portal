@@ -15,7 +15,8 @@ pub struct Seen {
     /// The account's default printer (not the session's own default, which
     /// Windows keeps apart and which the user can't change).
     pub default: String,
-    /// That default is our printer.
+    /// That default is a portal printer: this session's, or that of another
+    /// session of the same account.
     pub ours: bool,
     /// Our printer exists now.
     pub present: bool,
@@ -141,7 +142,7 @@ pub fn look(account: &str, printer: &str) -> Result<Option<Seen>> {
     let paper = key(&user.sid, r"Printers\DevModePerUser")?
         .and_then(|k| k.get_binary(printer))
         .and_then(|d| Some(u16::from_le_bytes([*d.get(78)?, *d.get(79)?])));
-    Ok(Some(Seen { ours: default == printer, default, present, paper }))
+    Ok(Some(Seen { ours: default.starts_with("Portal printer ("), default, present, paper }))
 }
 
 #[cfg(not(windows))]

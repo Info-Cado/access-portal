@@ -54,6 +54,9 @@ const MAX_LISTED: usize = 50;
 /// DMPAPER_A4.
 const A4: u16 = 9;
 
+const BUSY: &str = "Printing is busy, try again";
+/// Errors that could not be written to the list (a full disk), by connection.
+static UNLISTED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static HELD: AtomicUsize = AtomicUsize::new(0);
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 /// Browser connections open now.
@@ -166,6 +169,13 @@ impl Connection {
         }
         self.checked = Some(Instant::now());
         let mut offers = Vec::new();
+        UNLISTED.lock().unwrap_or_else(|e| e.into_inner()).retain(|entry| {
+            let mine = entry.owner == self.id;
+            if mine {
+                offers.push(Offer { entry: entry.clone(), again: false, log: false });
+            }
+            !mine
+        });
         for mut entry in entries(&self.list) {
             let again = entry.owner != self.id;
             if self.sent.contains(&entry.id) || (again && live(|l| l.contains(&entry.owner))) {
@@ -246,6 +256,7 @@ impl Account {
     fn watch(self, alive: Arc<AtomicBool>) {
         let on = || alive.load(Ordering::Relaxed);
         let mut printer = None;
+        let mut failed = 0;
         for _ in 0..30 {
             if !on() {
                 return;
@@ -256,7 +267,13 @@ impl Account {
                     break;
                 }
                 Ok(None) => {}
-                Err(e) => tracing::warn!("could not set the paper size for {}: {e:#}", self.name),
+                Err(e) => {
+                    tracing::warn!("could not set the paper size for {}: {e:#}", self.name);
+                    failed += 1;
+                    if failed == 3 {
+                        break;
+                    }
+                }
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -303,28 +320,43 @@ impl RdpdrPrinterCacheStore for Settings {
 // Receiving jobs.
 // ---------------------------------------------------------------------------
 
-/// A job's bytes, counted against the limit over all jobs while they are held.
+/// Memory counted against the limit over all jobs, given back when dropped.
 #[derive(Debug, Default)]
-struct Held(Vec<u8>);
+struct Share(usize);
 
-impl Held {
-    /// False when the job or all jobs together would grow too large.
-    fn take(&mut self, more: &[u8]) -> bool {
-        if self.0.len() + more.len() > MAX_JOB_BYTES {
+impl Share {
+    /// False when all jobs together would grow too large.
+    fn grow(&mut self, more: usize) -> bool {
+        if HELD.fetch_add(more, Ordering::Relaxed) + more > MAX_HELD_BYTES {
+            HELD.fetch_sub(more, Ordering::Relaxed);
             return false;
         }
-        if HELD.fetch_add(more.len(), Ordering::Relaxed) + more.len() > MAX_HELD_BYTES {
-            HELD.fetch_sub(more.len(), Ordering::Relaxed);
-            return false;
-        }
-        self.0.extend_from_slice(more);
+        self.0 += more;
         true
     }
 }
 
-impl Drop for Held {
+impl Drop for Share {
     fn drop(&mut self) {
-        HELD.fetch_sub(self.0.len(), Ordering::Relaxed);
+        HELD.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+/// A job's bytes and the share of memory they take.
+#[derive(Debug, Default)]
+struct Held(Vec<u8>, Share);
+
+impl Held {
+    /// Why not, when the job or all jobs together would grow too large.
+    fn take(&mut self, more: &[u8]) -> Result<(), &'static str> {
+        if self.0.len() + more.len() > MAX_JOB_BYTES {
+            return Err("Print job too large");
+        }
+        if !self.1.grow(more.len()) {
+            return Err(BUSY);
+        }
+        self.0.extend_from_slice(more);
+        Ok(())
     }
 }
 
@@ -350,6 +382,9 @@ fn worker(dir: PathBuf, owner: u64, work: std::sync::mpsc::Receiver<Work>) {
         let entry = Entry { id, owner, logged: false, name, size, error: error.map(str::to_string) };
         if let Err(e) = write_entry(&list, &entry) {
             tracing::warn!("could not list a print job: {e}");
+            // Still tell the user, while their browser is here.
+            let why = entry.error.clone().unwrap_or_else(|| "Could not save the print job".into());
+            UNLISTED.lock().unwrap_or_else(|e| e.into_inner()).push(Entry { id: String::new(), error: Some(why), ..entry });
         }
     };
     for item in work {
@@ -406,10 +441,18 @@ fn prepare(data: &[u8]) -> Result<Option<(String, Option<Vec<u8>>)>, &'static st
     if data.starts_with(b"%!") || data.starts_with(b"PK\x03\x04") {
         return Err("This print job can't be shown");
     }
+    // Turning text into pages takes a few times its size (measured in
+    // textprint's tests).
+    let mut work = Share::default();
+    if data.len() <= textprint::MAX_TEXT_BYTES && !work.grow(data.len() * textprint::TEXT_MEMORY) {
+        return Err(BUSY);
+    }
     match textprint::to_pdf(data) {
         Converted::Pdf(pdf) => Ok(Some((format!("Text print {stamp}"), Some(pdf)))),
         Converted::Empty => Ok(None),
         Converted::Unreadable => Err("This print job can't be shown"),
+        Converted::Script => Err("This text can't be shown. Print in Windows mode"),
+        Converted::TooLarge => Err("Print job too large"),
     }
 }
 
@@ -487,8 +530,8 @@ impl Backend {
     fn write_job(&mut self, file_id: u32, data: &[u8]) -> bool {
         match self.jobs.get_mut(&file_id) {
             Some(Job::Open(job)) => {
-                if !job.take(data) {
-                    self.drop_job(file_id, "Print job too large");
+                if let Err(why) = job.take(data) {
+                    self.drop_job(file_id, why);
                 }
                 true
             }
@@ -879,7 +922,8 @@ mod tests {
         end(b);
         let got = due(&mut connection);
         assert_eq!((got.len(), got[0].entry.error.clone()), (1, None));
-        assert_eq!(HELD.load(Ordering::Relaxed), 0, "memory is given back");
+        // Other tests hold a little at the same time.
+        assert!(HELD.load(Ordering::Relaxed) < MAX_JOB_BYTES, "memory is given back");
     }
 
     #[test]
@@ -936,6 +980,46 @@ mod tests {
         // The user picks the portal printer again.
         account.note(seen("ours", true, Some(A4)), &mut last);
         assert_eq!((account.paper(), account.chose_other_printer()), (A4, false));
+    }
+
+    #[test]
+    fn printing_works_in_the_wire_format() {
+        use ironrdp_svc::SvcProcessor as _;
+        let temp = Temp::new("wire");
+        let mut connection = Connection::new(&temp.user());
+        let mut channel = backend(&connection).channel();
+        // DR_DEVICE_IOREQUEST: "rD" "RI", device, file, completion, major, minor.
+        let request = |file: u32, major: u32, rest: &[u8]| {
+            let head = [PRINTER_DEVICE_ID, file, 7, major, 0].map(u32::to_le_bytes).concat();
+            [&0x4472u16.to_le_bytes()[..], &0x4952u16.to_le_bytes(), &head, rest].concat()
+        };
+        let data = pdf(100);
+        let write = [&(data.len() as u32).to_le_bytes()[..], &[0; 28], &data].concat();
+        // The server's side of the start: announce, confirm, signed in, printer accepted.
+        let hello = |packet: u16, fields: &[u32]| {
+            let body: Vec<u8> = fields.iter().flat_map(|f| f.to_le_bytes()).collect();
+            [&0x4472u16.to_le_bytes()[..], &packet.to_le_bytes(), &body].concat()
+        };
+        let version = 1 | (12 << 16);
+        channel.process(&hello(0x496e, &[version, 3])).unwrap();
+        // One capability set: printers, version 1.
+        channel.process(&hello(0x5350, &[1, 2 | (8 << 16), 1])).unwrap();
+        channel.process(&hello(0x4343, &[version, 3])).unwrap();
+        channel.process(&hello(0x554c, &[])).unwrap();
+        channel.process(&hello(0x6472, &[PRINTER_DEVICE_ID, 0])).unwrap();
+        assert_eq!(channel.process(&request(0, 0, &[0; 32])).unwrap().len(), 1);
+        assert_eq!(channel.process(&request(1, 4, &write)).unwrap().len(), 1);
+        assert_eq!(channel.process(&request(1, 2, &[0; 32])).unwrap().len(), 1);
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(20));
+            got = due(&mut connection);
+            if !got.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(got[0].entry.error, None);
+        assert_eq!(std::fs::read(temp.user().join(&got[0].entry.name)).unwrap(), data);
     }
 
     #[test]
