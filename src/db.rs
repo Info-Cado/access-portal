@@ -304,21 +304,29 @@ pub async fn backup_folders(pool: &SqlitePool) -> Result<Vec<Folder>> {
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn backup_children(pool: &SqlitePool, folder: &str) -> Result<Vec<Child>> {
-    Ok(sqlx::query_as::<_, Child>("SELECT path, original FROM backup_children WHERE folder = ?")
+    Ok(sqlx::query_as::<_, Child>("SELECT path, original, volume, file FROM backup_children WHERE folder = ?")
         .bind(folder)
         .fetch_all(pool)
         .await?)
 }
 
-/// Keeps what was stored first, like the folder.
+/// Keeps what was stored first for a file, like the folder; another file under
+/// the same name replaces it.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn add_backup_child(pool: &SqlitePool, folder: &str, child: &Child) -> Result<()> {
-    sqlx::query("INSERT OR IGNORE INTO backup_children (folder, path, original) VALUES (?, ?, ?)")
-        .bind(folder)
-        .bind(&child.path)
-        .bind(&child.original)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "INSERT INTO backup_children (folder, path, original, volume, file) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (path) DO UPDATE SET folder = excluded.folder, original = excluded.original,
+             volume = excluded.volume, file = excluded.file
+         WHERE volume <> excluded.volume OR file <> excluded.file",
+    )
+    .bind(folder)
+    .bind(&child.path)
+    .bind(&child.original)
+    .bind(child.volume)
+    .bind(child.file)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
