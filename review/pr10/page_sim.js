@@ -17,7 +17,7 @@ function cut(from, to) {
   if (a < 0 || b < 0) throw new Error("marker not found: " + from);
   return html.slice(a, b);
 }
-const pageCode = cut("  var tileSurf = null, tileCache = {};", "  var VCODEC") +
+const pageCode = cut("  var tileSurf = null", "  var VCODEC") +
   cut("  var CELL = 256, cellSeq = {};", "  // When the link drops");
 
 let seed = 1;

@@ -165,6 +165,18 @@ impl Page {
                         self.blit(x, y, pw, ph, &b);
                     }
                 }
+                5 => {
+                    // FMT_COPY (added in round 2): [src_x][src_y][w][h], same-surface copy.
+                    let g = |i: usize| u16::from_le_bytes([data[i], data[i + 1]]) as usize;
+                    let (sx, sy, pw, ph) = (g(0), g(2), g(4), g(6));
+                    put(x, y, 5, data);
+                    let mut tmp = Vec::with_capacity(pw * ph * 3);
+                    for r in 0..ph {
+                        let s = ((sy + r) * self.w + sx) * 3;
+                        tmp.extend_from_slice(&self.surf[s..s + pw * 3]);
+                    }
+                    self.blit(x, y, pw, ph, &tmp);
+                }
                 f => panic!("fmt {f}"),
             }
         }
@@ -389,7 +401,11 @@ fn review_random_internet() {
     assert_eq!(total.visible_bad, 0, "visible canvas must always end exact");
 }
 
+// Open loop: this page model never asks for a repair, so since a423d84 (repair on
+// `ack {bad:1}`) it can only show that a failed store spreads. The closed-loop
+// review2_decode_failures in tiles_sim2.rs replaces it.
 #[test]
+#[ignore]
 fn review_store_decode_failure() {
     // One cache-store decode in 50 fails in the browser.
     let o = run(7, true, 2000, 64 * 1024 * 1024, 50);
