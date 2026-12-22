@@ -323,34 +323,57 @@ bottom of the left menu:
 Miracle writes backups to `MIR90BACKUP` (version 9.x) on a drive root, from
 every company folder. It runs as the user's own Windows account, so what the
 program may do there, the person may too. The portal therefore lets an account
-with a Miracle app write backups but not open them (`src/miracle_backup.rs`):
+with a Miracle app write backups but not open the finished ones
+(`src/miracle_backup.rs`):
 
 | The account can | The account cannot |
 |---|---|
-| see backup names, dates and sizes (also in Miracle's Restore window) | open, read or copy a backup |
+| see backup names, dates and sizes (also in Miracle's Restore window) | open, read or copy a finished backup |
 | add a backup and make day folders | delete or rename a backup it did not make |
 | write over a backup | change who may use the folder |
-| delete or rename a file it made | |
+| delete, rename or move away a file it made | |
 
+**What this does not cover**
+
+- It protects finished backups against ordinary file access by the account. It
+  does not protect against special software running as that account while a
+  backup is being written.
 - Windows cannot tell whose company a backup file is, so **a user can write over
   another user's backup**.
-- **To restore**, an administrator opens Miracle on the computer and restores as
-  usual. No "Run as administrator" is needed.
-- **People who use Miracle on the computer itself** keep the access the folder
-  gave everyone, unless the portal restricts their account or gave them a Miracle
-  app (then the rules above apply to them everywhere). A new Windows account
-  gets it within 5 minutes.
+- People who use the computer directly can still **open** backups if they could
+  before.
+
+**Who keeps and who loses access**
+
+- Administrators keep everything. **To restore**, an administrator opens Miracle
+  on the computer and restores as usual; "Run as administrator" is not needed.
+- Accounts of this computer that are not restricted by the portal and have no
+  Miracle app keep what the folder gave everyone. A new account gets it within
+  5 minutes.
+- An account with a Miracle app follows the table above everywhere, also when
+  used directly, and even if it could open backups before.
+- These lose access: restricted accounts without a Miracle app; work or Microsoft
+  accounts that have never signed in here; service accounts without a profile;
+  people who reach the folder over a network share; and, until the next check,
+  an account whose desktop setting could not be read.
+
+**How it behaves**
+
 - The folder is found from the Miracle program's version and drive. The app
-  form asks for a **Backup folder** only when it cannot be found.
+  form asks for a **Backup folder** only when it cannot be found. It must be on
+  this computer's own disk (not USB, FAT32, exFAT or network).
 - It is set up when a user gets the app. When no account needs it any more, the
-  folder's earlier permissions are put back. Changes made to them by hand in
-  between are lost. Removing Access Portal does not do this: remove the Miracle
-  apps first.
+  earlier permissions are put back, also those of files and day folders inside
+  that had to be changed. Changes made to them by hand in between are lost.
+  Removing Access Portal does not do this: remove the Miracle apps first.
+- The folder is left alone, with an error, if a Miracle account would still get
+  in through a group, or if a file in it has a second name elsewhere (a hard
+  link). Links to other folders inside it are not followed.
 - Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
   deletes it. The portal removes one that was left behind, which would otherwise
   stop other users' backups.
-- `MIR90BACKUP_V` next to it is Miracle's own second copy. Miracle locks it
-  itself and the portal does not touch it.
+- `MIR90BACKUP_V` next to it is Miracle's own second copy. The portal does not
+  touch it.
 
 Each user also has a **Full desktop** switch (`src/host.rs`). It changes the
 user's Windows account on this machine: off, Run, the command prompt,
