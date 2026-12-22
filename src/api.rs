@@ -553,6 +553,7 @@ async fn set_desktop_mode(
     let mode = host::set_desktop_mode(&user.win_username, input.full, launch.as_ref())
         .await
         .map_err(host_error)?;
+    sync_backups(&state).await;
     if mode == "missing" {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -749,6 +750,7 @@ async fn set_account_desktop_mode(
     let launch = account_launch(&state, &name).await?;
     step_switch(&name, input.full);
     let mode = host::set_desktop_mode(&name, input.full, launch.as_ref()).await.map_err(host_error)?;
+    sync_backups(&state).await;
     if mode == "missing" {
         return Err(fail(StatusCode::CONFLICT, &format!("There is no Windows account named {name} on this computer.")));
     }
@@ -1392,14 +1394,14 @@ async fn find_backup_folder(_: Admin, Json(input): Json<FindBackup>) -> ApiResul
 /// Give and take away access to Miracle's backup folders after a change. Where
 /// the change itself already happened, a failure here is only logged.
 async fn sync_backups(state: &AppState) {
-    if let Err(e) = miracle_backup::sync(&state.pool).await {
+    if let Err(e) = miracle_backup::sync(&state.pool, true).await {
         tracing::warn!("setting up the Miracle backup folders: {e:#}");
     }
 }
 
 /// The same, telling the administrator when it failed.
 async fn sync_backups_or_say(state: &AppState) -> Result<(), ApiError> {
-    miracle_backup::sync(&state.pool).await.map_err(|e| {
+    miracle_backup::sync(&state.pool, true).await.map_err(|e| {
         fail(StatusCode::BAD_GATEWAY, &format!("Saved, but Miracle's backup folder couldn't be set up: {e:#}"))
     })
 }

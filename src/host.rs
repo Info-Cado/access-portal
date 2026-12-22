@@ -1325,7 +1325,7 @@ fn run_tool(program: &str, args: &[&str]) -> i32 {
 }
 
 #[cfg(windows)]
-pub(crate) fn icacls(args: &[&str]) -> i32 {
+fn icacls(args: &[&str]) -> i32 {
     run_tool("icacls", args)
 }
 
