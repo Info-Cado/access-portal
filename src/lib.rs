@@ -145,8 +145,8 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);
 
-    // A Windows update can leave Remote Desktop accepting nobody. Tried again
-    // later, as the network may not be up yet right after a restart.
+    // A Windows update can leave Remote Desktop listening to nobody. Tried again
+    // later: the network may not be up yet, or somebody may be connected.
     #[cfg(windows)]
     tokio::spawn(repair_remote_desktop(pool.clone()));
 
@@ -230,20 +230,29 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
     })
 }
 
-/// Repair RDP Wrapper if nobody can connect after the portal started.
+/// Repair Remote Desktop's settings if it listens to nobody after the portal
+/// started, and finish a repair that was cut off.
 #[cfg(windows)]
 async fn repair_remote_desktop(pool: sqlx::SqlitePool) {
+    let mut noted = String::new();
     for minutes in [1, 10, 60] {
         tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
-        if api::rdp_listening().await {
+        if api::rdp_listening().await && !host::repair_unfinished() {
             return;
         }
-        let detail = match tokio::task::spawn_blocking(host::repair_dead_wrapper_blocking).await {
-            Ok(Some(Ok(()))) => "Repaired Remote Desktop: it was not accepting connections".to_string(),
-            Ok(Some(Err(e))) => format!("Could not repair Remote Desktop: {e}"),
-            _ => continue,
+        let done = match tokio::task::spawn_blocking(host::auto_repair_blocking).await {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => host::AutoRepair { result: "failed".into(), detail: format!("Could not repair Remote Desktop. {e:#}") },
+            Err(e) => {
+                tracing::warn!("the repair of Remote Desktop: {e}");
+                continue;
+            }
         };
-        activity::admin(&pool, None, &detail).await;
+        // Only what the admin should know, and the same thing once.
+        if matches!(done.result.as_str(), "repaired" | "failed") && done.detail != noted {
+            activity::admin(&pool, None, &done.detail).await;
+            noted = done.detail;
+        }
     }
 }
 

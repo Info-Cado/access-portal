@@ -1464,9 +1464,6 @@ pub fn set_shadow_policy(ask: bool) {
 /// What this computer needs to serve portal sessions, checked (and with `fix`,
 /// repaired) by `host_setup.ps1`: one JSON object per check.
 pub fn setup_blocking(fix: &[String]) -> anyhow::Result<Vec<serde_json::Value>> {
-    // One fix at a time: the app's own repair and a click must not overlap.
-    static FIXING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _fixing = (!fix.is_empty()).then(|| FIXING.lock().unwrap_or_else(|e| e.into_inner()));
     let action = if fix.is_empty() { "check" } else { "fix" };
     let result = run_setup_script(action, fix, '[').and_then(|v| match v {
         serde_json::Value::Array(list) => Ok(list),
@@ -1492,25 +1489,41 @@ pub fn setup_blocking(fix: &[String]) -> anyhow::Result<Vec<serde_json::Value>> 
     result
 }
 
-/// Whether RDP Wrapper is in place but nobody can connect, which is how a
-/// Windows update breaks it. Repairing then disconnects nobody.
-fn wrapper_is_dead(checks: &[serde_json::Value]) -> bool {
-    checks.iter().any(|c| c["id"] == "wrapper" && c["ok"] == false && c["dead"] == true)
+/// The port Remote Desktop listens on (3389 unless somebody changed it).
+pub fn rdp_port() -> u16 {
+    #[cfg(windows)]
+    {
+        use crate::win::{Key, HKEY_LOCAL_MACHINE};
+        let key = Key::open(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp", false);
+        if let Some(port) = key.ok().flatten().and_then(|k| k.get_dword("PortNumber")).and_then(|p| u16::try_from(p).ok()) {
+            return port;
+        }
+    }
+    3389
 }
 
-/// Repair RDP Wrapper if a Windows update broke it: `None` if there was nothing
-/// to repair, else whether it works now (or what went wrong).
-pub fn repair_dead_wrapper_blocking() -> Option<Result<(), String>> {
-    if !wrapper_is_dead(&setup_blocking(&[]).ok()?) {
-        return None;
-    }
-    let checks = match setup_blocking(&["wrapper".to_string()]) {
-        Ok(checks) => checks,
-        Err(e) => return Some(Err(format!("{e:#}"))),
-    };
-    let wrapper = checks.iter().find(|c| c["id"] == "wrapper")?;
-    let text = |key: &str| wrapper[key].as_str().map(str::to_string);
-    Some(if wrapper["ok"] == true { Ok(()) } else { Err(text("error").or_else(|| text("detail")).unwrap_or_default()) })
+/// Whether a repair of RDP Wrapper is running, or was cut off half way (the
+/// note `host_setup.ps1` keeps while it changes anything).
+#[cfg(windows)]
+pub fn repair_unfinished() -> bool {
+    std::path::Path::new(r"C:\Program Files\RDP Wrapper\undo\state.json").exists()
+}
+
+/// What the automatic repair of `host_setup.ps1` did.
+#[derive(serde::Deserialize)]
+pub struct AutoRepair {
+    /// `nothing`, `waiting`, `repaired` or `failed`.
+    pub result: String,
+    pub detail: String,
+}
+
+/// Repair Remote Desktop's settings if it listens to nobody. The script decides
+/// whether it may (`Auto-Repair` in `host_setup.ps1`).
+#[cfg(windows)]
+pub fn auto_repair_blocking() -> anyhow::Result<AutoRepair> {
+    let done: AutoRepair = serde_json::from_value(run_setup_script("auto", &[], '{')?).context("reading the repair's answer")?;
+    tracing::info!("setup auto: {}: {}", done.result, done.detail);
+    Ok(done)
 }
 
 /// Windows, Remote Desktop and antivirus facts for a problem report
@@ -1536,16 +1549,20 @@ fn run_setup_script(action: &str, fix: &[String], open: char) -> anyhow::Result<
         let ini_urls = std::env::var("ACCESS_PORTAL_SERVICE_URL")
             .map(|base| format!("{}/v1/rdpwrap.ini", base.trim_end_matches('/')))
             .unwrap_or_default();
-        let out = std::process::Command::new("powershell.exe")
+        let mut command = std::process::Command::new("powershell.exe");
+        command
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
             .arg(&path)
             .env("AP_ACTION", action)
             .env("AP_FIX", fix.join(","))
             .env("AP_INI_URLS", ini_urls)
-            .creation_flags(0x0800_0000)
-            .output();
+            .creation_flags(0x0800_0000);
+        // A repair may restart Remote Desktop a few times on a slow computer.
+        let minutes = if matches!(action, "fix" | "auto") { 15 } else { 3 };
+        let out = output_within(command, std::time::Duration::from_secs(minutes * 60));
         let _ = std::fs::remove_file(&path);
         let out = out.context("starting PowerShell")?;
+        let Some(out) = out else { bail!("It took more than {minutes} minutes and was stopped. Try again, or restart the computer first.") };
         let stdout = String::from_utf8_lossy(&out.stdout);
         let last = stdout.lines().rev().find(|l| l.trim_start().starts_with(open)).unwrap_or("");
         serde_json::from_str(last.trim()).with_context(|| {
@@ -1557,6 +1574,48 @@ fn run_setup_script(action: &str, fix: &[String], open: char) -> anyhow::Result<
         let _ = (action, fix, open);
         bail!("Setting up the computer needs Windows.")
     }
+}
+
+/// Run a command to its end, or stop it and everything it started after `limit`
+/// (`None`).
+#[cfg(any(windows, test))]
+fn output_within(mut command: std::process::Command, limit: std::time::Duration) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::process::Stdio;
+    fn read(mut from: impl Read + Send + 'static) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = from.read_to_end(&mut all);
+            let _ = send.send(all);
+        });
+        receive
+    }
+    let mut child = command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let (stdout, stderr) = (child.stdout.take().map(read), child.stderr.take().map(read));
+    let end = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= end {
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &child.id().to_string()])
+                    .creation_flags(0x0800_0000)
+                    .output();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    // Not for ever: something it left running may still hold the pipe.
+    let text = |r: Option<std::sync::mpsc::Receiver<Vec<u8>>>| r.and_then(|r| r.recv_timeout(std::time::Duration::from_secs(5)).ok()).unwrap_or_default();
+    Ok(Some(std::process::Output { status, stdout: text(stdout), stderr: text(stderr) }))
 }
 
 /// Free space on the drive holding `path`, in bytes (`None` if unknown).
@@ -1582,28 +1641,57 @@ pub fn disk_free(path: &std::path::Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn only_a_dead_wrapper_is_repaired_by_itself() {
-        let wrapper = |ok: bool, dead: bool| vec![json!({ "id": "rdp", "ok": true }), json!({ "id": "wrapper", "ok": ok, "dead": dead })];
-        assert!(wrapper_is_dead(&wrapper(false, true)));
-        assert!(!wrapper_is_dead(&wrapper(true, false)));
-        // Not installed, or Remote Desktop turned off: the admin decides.
-        assert!(!wrapper_is_dead(&wrapper(false, false)));
-        assert!(!wrapper_is_dead(&[json!({ "id": "wrapper", "ok": false })]));
-        assert!(!wrapper_is_dead(&[]));
+    fn a_hung_command_is_stopped() {
+        let shell = |text: &str| {
+            let (program, flag) = if cfg!(windows) { ("powershell.exe", "-Command") } else { ("sh", "-c") };
+            let mut c = std::process::Command::new(program);
+            c.args([flag, text]);
+            c
+        };
+        let secs = std::time::Duration::from_secs;
+        let out = output_within(shell("echo done"), secs(30)).unwrap().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "done");
+        let start = std::time::Instant::now();
+        assert!(output_within(shell("sleep 60"), secs(1)).unwrap().is_none());
+        assert!(start.elapsed() < secs(20));
     }
 
-    /// The repair in host_setup.ps1, with stand-ins for the service and the downloads.
-    #[cfg(windows)]
     #[test]
-    fn setup_script_repairs_and_puts_back() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/host_setup.test.ps1");
+    fn reads_the_automatic_repairs_answer() {
+        let done: AutoRepair = serde_json::from_str(r#"{"result":"waiting","detail":"A repair is already running."}"#).unwrap();
+        assert_eq!((done.result.as_str(), done.detail.as_str()), ("waiting", "A repair is already running."));
+    }
+
+    /// host_setup.ps1 with stand-ins for the service, the downloads and the
+    /// registry, in groups that run side by side.
+    #[cfg(windows)]
+    fn setup_script(group: &str) {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/src/host_setup.test.ps1");
         let out = std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", dir])
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", file, group])
             .output()
             .unwrap();
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_script_settings() {
+        setup_script("settings");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_script_repair() {
+        setup_script("repair");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn setup_script_auto() {
+        setup_script("auto");
     }
 }

@@ -224,24 +224,37 @@ after an update) use to come back with them, without asking
   Pro (the official v1.6.2 release, checked against its known checksum, with
   Microsoft Defender exclusions for its folder and for the folder it is
   downloaded to, `C:\ProgramData\AccessPortal\rdpwrap-setup`) and its settings for this
-  Windows build, fetched from the portal's update service first and then from
-  community sources. A repair counts only once Remote Desktop accepts
-  connections: each published settings file is tried in turn, and if none works
-  the old files are put back and the row says so. After a Windows update breaks
-  it, the same button fixes it;
+  Windows build. They come from the portal's update service first, then from
+  public sources on GitHub. From a downloaded file only the part for this exact
+  Windows build is used, and only if every line of it is a known setting. A
+  repair counts only once Remote Desktop answers on its port (that a person can
+  sign in is not tested); if it doesn't, everything is put back as it was;
 - the "Portal RDP Users" group and its permission to sign in over Remote Desktop;
 - Windows' PDF printer driver;
 - the Remote Desktop settings the portal is tuned for.
 
 Fixing RDP Wrapper restarts Remote Desktop (connected users drop for a moment;
 it asks first). A banner in the app points here while anything is missing.
-If RDP Wrapper is installed but nobody can connect when the portal starts (as
-after a Windows update), the portal repairs it by itself after a minute, and
-notes it under Activity.
+
+**What happens without a click:** a Windows update can leave RDP Wrapper without
+settings for the new build, and then Remote Desktop listens to nobody. The portal
+looks for that 1, 11 and 71 minutes after it starts. If so, and only while nobody
+is connected over Remote Desktop, it repairs the settings file: first with what is
+already on the computer, then with the file on the portal's update service. That
+restarts Remote Desktop. It never uses the public sources, never downloads or
+installs RDP Wrapper, never touches the antivirus or the firewall, and does
+nothing when Remote Desktop is turned off (here, by a group policy, or by
+disabling or stopping its service). If a repair was cut off half way, a power cut
+say, it is undone first: that puts back everything that repair had changed. What
+it did, or why it could not, is under Activity. Until then the banner and the
+list say what is wrong, and **Fix** does it at once, with the public sources too.
+
+One repair runs at a time, and it is stopped after 15 minutes. The settings a
+repair replaced stay beside the new ones (`rdpwrap.ini.bak-<date>`, the last three).
 Every check and fix result also goes to `portal.log`. **Repair** on the RDP
 Wrapper row reinstalls it from scratch even when it looks fine (antivirus
-exclusions first, its settings for this build kept), for when an antivirus
-removed part of it.
+exclusions first, its settings for this build kept, everything put back if it
+fails), for when an antivirus removed part of it.
 
 **Problem reports:** **Send report** on the same card (after a confirmation)
 sends the checks, Windows version, Remote Desktop and antivirus details, the
@@ -257,6 +270,12 @@ installs only accept updates signed with it) and publishes to the update
 service. Installed copies check every 2 minutes and install a new version
 straight away, whoever is connected, then restart into it; this can't be turned
 off (`"Access Portal.exe" --update` installs at once).
+A release leaves the RDP Wrapper settings on the update service alone. To add a
+new Windows build to them, run `.\scripts\rdp-settings.ps1 -From <settings file>
+-TokenFile <Cloudflare token>` with a file that was seen to work. It checks every
+new build line by line and only adds: a build that is already live is never
+changed or removed. With `-Live <copy>` in place of the token it only shows what
+it would add.
 Commit and push the version first: the script then also makes a public GitHub
 Release (`v<version>`, with the installer) on
 [Releases](https://github.com/Info-Cado/access-portal/releases). `-SkipGitHub`
