@@ -48,9 +48,10 @@ changed to the browser; mouse and keyboard travel back the same way. The page is
 
 ### The screen: tiles + motion hybrid (`src/tiles.rs`, `src/video.rs`) and optional Windows H.264 (`src/gfx.rs`)
 
-By default (`EGFX=off`), both local-network and internet sessions stream the
-screen through Windows' `SurfaceCommands` (`FrameMarker` Begin/End +
-`FrameAcknowledge`) into the portal's tile + motion-hybrid encoder. This keeps
+By default (`EGFX=off`), both local-network and internet sessions receive
+bit-exact lossless FastPath bitmaps (with `SurfaceCommands` `FrameMarker`
+Begin/End when sent, plus pre-apply scanline-wrap frame boundary detection for
+legacy bitmap strips) into the portal's tile + motion-hybrid encoder. This keeps
 ClearType text bit-exact lossless on every link, eliminates strip-by-strip
 tearing, reuses repeated tiles from a browser cache, and moves scrolled tables
 or dragged windows as an exact 17-byte surface copy (`FMT_COPY`) instead of
@@ -144,15 +145,17 @@ differs from what the browser already shows is sent:
   reference.
 
 Multi-batch screen updates assemble onto an offscreen canvas and present whole
-once the final batch of the frame arrives, avoiding strip-by-strip tearing.
-Pointer shapes are also cached across cursor switches (32-slot SHA-256 cache) so
-moving between text and buttons sends a short reference instead of re-encoding
-PNGs.
+once the final batch of the frame arrives (or after at most 100 ms so continuous
+changes never starve the visible picture), avoiding strip-by-strip tearing. If a
+tile decode fails or a cache slot is missing, the browser asks the portal to
+reset the tile cache and repaint the screen cleanly. Pointer shapes are also
+cached across cursor switches (32-slot SHA-256 cache) so moving between text and
+buttons sends a short reference instead of re-encoding PNGs.
 
 An idle screen sends nothing. Updates go in small batches, and the browser
-acknowledges each one; the portal never has more than two on the way. On a slow
-link, changes therefore wait as flags instead of queued data, and the newest
-pixels are what gets sent next.
+acknowledges each one; the portal never has more than four (`MAX_IN_FLIGHT = 4`)
+on the way. On a slow link, changes therefore wait as flags instead of queued
+data, and the newest pixels are what gets sent next.
 
 By default the session matches the viewer's native display area (CSS size ×
 `devicePixelRatio`) with the matching Windows scale factor, drawn 1:1 with no
@@ -169,12 +172,14 @@ screen still costs nothing.
 
 The screen is a grid of 512-pixel blocks (aligned to the tile grid). A block that
 stays busy for a few frames gets its own H.264 encoder (`openh264`) and is sent as
-a keyframe followed by delta frames, at up to ~33 fps; a block that goes quiet is
+a keyframe followed by delta frames, at up to ~50 fps; a block that goes quiet is
 torn down. Each packet carries the block, a generation (so a stale packet from a
 block's previous run is ignored), and a sequence number (so the browser can
 tell a missing packet). The browser decodes each block with its own WebCodecs
-`VideoDecoder` and draws it; a browser without WebCodecs H.264 simply gets the
-tile stream. Set `VIDEO=off` to disable it.
+`VideoDecoder`, coalesces decoded frames to the latest picture, and presents
+only that block's rectangle so it never exposes an unfinished tile sweep; a
+browser without WebCodecs H.264 simply gets the tile stream. Set `VIDEO=off` to
+disable it.
 
 ### Peer-to-peer link (`src/transport.rs`)
 
@@ -183,7 +188,7 @@ peer to peer). Codec capability checks (`VideoDecoder` and `AudioDecoder`) run
 in parallel with WebRTC offer creation and ICE gathering, and both sides stop
 waiting shortly after ICE candidates stop arriving so a slow or blocked STUN
 server cannot stall connection setup. Signalling is one HTTPS request to
-`/rtc/<app>`. If no direct path comes up within 3.5 seconds (or ICE reports
+`/rtc/<app>`. If no direct path comes up within 8 seconds (or ICE reports
 failure) it falls back to a WebSocket on `/ws/<app>`, carrying exactly the same
 messages. Hovering the Files button shows which one is in use.
 
@@ -453,13 +458,16 @@ something plays. Browsers start audio after the first click or key press.
 
 **Size and quality.** By default *Fit to window* is on (unless a fixed
 `SESSION_SIZE` is configured): the Windows session matches the real physical
-pixels of the browser window (CSS size × `devicePixelRatio`) with the matching
-Windows DPI scale factor, drawn 1:1 with no resampling, and follows window
-resizes, monitor changes, browser zoom and full screen. Turning *Fit to window*
-off uses a fixed size scaled to fill the window. *Quality*: *Auto* only lowers
-the resolution by a third after sustained congestion (over 350 ms or no replies
-for 10 seconds while the tab is visible and connected) and restores it after a
-minute of a healthy link; *Sharp* never lowers it; *Fast* always does.
+pixels of the browser window (CSS size × `devicePixelRatio`, capped at 36,864
+macroblocks across all monitors) with the matching Windows DPI scale factor,
+drawn 1:1 with no resampling, and follows window resizes, monitor changes,
+browser zoom and full screen. On portrait phones, requesting native physical
+pixels with the matching scale factor stays above Windows' minimum session
+width so the picture fills the screen without black bands. Turning *Fit to
+window* off uses a fixed size scaled to fill the window. *Quality*: *Auto* only
+lowers the resolution by a third after sustained congestion (over 350 ms or no
+replies for 10 seconds while the tab is visible and connected) and restores it
+after a minute of a healthy link; *Sharp* never lowers it; *Fast* always does.
 
 **Second screen.** Opens a second window showing the session's second monitor
 (the session gets two monitors side by side). In Chrome and Edge it opens on
