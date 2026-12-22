@@ -1112,6 +1112,10 @@ async fn session(
         }
         // Print jobs finished since the last turn: offer them in the browser.
         while let Ok(job) = extras.printed.try_recv() {
+            if let Some(why) = job.error {
+                send_json(io, json!({"t": "print", "error": why})).await?;
+                continue;
+            }
             if let Some(actor) = &extras.actor {
                 actor.spawn("print", format!("{} ({})", job.name, size_text(job.size as u64)));
             }
