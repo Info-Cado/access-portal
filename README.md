@@ -557,7 +557,9 @@ page cannot skip the browser's own print window.
 
 Windows' PDF printer lets a program draw right to the paper's edge, where a
 real printer cannot. A page that does is made a little smaller, on the same
-paper, so nothing is cut off; a page with a border of 5 mm is not touched.
+paper, so nothing is cut off; a page with a border of 5 mm is not touched. A
+document the portal does not fully understand, or an unusually heavy one, is
+saved exactly as it came.
 
 The printer starts on **A4**. A paper size the user picks for *Portal printer* in
 its printing preferences (A4, A5, A3, Letter or Legal) is remembered, and so is

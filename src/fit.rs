@@ -258,7 +258,9 @@ fn fit(pdf: &[u8], reserve: &mut dyn FnMut(usize) -> bool) -> Option<Vec<u8>> {
         };
         let dx = dx + nudge(ink.0 * scale + dx, ink.2 * scale + dx, room.0, room.2);
         let dy = dy + nudge(ink.1 * scale + dy, ink.3 * scale + dy, room.1, room.3);
-        let before = format!("q {scale:.5} 0 0 {scale:.5} {dx:.3} {dy:.3} cm\n");
+        // Cut at the old edge: what was off the paper stays off it.
+        let (x, y, w, h) = (paper.0, paper.1, paper.2 - paper.0, paper.3 - paper.1);
+        let before = format!("q {scale:.5} 0 0 {scale:.5} {dx:.3} {dy:.3} cm {x} {y} {w} {h} re W n\n");
         let before = doc.add_object(Stream::new(dictionary! {}, before.into_bytes()));
         let after = doc.add_object(Stream::new(dictionary! {}, b"\nQ\n".to_vec()));
         let mut contents = vec![Object::Reference(before)];
@@ -447,6 +449,7 @@ struct State {
     render: u8,
 }
 
+#[derive(Default)]
 struct Seen {
     /// Around everything that shows on the paper; `None` for a blank page.
     area: Option<Area>,
@@ -454,21 +457,27 @@ struct Seen {
     marks: usize,
 }
 
+impl Seen {
+    /// Count what of `shape` lies on `paper`.
+    fn mark(&mut self, shape: Area, paper: Area) {
+        let shown = shape.within(paper);
+        if shown.0 > shown.2 || shown.1 > shown.3 {
+            return;
+        }
+        let a = self.area.get_or_insert(shown);
+        *a = Area(a.0.min(shown.0), a.1.min(shown.1), a.2.max(shown.2), a.3.max(shown.3));
+        self.marks += 1;
+    }
+}
+
 /// Everything `drawing` marks on the paper, leaving out a background that covers
 /// the whole `sheet`. `None` if any of it is not fully understood.
 fn ink(doc: &Document, page: ObjectId, drawing: &[u8], paper: Area, sheet: Area, fonts: &mut Fonts, deadline: Instant) -> Option<Seen> {
     // Strict: a command that cannot be read must not be passed over.
     let content = Content::decode_strict(drawing).ok()?;
-    let mut seen = Seen { area: None, marks: 0 };
-    let mut mark = |shape: Area, clip: Area| {
-        let shown = shape.within(clip).within(paper);
-        if shown.0 > shown.2 || shown.1 > shown.3 {
-            return;
-        }
-        let a = seen.area.get_or_insert(shown);
-        *a = Area(a.0.min(shown.0), a.1.min(shown.1), a.2.max(shown.2), a.3.max(shown.3));
-        seen.marks += 1;
-    };
+    let mut seen = Seen::default();
+    // A picture over the whole page: a background if anything else shows.
+    let mut picture_behind = None;
     // A background under everything: white marks show against it.
     let mut backed = false;
     let background = |shape: Area, clip: Area| sheet.shrunk(1.0).inside(shape.within(clip));
@@ -575,12 +584,12 @@ fn ink(doc: &Document, page: ObjectId, drawing: &[u8], paper: Area, sheet: Area,
                     if fills && rectangle && background(shape, state.clip) {
                         backed |= !state.fill_white;
                     } else if fills && (!state.fill_white || backed) {
-                        mark(shape, state.clip);
+                        seen.mark(shape.within(state.clip), paper);
                     }
                     if strokes {
                         let m = state.ctm.0;
                         let half = state.line_width.abs() / 2.0 * (m[0].abs() + m[2].abs()).max(m[1].abs() + m[3].abs());
-                        mark(shape.shrunk(-half), state.clip);
+                        seen.mark(shape.shrunk(-half).within(state.clip), paper);
                     }
                     // A clip of any other shape is taken as none: that only shrinks more.
                     if clipping && rectangle {
@@ -641,8 +650,9 @@ fn ink(doc: &Document, page: ObjectId, drawing: &[u8], paper: Area, sheet: Area,
                 let shape = Area::around([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| state.ctm.at(x, y)));
                 if background(shape, state.clip) {
                     backed = true;
+                    picture_behind = Some(shape.within(state.clip));
                 } else {
-                    mark(shape, state.clip);
+                    seen.mark(shape.within(state.clip), paper);
                 }
             }
             _ => return None,
@@ -676,12 +686,15 @@ fn ink(doc: &Document, page: ObjectId, drawing: &[u8], paper: Area, sheet: Area,
                     let to_paper = text.then(state.ctm);
                     let corners = [(0.0, -0.25), (1.0, -0.25), (0.0, 0.8), (1.0, 0.8)]
                         .map(|(x, y)| to_paper.at(x * width * state.stretch, y * state.size + state.rise));
-                    mark(Area::around(corners), state.clip);
+                    seen.mark(Area::around(corners).within(state.clip), paper);
                 }
                 let on = (width + state.spacing + if !font.wide && glyph == 32 { state.word } else { 0.0 }) * state.stretch;
                 text = Matrix([1.0, 0.0, 0.0, 1.0, on, 0.0]).then(text);
             }
         }
+    }
+    if let (0, Some(picture)) = (seen.marks, picture_behind) {
+        seen.mark(picture, paper);
     }
     // Something left open would take in what is added around the page.
     (saved.is_empty() && !writing).then_some(seen)
@@ -844,6 +857,8 @@ pub mod tests {
         ] {
             assert_eq!(fitted(&changed(&marks, things)), None, "{marks}");
         }
+        // A picture with nothing on it is the page, not its background.
+        assert!(fitted(&changed("q 794 0 0 1123 0 0 cm /Im Do Q", things)).is_some());
         // A background does not keep the rest from being fitted, and white
         // writing on a dark one is fitted with it.
         for marks in [format!("{grey}\n{TO_THE_EDGES}"), "0 g 0 0 794 1123 re f 1 g BT /F1 16 Tf 1 0 0 -1 1 14 Tm <00240025> Tj ET".to_owned()] {
