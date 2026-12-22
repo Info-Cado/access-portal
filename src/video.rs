@@ -231,6 +231,11 @@ impl Video {
         self.blocks.iter().filter(|b| b.video).map(Block::rect).collect()
     }
 
+    /// True while at least one block is actively streaming H.264 video.
+    pub fn has_active(&self) -> bool {
+        self.blocks.iter().any(|b| b.video)
+    }
+
     /// Update motion state and produce encoder output. Runs at most every
     /// `MIN_INTERVAL`; between runs, `mark_*` keeps accumulating.
     /// `link_rate_bps` is the measured link speed in bytes/second, if known.

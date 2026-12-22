@@ -1367,9 +1367,9 @@ async fn session(
     let text_format = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
     let image_format = [ClipboardFormat::new(ClipboardFormatId::CF_DIB)];
     // Housekeeping only (shared-drive replies, and a safety net for pending tiles):
-    // screen changes are sent from the `flush_at` branch as they happen.
-    let mut ticker = tokio::time::interval(Duration::from_millis(50));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // runs every 50 ms while the session is active, slowing to 500 ms once idle
+    // so idle sessions stay near 0% CPU.
+    let mut next_tick = tokio::time::Instant::now() + Duration::from_millis(50);
     // A still screen sends nothing; ping the browser so proxies keep the link open.
     const KEEPALIVE: Duration = Duration::from_secs(20);
     let mut last_keepalive = std::time::Instant::now();
@@ -1443,6 +1443,7 @@ async fn session(
             }
             let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
             let refine = refine_due!();
+            let mut sent_batch = false;
             if sendable!() {
                 let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
                 if let Some(batch) = tiles.as_mut().and_then(|t| {
@@ -1475,12 +1476,13 @@ async fn session(
                         portal_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                     }
                     io.send_binary(batch).await?;
+                    sent_batch = true;
                 }
             }
             // More to send (budget reached, or tiles to sharpen) and room for it:
-            // come straight back. Otherwise wait for an acknowledgement, a
-            // change, or the ticker (which starts a delayed sharpening pass).
-            flush_due = sendable!();
+            // come straight back. If `next_batch` emitted nothing (e.g. skipped
+            // behind an active video block), stop immediately to avoid spinning.
+            flush_due = sent_batch && sendable!();
         }};
     }
 
@@ -2082,11 +2084,22 @@ async fn session(
                 }
                 continue;
             }
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(next_tick) => {
+                let active = in_frame
+                    || strip_deadline.is_some()
+                    || tiles.as_ref().is_some_and(|t| t.has_dirty() || t.needs_present() || t.has_lossy())
+                    || video.as_ref().is_some_and(Video::has_active)
+                    || last_update.elapsed() < Duration::from_secs(2)
+                    || last_input.elapsed() < Duration::from_secs(2);
+                next_tick = tokio::time::Instant::now()
+                    + Duration::from_millis(if active { 50 } else { 500 });
                 if in_frame && frame_started_at.elapsed() >= Duration::from_millis(80) {
                     in_frame = false;
                 }
-                if !in_frame && strip_deadline.is_none() {
+                if !in_frame
+                    && strip_deadline.is_none()
+                    && (video.as_ref().is_some_and(Video::has_active) || sendable!())
+                {
                     send_pending!();
                 }
                 if last_keepalive.elapsed() >= KEEPALIVE {
