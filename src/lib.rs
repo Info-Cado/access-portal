@@ -19,6 +19,7 @@ mod devices;
 mod gfx;
 mod error;
 mod host;
+mod miracle_backup;
 mod models;
 mod network;
 mod presence;
@@ -157,6 +158,14 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         }
         Err(e) => tracing::warn!("listing the apps' data folders: {e:#}"),
     }
+
+    // Miracle apps: the backup folders are set up (or repaired) at every start.
+    let backups = pool.clone();
+    tokio::spawn(async move {
+        if let Err(e) = miracle_backup::sync(&backups).await {
+            tracing::warn!("setting up the Miracle backup folders: {e:#}");
+        }
+    });
 
     let address = config.bind_addr.clone();
     let network = network::Network::new(address.clone(), settings::reach(&pool).await, data_dir.to_path_buf());

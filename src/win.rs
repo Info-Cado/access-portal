@@ -879,6 +879,31 @@ pub fn folder_access(path: &Path) -> Option<FolderAccess> {
     Some(FolderAccess { protected, full })
 }
 
+/// The major version a program file says it is (9 for Miracle 9.x).
+pub fn file_major_version(path: &Path) -> Option<u32> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let w = wide_path(path);
+    let size = unsafe { fs::GetFileVersionInfoSizeW(w.as_ptr(), null_mut()) };
+    if size == 0 {
+        return None;
+    }
+    let mut data = vec![0u8; size as usize];
+    if unsafe { fs::GetFileVersionInfoW(w.as_ptr(), 0, size, data.as_mut_ptr().cast()) } == 0 {
+        return None;
+    }
+    let root = wide("\\");
+    let mut info: *mut c_void = null_mut();
+    let mut len = 0u32;
+    if unsafe { fs::VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), &mut info, &mut len) } == 0
+        || info.is_null()
+        || (len as usize) < std::mem::size_of::<fs::VS_FIXEDFILEINFO>()
+    {
+        return None;
+    }
+    let info = unsafe { &*(info as *const fs::VS_FIXEDFILEINFO) };
+    Some(info.dwFileVersionMS >> 16).filter(|major| *major > 0)
+}
+
 /// What a shortcut (.lnk) opens: (program, arguments, working folder). Read
 /// with the Windows shell, on a thread of its own (COM needs one set up for it).
 pub fn resolve_shortcut(path: &Path) -> Result<(String, String, String)> {

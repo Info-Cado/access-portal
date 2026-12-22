@@ -1251,7 +1251,7 @@ fn folder_acl_blocking(user: &str, dir: &str, action: &str) -> anyhow::Result<St
 /// The administrator accounts that keep full use of every locked data folder:
 /// the members of BUILTIN\Administrators and the account the portal runs as.
 #[cfg(windows)]
-fn admin_accounts() -> Vec<String> {
+pub(crate) fn admin_accounts() -> Vec<String> {
     let mut sids: Vec<String> = match crate::win::administrators() {
         Ok(members) => members.into_iter().map(|(sid, _)| sid).collect(),
         Err(e) => {
@@ -1325,7 +1325,7 @@ fn run_tool(program: &str, args: &[&str]) -> i32 {
 }
 
 #[cfg(windows)]
-fn icacls(args: &[&str]) -> i32 {
+pub(crate) fn icacls(args: &[&str]) -> i32 {
     run_tool("icacls", args)
 }
 

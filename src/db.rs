@@ -1,5 +1,6 @@
 //! All SQL lives here. Runtime queries (no compile-time DB needed).
 
+use crate::miracle_backup::Grant;
 use anyhow::Result;
 use sqlx::SqlitePool;
 
@@ -265,6 +266,34 @@ pub async fn app_by_id(pool: &SqlitePool, id: i64) -> Result<Option<App>> {
 pub async fn delete_app(pool: &SqlitePool, id: i64) -> Result<()> {
     sqlx::query("DELETE FROM apps WHERE id = ?")
         .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_backup_dir(pool: &SqlitePool, id: i64, dir: Option<&str>) -> Result<()> {
+    sqlx::query("UPDATE apps SET backup_dir = ? WHERE id = ?").bind(dir).bind(id).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn backup_grants(pool: &SqlitePool) -> Result<Vec<Grant>> {
+    Ok(sqlx::query_as::<_, Grant>("SELECT account, sid, folder FROM backup_grants").fetch_all(pool).await?)
+}
+
+pub async fn add_backup_grant(pool: &SqlitePool, g: &Grant) -> Result<()> {
+    sqlx::query("INSERT OR REPLACE INTO backup_grants (account, sid, folder) VALUES (?, ?, ?)")
+        .bind(&g.account)
+        .bind(&g.sid)
+        .bind(&g.folder)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn remove_backup_grant(pool: &SqlitePool, g: &Grant) -> Result<()> {
+    sqlx::query("DELETE FROM backup_grants WHERE sid = ? AND folder = ?")
+        .bind(&g.sid)
+        .bind(&g.folder)
         .execute(pool)
         .await?;
     Ok(())
