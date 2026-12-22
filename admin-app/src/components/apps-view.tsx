@@ -157,7 +157,7 @@ export function AppsView({ data, reload }: ViewProps) {
   )
 }
 
-const blank = { name: "", key: "", hostname: "127.0.0.1", port: "", program: "", work_dir: "", profile: "miracle" }
+const blank = { name: "", key: "", hostname: "127.0.0.1", port: "", program: "", work_dir: "", profile: "miracle", backup_dir: "" }
 
 /** "Tally Prime" -> "tally-prime": a starting point for the link key. */
 function keyFrom(name: string) {
@@ -196,6 +196,7 @@ function NewAppDialog({
         program: editing.program ?? "",
         work_dir: editing.work_dir ?? "",
         profile: editing.profile === "miracle" ? "miracle" : "generic",
+        backup_dir: editing.backup_dir ?? "",
       })
       setKeyTyped(true)
       setError("")
@@ -217,6 +218,37 @@ function NewAppDialog({
       stale = true
     }
   }, [open, miracle, form.program])
+
+  // Only when Miracle's backup folder can't be told from the program is it asked for.
+  const [askBackup, setAskBackup] = useState(false)
+  useEffect(() => {
+    if (!open || !miracle || !form.program.trim()) {
+      setAskBackup(false)
+      return
+    }
+    let stale = false
+    const timer = setTimeout(() => {
+      api<{ ask: boolean }>("POST", "/api/admin/miracle-backup", {
+        program: form.program,
+        work_dir: form.work_dir,
+      })
+        .then((r) => !stale && setAskBackup(r.ask))
+        .catch(() => {})
+    }, 300)
+    return () => {
+      stale = true
+      clearTimeout(timer)
+    }
+  }, [open, miracle, form.program, form.work_dir])
+
+  const browseBackup = async () => {
+    try {
+      const path = await pickFolder("Choose Miracle’s backup folder", form.backup_dir || "C:\\")
+      if (path) setForm((f) => ({ ...f, backup_dir: path }))
+    } catch (e) {
+      setError(errorText(e))
+    }
+  }
 
   const close = (next: boolean) => {
     if (busy) return
@@ -411,6 +443,25 @@ function NewAppDialog({
                 the program’s own folder, which everyone needs.
               </FieldDescription>
             </Field>
+            {miracle && (askBackup || form.backup_dir) && (
+              <Field>
+                <FieldLabel htmlFor="na-backup">Backup folder</FieldLabel>
+                <div className="flex gap-2">
+                  <Input
+                    id="na-backup"
+                    value={form.backup_dir}
+                    placeholder="C:\MIR90BACKUP"
+                    spellCheck={false}
+                    onChange={(e) => setForm((f) => ({ ...f, backup_dir: e.target.value }))}
+                  />
+                  <Button type="button" variant="outline" onClick={browseBackup} disabled={busy}>
+                    <FolderOpenIcon />
+                    Browse…
+                  </Button>
+                </div>
+                <FieldDescription>Users can save backups here, not open them.</FieldDescription>
+              </Field>
+            )}
             {error && <FieldError>{error}</FieldError>}
           </FieldGroup>
           <DialogFooter>

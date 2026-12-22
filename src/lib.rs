@@ -19,6 +19,7 @@ mod devices;
 mod gfx;
 mod error;
 mod host;
+mod miracle_backup;
 mod models;
 mod network;
 mod presence;
@@ -166,6 +167,27 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         }
         Err(e) => tracing::warn!("listing the apps' data folders: {e:#}"),
     }
+
+    // Miracle apps: the backup folders are set up (or repaired) at every start,
+    // kept in step with new Windows accounts every 5 minutes, and cleared of
+    // left-over test files every 10 seconds.
+    let backups = pool.clone();
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(std::time::Duration::from_secs(10));
+        // Which accounts are restricted must be on record before the first look.
+        host::fill_account_record().await;
+        for tick in 0u64.. {
+            every.tick().await;
+            if tick % 30 == 0 {
+                if let Err(e) = miracle_backup::sync(&backups, tick == 0).await {
+                    tracing::warn!("setting up the Miracle backup folders: {e:#}");
+                }
+            }
+            if let Err(e) = miracle_backup::sweep(&backups).await {
+                tracing::warn!("clearing the Miracle backup folders: {e:#}");
+            }
+        }
+    });
 
     let address = config.bind_addr.clone();
     let network = network::Network::new(address.clone(), settings::reach(&pool).await, data_dir.to_path_buf());

@@ -366,6 +366,90 @@ bottom of the left menu:
     files aren't included;
   - *Updates* — the version and **Check now** (updates always install by themselves).
 
+### Miracle's backup folder
+
+Miracle writes backups to `MIR90BACKUP` (version 9.x) on a drive root, from
+every company folder. It runs as the user's own Windows account, so what the
+program may do there, the person may too. The portal therefore lets an account
+with a Miracle app write backups but not open the finished ones
+(`src/miracle_backup.rs`):
+
+| The account can | The account cannot |
+|---|---|
+| see backup names, dates and sizes (also in Miracle's Restore window) | open, read or copy a finished backup |
+| add a backup and make day folders | delete or rename a backup it did not make |
+| write over a backup | change who may use the folder |
+| delete, rename or move away a file it made | |
+
+**What this does not cover**
+
+- It protects finished backups against ordinary file access by the account. It
+  does not protect against special software running as that account while a
+  backup is being written.
+- Windows cannot tell whose company a backup file is, so **a user can write over
+  another user's backup**.
+- People who use the computer directly can still **open** backups if they could
+  before.
+
+**Who keeps and who loses access**
+
+- Administrators keep everything. **To restore**, an administrator opens Miracle
+  on the computer and restores as usual; "Run as administrator" is not needed.
+- **Unrestricted accounts** without a Miracle app keep what the folder gave
+  everyone. That means an account of this computer that the portal has recorded
+  as Full desktop, or has never restricted. A new account gets it within 5
+  minutes. The portal keeps this record by account in the registry
+  (`HKLM\SOFTWARE\AccessPortal\Accounts`, administrators only). It fills the
+  record once, at start; the check itself never opens an account's settings file.
+  A restriction set by hand, outside the portal, is seen only while that
+  account is signed in.
+- An account with a Miracle app follows the table above everywhere, also when
+  used directly, and even if it could open backups before.
+- These lose access: restricted accounts without a Miracle app; work or Microsoft
+  accounts that have never signed in here; service accounts without a profile;
+  people who reach the folder over a network share; and an account whose
+  restriction could not be told.
+
+**How it behaves**
+
+- The folder is found from the Miracle program's version and drive. The app
+  form asks for a **Backup folder** only when it cannot be found. It must be on
+  this computer's own disk (not a USB stick or memory card, FAT32, exFAT or
+  network).
+- It is set up when a user gets the app. When no account needs it any more, the
+  earlier permissions are put back, also those of files and day folders inside
+  that had to be changed. Changes made to them by hand in between are lost.
+  Removing Access Portal does not do this: remove the Miracle apps first.
+- The folder is left alone, with an error, if a Miracle account would still get
+  in through a group. Links to other folders inside it are not followed. The
+  portal reads and closes files inside even when their permissions shut out
+  Windows itself; anything it still cannot check is named in a warning to the
+  administrator.
+- A file with a second name (a hard link) has one set of permissions under all
+  its names.
+  - A **backup made in the folder** and linked outside stays closed. If someone
+    with the right resets permissions at the other name, it can be opened for up
+    to 5 minutes.
+  - **Any other file with a name outside** (someone else's file linked in, or a
+    backup that got a second name before the portal had seen it) keeps every
+    permission it has, so people without a Miracle app lose nothing. Accounts
+    with a Miracle app are refused reading it and changing who may; they can
+    still write over it. So another person's file that is linked in cannot be
+    read by Miracle accounts until one of its names is gone. If only the name in
+    the folder goes and its old permissions would let such an account read it,
+    the refusal stays until the folder is given back. The administrator
+    sees a warning. While it is linked in, it does not follow later changes of
+    its own parent folder.
+  - A link made in the instant between the portal's look and Windows passing the
+    folder's permissions down (at a start or an admin change) is not held back.
+- The check every 5 minutes reads every file: about 8 seconds for 20,000.
+- Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
+  deletes it. The portal removes one that was left behind, which would otherwise
+  stop other users' backups.
+- `MIR90BACKUP_V` next to it is Miracle's own second copy. Miracle's account
+  `VaultPotectionUser` is the only one allowed to open it, so the portal does
+  not touch it.
+
 Each user also has a **Full desktop** switch (`src/host.rs`). It changes the
 user's Windows account on this machine: off, Run, the command prompt,
 PowerShell, Task Manager, the registry editor, Control Panel and drive C: are
@@ -654,6 +738,7 @@ get around per-user Windows licensing.
 | `src/web.rs` | router, auth extractors, pages, handlers, file transfer endpoints |
 | `src/api.rs` | admin API, called in-process by the app |
 | `src/host.rs` | Windows accounts: create/delete, Full desktop switch, sign-out; Windows sessions (list, sign out, view); host tuning |
+| `src/miracle_backup.rs` | who may use Miracle's backup folder |
 | `src/presence.rs` | who is connected now; disconnecting a session or messaging it from the app |
 | `src/print.rs` | the "Portal printer": print jobs saved as PDFs in the user's folder |
 | `src/sound.rs` | the session's sound, passed to the browser |
