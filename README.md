@@ -555,6 +555,10 @@ not hold the page up, the next job waits for a click or a key. A job that is can
 way, or is larger than 200 MB, is not saved, and the browser says so. The web
 page cannot skip the browser's own print window.
 
+Windows' PDF printer lets a program draw right to the paper's edge, where a
+real printer cannot. A page that does is made a little smaller, on the same
+paper, so nothing is cut off; a page with a border of 5 mm is not touched.
+
 The printer starts on **A4**. A paper size the user picks for *Portal printer* in
 its printing preferences (A4, A5, A3, Letter or Legal) is remembered, and so is
 another default printer: if the user makes a different printer the default, the

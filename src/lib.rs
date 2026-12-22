@@ -18,6 +18,7 @@ mod db;
 mod devices;
 mod gfx;
 mod error;
+mod fit;
 mod host;
 mod models;
 mod network;

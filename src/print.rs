@@ -38,6 +38,7 @@ use ironrdp_rdpdr::{
 use ironrdp_svc::SvcMessage;
 
 use crate::print_session::{self, Seen};
+use crate::fit;
 use crate::textprint::{self, Converted};
 
 /// Device id of the printer (the drive uses its own ids).
@@ -435,7 +436,11 @@ fn prepare(data: &[u8]) -> Result<Option<(String, Option<Vec<u8>>)>, &'static st
             Some(document) => format!("{document} {stamp}"),
             None => format!("Printed {stamp}"),
         };
-        return Ok(Some((stem, None)));
+        // Fitting takes a few times the document's size; without that room
+        // it is saved as it came.
+        let mut work = Share::default();
+        let fitted = (data.len() <= fit::MAX_BYTES && work.grow(data.len() * 4)).then(|| fit::inside_border(data));
+        return Ok(Some((stem, fitted.flatten())));
     }
     // PostScript and XPS are not what this driver writes, nor text.
     if data.starts_with(b"%!") || data.starts_with(b"PK\x03\x04") {
