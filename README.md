@@ -247,10 +247,13 @@ nothing when Remote Desktop is turned off (here, by a group policy, or by
 disabling or stopping its service). If a repair was cut off half way, a power cut
 say, it is undone first: that puts back everything that repair had changed. What
 it did, or why it could not, is under Activity. Until then the banner and the
-list say what is wrong, and **Fix** does it at once, with the public sources too.
+list say what is wrong, and **Fix** does it at once, with the public sources too
+(when the portal's own have nothing for the build, Activity says so).
 
-One repair runs at a time, and it is stopped after 15 minutes. The settings a
-repair replaced stay beside the new ones (`rdpwrap.ini.bak-<date>`, the last three).
+One repair runs at a time. After 15 minutes it is stopped and undone. Services
+that stop with Remote Desktop, such as the one for a session's printers and
+drives, are started again. The settings a repair replaced stay beside the new
+ones (`rdpwrap.ini.bak-<date>`, the last three).
 Every check and fix result also goes to `portal.log`. **Repair** on the RDP
 Wrapper row reinstalls it from scratch even when it looks fine (antivirus
 exclusions first, its settings for this build kept, everything put back if it
@@ -274,8 +277,10 @@ A release leaves the RDP Wrapper settings on the update service alone. To add a
 new Windows build to them, run `.\scripts\rdp-settings.ps1 -From <settings file>
 -TokenFile <Cloudflare token>` with a file that was seen to work. It checks every
 new build line by line and only adds: a build that is already live is never
-changed or removed. With `-Live <copy>` in place of the token it only shows what
-it would add.
+changed or removed. It compares the live file it downloaded with the size and
+checksum the service reports, reads it again just before the upload and once after
+it, and stops if anything differs. With `-Live <copy>` in place of the token it
+only shows what it would add.
 Commit and push the version first: the script then also makes a public GitHub
 Release (`v<version>`, with the installer) on
 [Releases](https://github.com/Info-Cado/access-portal/releases). `-SkipGitHub`

@@ -1558,11 +1558,15 @@ fn run_setup_script(action: &str, fix: &[String], open: char) -> anyhow::Result<
             .env("AP_INI_URLS", ini_urls)
             .creation_flags(0x0800_0000);
         // A repair may restart Remote Desktop a few times on a slow computer.
-        let minutes = if matches!(action, "fix" | "auto") { 15 } else { 3 };
+        let repairs = matches!(action, "fix" | "auto");
+        let minutes = if repairs { 15 } else if action == "recover" { 5 } else { 3 };
         let out = output_within(command, std::time::Duration::from_secs(minutes * 60));
         let _ = std::fs::remove_file(&path);
         let out = out.context("starting PowerShell")?;
-        let Some(out) = out else { bail!("It took more than {minutes} minutes and was stopped. Try again, or restart the computer first.") };
+        let Some(out) = out else {
+            let recover = || Ok(serde_json::from_value(run_setup_script("recover", &[], '{')?)?);
+            bail!(after_stop(minutes, repairs && repair_unfinished(), recover))
+        };
         let stdout = String::from_utf8_lossy(&out.stdout);
         let last = stdout.lines().rev().find(|l| l.trim_start().starts_with(open)).unwrap_or("");
         serde_json::from_str(last.trim()).with_context(|| {
@@ -1574,6 +1578,18 @@ fn run_setup_script(action: &str, fix: &[String], open: char) -> anyhow::Result<
         let _ = (action, fix, open);
         bail!("Setting up the computer needs Windows.")
     }
+}
+
+/// What to say when the setup script took too long and was stopped. If that was in
+/// the middle of a repair, the repair is first undone, once.
+#[cfg(any(windows, test))]
+fn after_stop(minutes: u64, unfinished: bool, recover: impl FnOnce() -> anyhow::Result<AutoRepair>) -> String {
+    let next = if unfinished {
+        recover().map_or_else(|e| format!("Undoing it failed: {e:#}"), |done| done.detail)
+    } else {
+        "Try again, or restart the computer first.".into()
+    };
+    format!("It took more than {minutes} minutes and was stopped. {next}")
 }
 
 /// Run a command to its end, or stop it and everything it started after `limit`
@@ -1657,6 +1673,15 @@ mod tests {
         let start = std::time::Instant::now();
         assert!(output_within(shell("sleep 60"), secs(1)).unwrap().is_none());
         assert!(start.elapsed() < secs(20));
+    }
+
+    #[test]
+    fn a_stopped_repair_is_undone_once() {
+        let done = || Ok(AutoRepair { result: "repaired".into(), detail: "It is tidied up.".into() });
+        assert_eq!(after_stop(15, true, done), "It took more than 15 minutes and was stopped. It is tidied up.");
+        assert_eq!(after_stop(15, true, || bail!("no answer")), "It took more than 15 minutes and was stopped. Undoing it failed: no answer");
+        let text = after_stop(3, false, || panic!("nothing to undo"));
+        assert_eq!(text, "It took more than 3 minutes and was stopped. Try again, or restart the computer first.");
     }
 
     #[test]

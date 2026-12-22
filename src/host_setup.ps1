@@ -1,13 +1,14 @@
 # Access Portal: checks (and fixes) what this computer needs to serve portal
 # sessions. Run by the portal (src/host.rs) as administrator.
 #
-#   AP_ACTION = check | fix | auto | info | load
+#   AP_ACTION = check | fix | auto | recover | info | load
 #   AP_FIX    = comma-separated check ids to fix (with AP_ACTION=fix)
 #   AP_INI_URLS = the portal's own places for RDP Wrapper settings, tried first
 #
-# auto is what the portal does by itself after it starts (see Auto-Repair); it
-# prints one JSON object { result, detail }. load only defines the functions, for
-# the tests and scripts/release.ps1.
+# auto is what the portal does by itself after it starts (see Auto-Repair), and
+# recover what it does after it had to stop a repair; both print one JSON object
+# { result, detail }. load only defines the functions, for the tests and
+# scripts/rdp-settings.ps1.
 # check and fix print one JSON line: [{ id, label, ok, detail, fix, restarts }...]
 # info prints one JSON object about Windows, Remote Desktop and antivirus (for
 # the problem report the app can send).
@@ -161,9 +162,13 @@ $offText = @{
 # People connected (or connecting) over Remote Desktop; not 0 when unknown.
 function RemoteSessions { [ApLsa]::RemoteSessions() }
 function ServiceStatus { "$((Get-Service TermService -ErrorAction SilentlyContinue).Status)" }
-function WaitStatus($wanted, $seconds) {
-  for ($i = 0; $i -lt $seconds * 2 -and (ServiceStatus) -ne $wanted; $i++) { Start-Sleep -Milliseconds 500 }
-  (ServiceStatus) -eq $wanted
+# Measured in real time: a try can take seconds itself, and the computer's clock can jump.
+$clock = [Diagnostics.Stopwatch]::StartNew()
+function Seconds { $clock.Elapsed.TotalSeconds }
+function Wait-Until($seconds, $done) {
+  $end = (Seconds) + $seconds
+  while ((Seconds) -lt $end) { if (& $done) { return $true }; Start-Sleep -Milliseconds 500 }
+  [bool](& $done)
 }
 # Seconds since the service started (a large number when unknown).
 function ServiceAge {
@@ -172,24 +177,38 @@ function ServiceAge {
     [int]((Get-Date) - (Get-Process -Id $id -ErrorAction Stop).StartTime).TotalSeconds
   } catch { 86400 }
 }
+# Services that need Remote Desktop (UmRdpService carries the printers and drives
+# of a session) stop with it. The ones that ran are started again after it.
+$helpers = @()
+function RunningHelpers { @((Get-Service TermService -ErrorAction SilentlyContinue).DependentServices | Where-Object { "$($_.Status)" -eq 'Running' } | ForEach-Object { $_.Name }) }
+function Start-Helpers {
+  # One that runs again already (Windows starts some by itself) says no, and that is fine.
+  foreach ($name in @($script:helpers | Where-Object { $_ } | Select-Object -Unique)) { try { (Get-Service $name -ErrorAction Stop).Start() } catch {} }
+}
 # Neither waits for ever, as Restart-Service does when a service hangs.
 function Stop-RemoteDesktop {
+  # Windows cannot stop a service that is still starting.
+  $null = Wait-Until 60 { (ServiceStatus) -ne 'StartPending' }
   if ((ServiceStatus) -eq 'Stopped') { return }
+  $script:helpers += RunningHelpers
   Stop-Service TermService -Force -NoWait -ErrorAction SilentlyContinue
-  if (-not (WaitStatus 'Stopped' 60)) { throw 'The Remote Desktop service does not stop. Restart the computer.' }
+  if (-not (Wait-Until 60 { (ServiceStatus) -eq 'Stopped' })) { throw 'The Remote Desktop service does not stop. Restart the computer.' }
 }
 function Start-RemoteDesktop {
   try { (Get-Service TermService -ErrorAction Stop).Start() } catch { if ((ServiceStatus) -eq 'Stopped') { throw 'The Remote Desktop service does not start. Restart the computer.' } }
+  $null = Wait-Until 120 { (ServiceStatus) -ne 'StartPending' }
+  Start-Helpers
 }
-# Waits until Remote Desktop answers, and keeps answering. A slow computer gets
-# more time while the service is still starting.
+# Waits until Remote Desktop answers, and keeps answering: $seconds from when the
+# service runs, 10 while it is stopped, and 3 minutes in all.
 function Wait-Works($seconds) {
-  $running = 0; $stopped = 0
-  for ($i = 0; $i -lt 360; $i++) {
+  $end = (Seconds) + 180; $status = ''
+  while ((Seconds) -lt $end) {
     if (Works) { Start-Sleep -Seconds 2; if (Works) { return $true } }
-    $status = ServiceStatus
-    if ($status -eq 'Running') { $running++ } elseif ($status -eq 'Stopped') { $stopped++ }
-    if ($running -ge $seconds * 2 -or $stopped -ge 20) { break }
+    $now = ServiceStatus
+    if ($now -ne $status) { $status = $now; $since = Seconds }
+    $limit = if ($status -eq 'Running') { $seconds } elseif ($status -eq 'Stopped') { 10 } else { 180 }
+    if ((Seconds) - $since -ge $limit) { break }
     Start-Sleep -Milliseconds 500
   }
   $false
@@ -252,7 +271,6 @@ function Take-Sections($text, $version, $knownCodes) {
   $main = @(Sections $text $version); $init = @(Sections $text "$version-SLInit")
   if ($main.Count -eq 0) { $take.problem = 'missing'; return $take }
   if ($main.Count -ne 1 -or $init.Count -ne 1) { $take.problem = 'damaged'; return $take }
-  $arch = if ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
   $out = @()
   foreach ($part in @(@($version, $main[0].Groups[1].Value), @("$version-SLInit", $init[0].Groups[1].Value))) {
     $out += "[$($part[0])]"; $seen = @{}; $isInit = $part[0] -ne $version
@@ -262,7 +280,7 @@ function Take-Sections($text, $version, $knownCodes) {
       $ok = $line -cmatch '^(\w+)\.(x86|x64|arm64)[ \t]*=[ \t]*(\w+)$'
       if (-not $ok) { $take.problem = 'damaged'; return $take }
       $name = $Matches[1]; $value = $Matches[3]
-      if ($Matches[2] -ne $arch) { continue }
+      if ($Matches[2] -ne 'x64') { continue } # Access Portal is 64-bit only
       $good = if ($isInit) { $name -cmatch '^(bServerSku|bRemoteConnAllowed|bFUSEnabled|bAppServerAllowed|bMultimonAllowed|lMaxUserSessions|ulMaxDebugSessions|bInitialized)$' -and $value -match '^[0-9A-F]{1,8}$' }
         elseif ($name -cmatch '^((SingleUser|DefPolicy|LocalOnly)Patch|SLInitHook)$') { $value -match '^[01]$' }
         elseif ($name -cmatch '^(SingleUser|DefPolicy|LocalOnly|SLInit)Offset$') { $value -match '^[0-9A-F]{1,8}$' }
@@ -272,7 +290,7 @@ function Take-Sections($text, $version, $knownCodes) {
           $take.codes += $value; $true
         } else { $false }
       if (-not $good -or $seen[$name]) { $take.problem = 'damaged'; return $take }
-      $seen[$name] = $true; $out += "$name.$arch=$value"
+      $seen[$name] = $true; $out += "$name.x64=$value"
     }
     $local = @($seen.Keys | Where-Object { $_ -like 'LocalOnly*' }).Count
     # LocalOnly is left out for some Windows builds; the rest never is.
@@ -297,9 +315,12 @@ function Merge-Settings($base, $take, $version) {
   $base.TrimEnd() + "`r`n`r`n" + $take.text
 }
 
+$clickFix = 'Click Fix in Settings > This computer to look for public ones.'
+
 # Settings files made from the published ones that cover this build. When there
-# are none, $script:why says why.
-function Fetch-Settings($urls, $version, $base) {
+# are none, $script:why says why. With $auto the public sources were not asked, and
+# it says that a click on Fix does.
+function Fetch-Settings($urls, $version, $base, $auto) {
   $known = @($patchCodes.Keys) + @(CodeNames $base); $reached = 0; $problems = @(); $made = @()
   foreach ($url in $urls) {
     try {
@@ -320,35 +341,11 @@ function Fetch-Settings($urls, $version, $base) {
   $patch = $problems | Where-Object { $_ -like 'patch *' } | Select-Object -First 1
   $script:why = if ($reached -eq 0 -and @($urls).Count -gt 0) { 'The settings could not be downloaded. Check the internet connection.' }
     elseif ($patch) { "The settings for this Windows build ($version) need a newer version of Access Portal ($patch)." }
-    elseif ($problems -contains 'damaged') { "The downloaded settings for this Windows build ($version) are damaged. Try again later." }
+    elseif ($problems -contains 'damaged') { "The downloaded settings for this Windows build ($version) are damaged.$(if (-not $auto) { ' Try again later.' })" }
+    elseif ($auto) { "Access Portal has no settings for this Windows build ($version) yet." }
     else { "There are no settings for this Windows build ($version) yet. Try again in a few days." }
+  if ($auto) { $script:why += " $clickFix" }
   $made | Select-Object -Unique
-}
-
-# For scripts/rdp-settings.ps1: $live with the builds of $from that it lacks after
-# it. What is in $live already is never changed.
-function Add-Builds($live, $from) {
-  $r = @{ text = $live; added = @(); skipped = @() }
-  if (-not $live.EndsWith("`r`n")) { $r.text += "`r`n" }
-  $known = @(CodeNames $live)
-  foreach ($build in ([regex]::Matches($from, '(?m)^\[(10\.0\.\d+\.\d+)\]\r$') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)) {
-    if (Covers $live $build) { continue }
-    $take = Take-Sections $from $build $known
-    if (-not $take.problem -and (Covers $live "$build-SLInit")) { $take.problem = 'half of it is live already' }
-    if ($take.problem) { $r.skipped += "${build}: $($take.problem)" } else { $r.text += "`r`n" + $take.text; $r.added += $build }
-  }
-  $r
-}
-
-# What is wrong with a settings file that is about to be published.
-function Test-Settings($text, $builds) {
-  if ($text -match '(?<!\r)\n|\r(?!\n)') { 'its lines do not all end in CR+LF' }
-  if (@($text -split "`n" | Where-Object { $_.Length -gt 512 }).Count) { 'a line is longer than 512 characters' }
-  foreach ($name in 'Main', 'PatchCodes', 'SLInit', 'SLPolicy') { if (@(Sections $text $name).Count -ne 1) { "it needs one [$name] section" } }
-  foreach ($build in $builds) {
-    $take = Take-Sections $text $build @($patchCodes.Keys)
-    if ($take.problem) { "its settings for Windows build ${build}: $($take.problem)" }
-  }
 }
 
 # ---------------------------------------------------------------- undoing a repair
@@ -394,14 +391,18 @@ function Restore-Firewall($saved) {
   }
 }
 
+# How Remote Desktop is registered, as it is written there.
+function ServiceDll { (Get-Item $termService).GetValue('ServiceDll', $null, 'DoNotExpandEnvironmentNames') }
+$windowsDll = '%SystemRoot%\System32\termsrv.dll'
+
 function Save-State($installer) {
   if (Test-Path $undoDir) { Remove-Item $undoDir -Recurse -Force }
   New-Item -ItemType Directory $undoDir -Force -ErrorAction Stop | Out-Null
   $state = [ordered]@{
-    installer = [bool]$installer; worked = [bool](Works); running = (ServiceStatus) -eq 'Running'
-    service_dll = (Get-Item $termService).GetValue('ServiceDll', $null, 'DoNotExpandEnvironmentNames')
-    files = [ordered]@{}; values = @(); firewall = $null
+    worked = [bool](Works); running = (ServiceStatus) -eq 'Running'; helpers = @(RunningHelpers)
+    files = [ordered]@{}; service_dll = $null; values = @(); firewall = $null
   }
+  $script:helpers = $state.helpers
   # Only the installer touches more than the settings file.
   foreach ($name in $(if ($installer) { 'rdpwrap.dll', 'rdpwrap.ini' } else { 'rdpwrap.ini' })) {
     $state.files[$name] = Hash "$wrapDir\$name"
@@ -411,6 +412,9 @@ function Save-State($installer) {
     }
   }
   if ($installer) {
+    $state.service_dll = ServiceDll
+    # A registration whose file was already gone becomes Windows' own.
+    if ($state.service_dll -like '*rdpwrap.dll' -and -not $state.files.'rdpwrap.dll') { $state.service_dll = $windowsDll }
     $state.values = @(@($ts, 'fDenyTSConnections'), @("$ts\Licensing Core", 'EnableConcurrentSessions'), @($winlogon, 'AllowMultipleTSSessions') |
       ForEach-Object { [ordered]@{ path = $_[0]; name = $_[1]; value = PolicyValue $_[0] $_[1] } })
     $state.firewall = FirewallRules
@@ -420,12 +424,10 @@ function Save-State($installer) {
 
 # Puts everything back as Save-State found it, and checks that it is. Returns
 # what could not be put back ('' when all of it was).
+function Read-State { $s = ConvertFrom-Json ([IO.File]::ReadAllText("$undoDir\state.json")); $script:helpers = @($s.helpers); $s }
 function Undo-State {
   $wrong = @()
-  try { $s = ConvertFrom-Json ([IO.File]::ReadAllText("$undoDir\state.json")) } catch { return 'the saved copy cannot be read' }
-  # A registration whose file was already gone becomes Windows' own.
-  $dll = $s.service_dll
-  if ($s.installer -and $dll -like '*rdpwrap.dll' -and -not $s.files.'rdpwrap.dll') { $dll = '%SystemRoot%\System32\termsrv.dll' }
+  try { $s = Read-State } catch { return 'the saved copy cannot be read' }
   try { Stop-RemoteDesktop } catch { $wrong += 'the service does not stop' }
   foreach ($f in $s.files.PSObject.Properties) {
     $file = "$wrapDir\$($f.Name)"
@@ -435,9 +437,11 @@ function Undo-State {
     } catch {}
     if ((Hash $file) -ne $f.Value) { $wrong += $f.Name }
   }
-  $now = { (Get-Item $termService).GetValue('ServiceDll', $null, 'DoNotExpandEnvironmentNames') }
-  if ((& $now) -ne $dll) { Set-ItemProperty $termService ServiceDll $dll -Type ExpandString -ErrorAction SilentlyContinue }
-  if ((& $now) -ne $dll) { $wrong += 'the registration' }
+  # Only after an installer: somebody may have uninstalled RDP Wrapper since.
+  if ($s.service_dll) {
+    if ((ServiceDll) -ne $s.service_dll) { Set-ItemProperty $termService ServiceDll $s.service_dll -Type ExpandString -ErrorAction SilentlyContinue }
+    if ((ServiceDll) -ne $s.service_dll) { $wrong += 'the registration' }
+  }
   foreach ($v in $s.values) {
     if ($null -eq $v.value) { Remove-ItemProperty $v.path $v.name -ErrorAction SilentlyContinue }
     elseif ((PolicyValue $v.path $v.name) -ne $v.value) { Set-ItemProperty $v.path $v.name $v.value -Type DWord -ErrorAction SilentlyContinue }
@@ -446,9 +450,13 @@ function Undo-State {
   if ($s.firewall) { Restore-Firewall $s.firewall; if ((FirewallRules) -cne $s.firewall) { $wrong += 'the firewall rule' } }
   if ($s.running -and (WhyOff) -ne 'service') {
     try { Start-RemoteDesktop } catch { $wrong += 'the service does not start' }
-    if ($s.worked -and -not (Wait-Works 60)) { $wrong += 'Remote Desktop does not answer' }
   }
-  if ($wrong.Count -eq 0) { Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue }
+  if ($wrong.Count -eq 0) {
+    # All is back, so the note goes, also when Remote Desktop cannot run on the old
+    # settings any more (after a Windows update, say): the next repair can try.
+    Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($s.running -and $s.worked -and -not (WhyOff) -and -not (Wait-Works 60)) { $wrong += 'Remote Desktop does not answer' }
+  }
   $wrong -join ', '
 }
 function CutOff { Test-Path "$undoDir\state.json" }
@@ -460,18 +468,24 @@ function PutBackText($wrong) {
 # finished, else undo it.
 function Recover-Repair {
   if (-not (CutOff)) { return }
-  if ((PolicyValue $termService 'ServiceDll') -like '*rdpwrap.dll' -and (Test-Path "$wrapDir\rdpwrap.dll") -and (Works)) {
-    # The settings it replaced are kept, as after any repair.
-    if ((Hash "$undoDir\rdpwrap.ini") -notin '', (Hash "$wrapDir\rdpwrap.ini")) { Keep-Backup ([IO.File]::ReadAllBytes("$undoDir\rdpwrap.ini")) }
-    Remove-Item $undoDir -Recurse -Force; return
+  if ((PolicyValue $termService 'ServiceDll') -like '*rdpwrap.dll' -and (Test-Path "$wrapDir\rdpwrap.dll") -and (ServiceStatus) -ne 'Stopped' -and (Wait-Works 10)) {
+    try { $null = Read-State } catch {}
+    Start-Helpers
+    Close-Repair; return
   }
   $wrong = Undo-State
-  if ($wrong) { throw "An earlier repair was cut off. $(PutBackText $wrong)" }
+  if ($wrong -and (CutOff)) { throw "An earlier repair was cut off. $(PutBackText $wrong)" }
 }
 
-# The settings a repair replaced stay beside the new ones: the last three.
-function Keep-Backup($bytes) {
-  [IO.File]::WriteAllBytes(("$wrapDir\rdpwrap.ini.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')), $bytes)
+# After a repair that worked. The settings it replaced stay beside the new ones: the
+# last three. They are moved there, which needs no space on the disk; if even that
+# fails, the repair still worked.
+function Close-Repair {
+  Remove-Item "$undoDir\state.json" -Force -ErrorAction SilentlyContinue
+  if ((Hash "$undoDir\rdpwrap.ini") -notin '', (Hash "$wrapDir\rdpwrap.ini")) {
+    try { Move-Item "$undoDir\rdpwrap.ini" ("$wrapDir\rdpwrap.ini.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')) -Force -ErrorAction Stop } catch {}
+  }
+  Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue
   Get-ChildItem $wrapDir -File | Where-Object { $_.Name -match '^rdpwrap\.ini\.bak-\d{8}-\d{6}$' } | Sort-Object Name -Descending | Select-Object -Skip 3 |
     Remove-Item -Force -ErrorAction SilentlyContinue
 }
@@ -509,7 +523,7 @@ function Install-Wrapper($force, $auto) {
   if (-not $installer -and (Covers ([Text.Encoding]::UTF8.GetString($before)) $version) -and (Works)) { return $false }
   $urls = @($ownSources) + @(if (-not $auto) { $publicSources })
   $fetched = -not (Covers $current $version)
-  $tries = @(if ($fetched) { Fetch-Settings $urls $version $current } else { $current })
+  $tries = @(if ($fetched) { Fetch-Settings $urls $version $current $auto } else { $current })
   if ($tries.Count -eq 0) { throw $script:why }
 
   $tmp = Join-Path $wrapStage ([guid]::NewGuid().ToString('N'))
@@ -553,7 +567,7 @@ function Install-Wrapper($force, $auto) {
         if ((PolicyValue $termService 'ServiceDll') -like '*rdpwrap.dll') {
           # Its files are gone (usually an antivirus): point Remote Desktop back at Windows' own file.
           Stop-RemoteDesktop
-          Set-ItemProperty $termService ServiceDll '%SystemRoot%\System32\termsrv.dll' -Type ExpandString
+          Set-ItemProperty $termService ServiceDll $windowsDll -Type ExpandString
         }
         $code = Run-Installer $setup '-i'
         if (-not (Test-Path "$wrapDir\rdpwrap.dll") -or (PolicyValue $termService 'ServiceDll') -notlike '*rdpwrap.dll') {
@@ -569,25 +583,34 @@ function Install-Wrapper($force, $auto) {
           if (Restart-RemoteDesktop) { $works = $true; break }
         }
         if ($works -or $fetched) { break }
-        $tries = @(Fetch-Settings $urls $version $current | Where-Object { $_ -ne $current })
+        $tries = @(Fetch-Settings $urls $version $current $auto | Where-Object { $_ -ne $current })
         $fetched = $true
         if ($tries.Count -eq 0) { throw "Remote Desktop does not answer with the settings on this computer. $script:why" }
       }
-      if (-not $works) { throw "Remote Desktop does not answer with the settings for this Windows build ($version). Try again in a few days." }
+      if (-not $works) { throw "Remote Desktop does not answer with the settings for this Windows build ($version). $(if ($auto) { $clickFix } else { 'Try again in a few days.' })" }
     } catch {
       $what = "$_"
       throw "$what $(PutBackText (Undo-State))"
     }
-    if ($before.Length -gt 0 -and [Text.Encoding]::UTF8.GetString($before) -cne $text) { Keep-Backup $before }
-    Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue
+    Close-Repair
     $true
   } finally { if ($installer) { Remove-Item $wrapStage -Recurse -Force -ErrorAction SilentlyContinue } }
+}
+
+function Say($result, $detail) { [ordered]@{ result = $result; detail = $detail } }
+
+# What the portal does after it had to stop a repair that took too long.
+function Recover-Stopped {
+  if (-not (Enter-Repair)) { return Say 'waiting' 'A repair is already running.' }
+  try {
+    Recover-Repair
+    if (Works) { Say 'repaired' 'It is tidied up, and Remote Desktop answers.' } else { Say 'failed' 'Everything was put back as it was, but Remote Desktop does not answer.' }
+  } catch { Say 'failed' "$_" } finally { Exit-Repair }
 }
 
 # What the portal does by itself after it starts, when Remote Desktop listens to
 # nobody. Returns what happened: nothing, waiting, repaired or failed.
 function Auto-Repair {
-  function Say($result, $detail) { [ordered]@{ result = $result; detail = $detail } }
   if (-not (Test-Admin)) {
     if ((WhyOff) -or (PolicyValue $termService 'ServiceDll') -notlike '*rdpwrap.dll') { return Say 'nothing' 'Remote Desktop is off, or RDP Wrapper is not installed.' }
     return Say 'failed' 'Remote Desktop accepts no connections. Access Portal cannot repair it, because it does not run as administrator.'
@@ -598,7 +621,8 @@ function Auto-Repair {
   if (-not (Enter-Repair)) { return Say 'waiting' 'A repair is already running.' }
   try {
     if ((Listening) -and -not (CutOff)) { return Say 'nothing' 'Remote Desktop listens.' }
-    if ((RemoteSessions) -ne 0) { return Say 'waiting' 'Somebody is connected over Remote Desktop.' }
+    # Nobody is connected to a stopped service, whatever Windows says about it.
+    if ((ServiceStatus) -ne 'Stopped' -and (RemoteSessions) -ne 0) { return Say 'waiting' 'Somebody is connected over Remote Desktop.' }
     $cut = CutOff
     Recover-Repair
     if (Listening) {
@@ -609,6 +633,7 @@ function Auto-Repair {
     if (-not (Test-Path "$wrapDir\rdpwrap.dll")) { return Say 'nothing' "RDP Wrapper's files are gone." }
     $off = WhyOff
     if ($off) { return Say 'nothing' $offText[$off] }
+    $null = Wait-Until 60 { (ServiceStatus) -ne 'StartPending' }
     if ((ServiceStatus) -ne 'Running') { return Say 'nothing' 'The Remote Desktop service is stopped.' }
     if (Install-Wrapper $false $true) { Say 'repaired' 'Remote Desktop accepted no connections. Access Portal repaired its settings, and it answers again.' }
     else { Say 'nothing' 'Remote Desktop listens, or somebody is connected.' }
@@ -776,8 +801,8 @@ if ($env:AP_ACTION -eq 'info') {
   return
 }
 
-if ($env:AP_ACTION -eq 'auto') {
-  ConvertTo-Json -InputObject (Auto-Repair) -Compress
+if ($env:AP_ACTION -in 'auto', 'recover') {
+  ConvertTo-Json -InputObject $(if ($env:AP_ACTION -eq 'auto') { Auto-Repair } else { Recover-Stopped }) -Compress
   return
 }
 

@@ -1,10 +1,11 @@
-# Tests the RDP Wrapper repair in host_setup.ps1 with stand-ins for the service,
+# Tests the RDP Wrapper repair in host_setup.ps1 (and scripts/rdp-settings.ps1) with stand-ins for the service,
 # the downloads, the installer, the firewall and the registry: it changes nothing
 # of this computer's Remote Desktop. Run by `cargo test` on Windows, or directly:
 #   powershell -File src\host_setup.test.ps1 [settings | repair | auto]
 param([string]$Group = 'all')
 $env:AP_ACTION = 'load'
-. "$PSScriptRoot\host_setup.ps1"
+# Loads host_setup.ps1 too.
+. "$PSScriptRoot\..\scripts\rdp-settings.ps1"
 $ErrorActionPreference = 'Stop'
 
 $id = [guid]::NewGuid().ToString('N')
@@ -19,8 +20,9 @@ function Expect($what, $got, $want) {
 }
 function Like($what, $got, $want) { Expect $what $(if ("$got" -like $want) { $want } else { $got }) $want }
 function Reset-Keys {
-  if (Test-Path $key) { Remove-Item $key -Recurse -Force }
-  foreach ($k in $ts, "$ts\Licensing Core", $termService, $rdpTcp, $policies, $winlogon) { New-Item $k -Force | Out-Null }
+  # Not with New-Item: it fails at times while another test run changes keys beside these.
+  $user = [Microsoft.Win32.Registry]::CurrentUser; $user.DeleteSubKeyTree($key.Substring(6), $false)
+  foreach ($k in $ts, "$ts\Licensing Core", $termService, $rdpTcp, $policies, $winlogon) { $user.CreateSubKey($k.Substring(6)).Close() }
   Set-ItemProperty $ts fDenyTSConnections 0 -Type DWord
   Set-ItemProperty $serviceKey Start 2 -Type DWord
   Set-ItemProperty $rdpTcp SecurityLayer 2 -Type DWord; Set-ItemProperty $rdpTcp UserAuthentication 1 -Type DWord
@@ -29,13 +31,12 @@ function Reset-Keys {
 
 # A published file (bare LF, as GitHub serves it). Offset 1 is the right one for
 # the stand-in service, any other is not.
-$arch = if ([Environment]::Is64BitOperatingSystem) { 'x64' } else { 'x86' }
 function Part($version, $offset = '1', $code = 'nop') {
-  @("[$version]", "LocalOnlyPatch.$arch=1", "LocalOnlyOffset.$arch=9FDB1", "LocalOnlyCode.$arch=jmpshort", "SingleUserPatch.$arch=1", "SingleUserOffset.$arch=$offset",
-    "SingleUserCode.$arch=$code", "DefPolicyPatch.$arch=1", "DefPolicyOffset.$arch=A9ACD", "DefPolicyCode.$arch=CDefPolicy_Query_r9d_rdi_jmp", "SLInitHook.$arch=1",
-    "SLInitOffset.$arch=C0AE8", "SLInitFunc.$arch=New_CSLQuery_Initialize", '', "[$version-SLInit]", "bInitialized.$arch      =135350", "bServerSku.$arch=135354",
-    "lMaxUserSessions.$arch=135358", "bAppServerAllowed.$arch=135360", "bRemoteConnAllowed.$arch=13536C", "bMultimonAllowed.$arch=135370", "bFUSEnabled.$arch=13537C",
-    "ulMaxDebugSessions.$arch=135378", '', '') -join "`n"
+  @("[$version]", "LocalOnlyPatch.x64=1", "LocalOnlyOffset.x64=9FDB1", "LocalOnlyCode.x64=jmpshort", "SingleUserPatch.x64=1", "SingleUserOffset.x64=$offset",
+    "SingleUserCode.x64=$code", "DefPolicyPatch.x64=1", "DefPolicyOffset.x64=A9ACD", "DefPolicyCode.x64=CDefPolicy_Query_r9d_rdi_jmp", "SLInitHook.x64=1",
+    "SLInitOffset.x64=C0AE8", "SLInitFunc.x64=New_CSLQuery_Initialize", '', "[$version-SLInit]", "bInitialized.x64      =135350", "bServerSku.x64=135354",
+    "lMaxUserSessions.x64=135358", "bAppServerAllowed.x64=135360", "bRemoteConnAllowed.x64=13536C", "bMultimonAllowed.x64=135370", "bFUSEnabled.x64=13537C",
+    "ulMaxDebugSessions.x64=135378", '', '') -join "`n"
 }
 $head = "; published`n[Main]`nUpdated=x`n`n[SLPolicy]`na=1`n`n[PatchCodes]`nnop=90`njmpshort=EB`n`n[SLInit]`nbServerSku=1`n`n"
 $good = $head + (Part $version)
@@ -54,10 +55,10 @@ function Settings-Tests {
     Expect "take: cut off at $cut" (Take-Sections $text.Substring(0, $text.LastIndexOf($cut)) $version $known).problem 'damaged'
   }
   $hostile = @{
-    'unknown name' = @("SLInitHook.$arch=1", "SLInitHook.$arch=1`nEvilHook.$arch=1"); 'unknown function' = @('New_CSLQuery_Initialize', 'LoadLibraryA')
-    'position not hex' = @("SingleUserOffset.$arch=1", "SingleUserOffset.$arch=1;calc"); 'position too long' = @("SingleUserOffset.$arch=1", "SingleUserOffset.$arch=123456789")
-    'name twice' = @("SLInitHook.$arch=1", "SLInitHook.$arch=1`nSLInitHook.$arch=0"); 'free text' = @("SLInitHook.$arch=1", "SLInitHook.$arch=1`n<script>")
-    'raw bytes as a patch' = @("SingleUserCode.$arch=nop", "SingleUserCode.$arch=9090 CC"); 'lone CR' = @("SLInitHook.$arch=1", "SLInitHook.$arch=1`rX.$arch=2")
+    'unknown name' = @("SLInitHook.x64=1", "SLInitHook.x64=1`nEvilHook.x64=1"); 'unknown function' = @('New_CSLQuery_Initialize', 'LoadLibraryA')
+    'position not hex' = @("SingleUserOffset.x64=1", "SingleUserOffset.x64=1;calc"); 'position too long' = @("SingleUserOffset.x64=1", "SingleUserOffset.x64=123456789")
+    'name twice' = @("SLInitHook.x64=1", "SLInitHook.x64=1`nSLInitHook.x64=0"); 'free text' = @("SLInitHook.x64=1", "SLInitHook.x64=1`n<script>")
+    'raw bytes as a patch' = @("SingleUserCode.x64=nop", "SingleUserCode.x64=9090 CC"); 'lone CR' = @("SLInitHook.x64=1", "SLInitHook.x64=1`rX.x64=2")
   }
   foreach ($what in $hostile.Keys) {
     Expect "hostile: $what" (Take-Sections (CrLf $good.Replace($hostile[$what][0], $hostile[$what][1])) $version $known).problem 'damaged'
@@ -90,13 +91,44 @@ function Settings-Tests {
   Expect 'check: long line' "$(Test-Settings ($made + (';' * 600) + "`r`n") $version)" 'a line is longer than 512 characters'
   Expect 'check: build missing' "$(Test-Settings $older $version)" "its settings for Windows build ${version}: missing"
 
+  # --- the publishing script against a stand-in update service
+  $script:cloud = @{}; $from = "$dir\from.ini"; [IO.File]::WriteAllText($from, $good); [IO.File]::WriteAllText("$dir\token", 'x')
+  function Tag($bytes) { [BitConverter]::ToString([Security.Cryptography.MD5]::Create().ComputeHash([byte[]]$bytes)).Replace('-', '').ToLower() }
+  function Invoke-RestMethod($Uri, $Method, $InFile) {
+    if ($Method -eq 'Put') { $cloud.puts++; $cloud.bytes = [IO.File]::ReadAllBytes($InFile); if ($cloud.onPut) { & $cloud.onPut }; return @{ success = $true } }
+    if ($Uri -like '*/zones*') { return @{ result = @(@{ account = @{ id = 'a' } }) } }
+    if ($cloud.onList) { & $cloud.onList }
+    @{ result = @([pscustomobject]@{ key = 'rdpwrap.ini.old'; size = 1; etag = 'x' }, [pscustomobject]@{ key = 'rdpwrap.ini'; size = $cloud.bytes.Length; etag = (Tag $cloud.bytes) }) }
+  }
+  function Invoke-WebRequest($Uri, $OutFile) {
+    $cloud.gets++
+    [IO.File]::WriteAllBytes($OutFile, [byte[]]$(if ($cloud.short) { $cloud.bytes[0..($cloud.bytes.Length - $cloud.short - 1)] } else { $cloud.bytes }))
+  }
+  function Publish($set) {
+    $script:cloud = @{ bytes = (Utf8 $live); puts = 0; gets = 0 }; foreach ($k in $set.Keys) { $cloud[$k] = $set[$k] }
+    $env:AP_ACTION = ''
+    try { "$(@(& "$PSScriptRoot\..\scripts\rdp-settings.ps1" -From $from -TokenFile "$dir\token" -Out "$dir\out")[-1])" } catch { "$_" } finally { $env:AP_ACTION = 'load' }
+  }
+  Like 'upload: done and read back' (Publish @{}) 'Published, and read back*'
+  $up = [Text.Encoding]::UTF8.GetString($cloud.bytes)
+  Expect 'upload: old file with the new build after it' "$($up.StartsWith($live, 'Ordinal')) $(Covers $up $version) $($cloud.puts) put, $($cloud.gets) gets" 'True True 1 put, 3 gets'
+  # Cut after a section, the short copy reads well: only the service's own numbers tell.
+  Like 'upload: cut-off download' (Publish @{ short = 300 }) 'The download is not the whole live file*'
+  Expect 'upload: cut-off download, nothing sent' $cloud.puts 0
+  $other = Utf8 (Add-Builds $live (CrLf ($head + (Part '10.0.1.9')))).text
+  Like 'upload: somebody published before it' (Publish @{ onList = { if ($cloud.gets -eq 1) { $cloud.bytes = $other } } }) '*has just changed. Run this again.'
+  Expect 'upload: their build stays' "$($cloud.puts) $(Covers ([Text.Encoding]::UTF8.GetString($cloud.bytes)) '10.0.1.9')" '0 True'
+  Like 'upload: somebody published during it' (Publish @{ onPut = { $cloud.bytes = $other } }) '*somebody published at the same time. Run this again.'
+  Remove-Item function:Invoke-RestMethod, function:Invoke-WebRequest
+
   # --- files are swapped in whole
   New-Item -ItemType Directory $wrapDir -Force | Out-Null
   $f = "$wrapDir\x"; Write-Whole $f (Utf8 'one'); Write-Whole $f (Utf8 'two')
   Expect 'write: whole' "$([IO.File]::ReadAllText($f)) $(@(Get-ChildItem $wrapDir).Count)" 'two 1'
   1..5 | ForEach-Object { [IO.File]::WriteAllText("$wrapDir\rdpwrap.ini.bak-2020010$_-000000", '') }
   [IO.File]::WriteAllText("$wrapDir\rdpwrap.ini.bak-mine", '')
-  Keep-Backup (Utf8 'old')
+  New-Item -ItemType Directory $undoDir | Out-Null; [IO.File]::WriteAllText("$undoDir\rdpwrap.ini", 'old')
+  Close-Repair
   Expect 'backups: last three, others left' (@(Get-ChildItem "$wrapDir\*.bak-*").Name -replace '\d{8}-', '' -join ' ').Length ('rdpwrap.ini.bak-000000 rdpwrap.ini.bak-000000 rdpwrap.ini.bak-000000 rdpwrap.ini.bak-mine').Length
 
   # --- the port, and whether Remote Desktop answers there
@@ -126,6 +158,7 @@ function Settings-Tests {
 
   # --- a service that hangs does not hang the repair
   function Start-Sleep { $script:naps++ }
+  function Seconds { $script:naps / 2 }
   function Get-Service { [pscustomobject]@{ Status = $script:status } }
   function Stop-Service { $script:status = 'StopPending' }
   $script:naps = 0; $script:status = 'Running'
@@ -136,10 +169,16 @@ function Settings-Tests {
   function Get-Service { [pscustomobject]@{ Status = $(if ($script:naps -lt 80) { 'StartPending' } else { 'Running' }) } }
   $script:naps = 0; Expect 'slow start: waited for' (Wait-Works 60) 'True'
   function Works { $false }
-  $script:naps = 0; Expect 'dead: gives up a minute after the start' "$(Wait-Works 60) $($script:naps)" 'False 199'
+  $script:naps = 0; Expect 'dead: gives up a minute after the start' "$(Wait-Works 60) $($script:naps)" 'False 200'
+  # Each try takes 5 s when the port opens but nothing answers.
+  function Works { $script:naps += 10; $false }
+  function Get-Service { [pscustomobject]@{ Status = 'Running' } }
+  $script:naps = 0; $null = Wait-Works 60; Expect 'dead and slow to say so: a minute stays a minute' ($script:naps / 2 -le 66) 'True'
+  $script:naps = 0; function Get-Service { [pscustomobject]@{ Status = "$($script:naps)" } }
+  $null = Wait-Works 60; Expect 'service that comes and goes: 3 minutes in all' ($script:naps / 2 -le 186) 'True'
 
   # --- text that is not plain English arrives whole
-  Remove-Item function:Start-Sleep, function:Get-Service, function:Works
+  Remove-Item function:Start-Sleep, function:Seconds, function:Get-Service, function:Works
   $child = "$dir\child.ps1"
   [IO.File]::WriteAllText($child, (Get-Content "$PSScriptRoot\host_setup.ps1" -Raw).Replace("if (`$env:AP_ACTION -eq 'load') { return }", "'[' + [char]0xE4 + [char]0x0A95 + ']'; return"))
   $start = New-Object Diagnostics.ProcessStartInfo 'powershell.exe', "-NoProfile -ExecutionPolicy Bypass -File `"$child`""
@@ -159,7 +198,7 @@ function Load {
   $dll = PolicyValue $termService 'ServiceDll'
   $script:up = if ($script:status -ne 'Running' -or (WhyOff)) { $false } elseif ($dll -notlike '*rdpwrap.dll') { $script:pro } else {
     $t = if (Test-Path "$wrapDir\rdpwrap.ini") { [IO.File]::ReadAllText("$wrapDir\rdpwrap.ini") } else { '' }
-    (Test-Path "$wrapDir\rdpwrap.dll") -and (Covers $t $version) -and "$(@(Sections $t $version)[0])".Contains("SingleUserOffset.$arch=1`r`n") -and $t.Contains("`r`nCDefPolicy_Query_r9d_rdi_jmp=C787")
+    (Test-Path "$wrapDir\rdpwrap.dll") -and (Covers $t $version) -and "$(@(Sections $t $version)[0])".Contains("SingleUserOffset.x64=1`r`n") -and $t.Contains("`r`nCDefPolicy_Query_r9d_rdi_jmp=C787")
   }
   # The real one keeps its settings file open while it runs.
   if ($script:status -eq 'Running' -and $dll -like '*rdpwrap.dll' -and (Test-Path "$wrapDir\rdpwrap.ini")) { $script:open = [IO.File]::Open("$wrapDir\rdpwrap.ini", 'Open', 'Read', 'ReadWrite') }
@@ -171,12 +210,24 @@ function Stand-Ins {
   function script:Works { $script:up }
   function script:RemoteSessions { $script:people }
   function script:ServiceAge { $script:age }
-  function script:Start-Sleep($Seconds, $Milliseconds) { $script:slept += [double]$Seconds; if ($Seconds -and $script:onSleep) { & $script:onSleep } }
-  function script:Get-Service($Name) {
-    $s = [pscustomobject]@{ Status = $(if ($Name -eq 'mpssvc') { 'Running' } else { $script:status }) }
-    $s | Add-Member ScriptMethod Start { if ($script:cannotStart) { throw 'no' }; $script:status = 'Running'; Load } -PassThru
+  function script:Seconds { $script:now }
+  function script:Start-Sleep($Seconds, $Milliseconds) {
+    $script:slept += [double]$Seconds; $script:now += [double]$Seconds + [double]$Milliseconds / 1000
+    if ($Seconds -and $script:onSleep) { & $script:onSleep }
+    if ($script:status -eq 'StartPending' -and $script:now -ge $script:ready) { $script:status = 'Running'; Load }
   }
-  function script:Stop-Service { $script:status = 'Stopped'; $script:up = $false; if (-not $script:shared) { Let-Go } }
+  # Remote Desktop, and the helper service that stops with it (as UmRdpService does).
+  function script:Get-Service($Name) {
+    if ($Name -eq 'mpssvc') { return [pscustomobject]@{ Status = 'Running' } }
+    if ($Name -eq 'Helper') { return ([pscustomobject]@{} | Add-Member ScriptMethod Start { if ($script:status -ne 'Running' -or $script:helper -eq 'Running') { throw 'no' }; $script:helper = 'Running' } -PassThru) }
+    $s = [pscustomobject]@{ Status = $script:status; DependentServices = @([pscustomobject]@{ Name = 'Helper'; Status = $script:helper }, [pscustomobject]@{ Name = 'Unused'; Status = 'Stopped' }) }
+    $s | Add-Member ScriptMethod Start {
+      if ($script:cannotStart) { throw 'no' }
+      if ($script:slowStart) { $script:status = 'StartPending'; $script:ready = $script:now + $script:slowStart } else { $script:status = 'Running'; Load }
+    } -PassThru
+  }
+  # Windows refuses to stop a service that is still starting.
+  function script:Stop-Service { if ($script:status -eq 'StartPending') { return }; $script:status = 'Stopped'; $script:helper = 'Stopped'; $script:up = $false; if (-not $script:shared) { Let-Go } }
   function script:Set-Service { Set-ItemProperty $serviceKey Start 2 -Type DWord }
   function script:Add-MpPreference { $script:did += 'exclusion' }
   function script:Expand-Archive($Path, $To) { New-Item -ItemType Directory $To -Force | Out-Null; [IO.File]::WriteAllText("$To\RDPWInst.exe", '') }
@@ -190,7 +241,7 @@ function Stand-Ins {
   }
   # RDP Wrapper's installer, with all it changes besides its files.
   function script:Start-Process($Setup, $ArgumentList) {
-    $script:did += "installer $ArgumentList"
+    $script:did += "installer $ArgumentList"; $script:helper = 'Stopped'
     $own = '%SystemRoot%\System32\termsrv.dll'
     Let-Go
     if ($ArgumentList -eq '-u') {
@@ -229,6 +280,7 @@ function Computer($ini, $pages) {
   Reset-Keys
   $script:rules = @(Rule 'mine'); $script:web = $pages; $script:ownSources = @('own'); $script:publicSources = @('a', 'b')
   $script:status = 'Running'; $script:pro = $false; $script:admin = $true; $script:people = 0; $script:age = 9999
+  $script:helper = 'Running'; $script:helpers = @(); $script:slowStart = 0; $script:now = 0
   $script:offline = $false; $script:installFails = $false; $script:cannotStart = $false; $script:onStart = $null; $script:onDownload = $null; $script:onSleep = $null
   Load; $script:did = @(); $script:starts = 0; $script:slept = 0
 }
@@ -236,7 +288,7 @@ function Ini { [IO.File]::ReadAllText("$wrapDir\rdpwrap.ini") }
 function Click($what = 'wrapper') { try { Fix $what; 'done' } catch { "$_" } }
 function Row($name = 'wrapper') { Checks | Where-Object { $_.id -eq $name } }
 # Everything a repair could change, in one line.
-function State { "$(Hash "$wrapDir\rdpwrap.dll") $(Hash "$wrapDir\rdpwrap.ini") $(PolicyValue $termService 'ServiceDll') deny=$(PolicyValue $ts 'fDenyTSConnections') many=$(PolicyValue "$ts\Licensing Core" 'EnableConcurrentSessions') $(FirewallRules) $script:status up=$script:up undo=$(Test-Path $undoDir) new=$(Test-Path "$wrapDir\*.new")" }
+function State { "$(Hash "$wrapDir\rdpwrap.dll") $(Hash "$wrapDir\rdpwrap.ini") $(PolicyValue $termService 'ServiceDll') deny=$(PolicyValue $ts 'fDenyTSConnections') many=$(PolicyValue "$ts\Licensing Core" 'EnableConcurrentSessions') $(FirewallRules) $script:status helper=$script:helper up=$script:up undo=$(Test-Path $undoDir) new=$(Test-Path "$wrapDir\*.new")" }
 
 function Repair-Tests {
   Stand-Ins
@@ -245,6 +297,7 @@ function Repair-Tests {
   Expect 'update: reported' (Row).detail "Installed, but its settings don't cover this Windows build ($version), usually after a Windows update."
   Expect 'update: Remote Desktop row not green' "$((Row 'rdp').ok) $((Row 'rdp').detail)" 'False On, but nobody can connect. See RDP Wrapper below.'
   Expect 'update: repaired' "$(Click) $script:starts" 'done 1'
+  Expect 'update: the helper service runs again' $script:helper 'Running'
   Expect 'update: says what was tested' "$((Row).ok) $((Row).detail)" "True Installed with settings for this Windows build ($version). Remote Desktop answers on port 3389."
   Expect 'update: both rows green' (Row 'rdp').ok 'True'
   Expect 'update: old settings kept' ([IO.File]::ReadAllText((Get-ChildItem "$wrapDir\*.bak-*").FullName)) $older
@@ -292,6 +345,27 @@ function Repair-Tests {
   Computer $older @{ a = $bad }; $script:shared = $true; $was = State
   Like 'swap: held open, and put back' (Click) '*Everything was put back as it was.'
   Expect 'swap: held open, really put back' (State) $was
+
+  # --- the disk is full after a good repair: still a good repair
+  Computer $older @{ a = $good }
+  function script:Move-Item { throw 'There is not enough space on the disk.' }
+  Expect 'no backup possible: still repaired' "$(Click) $script:up $(Test-Path $undoDir)" 'done True False'
+  Remove-Item function:Move-Item
+
+  # --- a slow computer: the service is "starting" for 40 s after each start
+  Computer $older @{ a = $good }; $script:slowStart = 40
+  Expect 'slow computer: repaired' "$(Click) $script:up $script:helper" 'done True Running'
+  Computer $older @{ a = $bad }; $was = State; $script:slowStart = 40
+  Like 'slow computer: put back' (Click) '*Everything was put back as it was.'
+  Expect 'slow computer: really put back' (State) $was
+  Computer $older @{}; $script:slowStart = 40; Stop-RemoteDesktop; (Get-Service TermService).Start() # as the installer leaves it
+  Expect 'slow computer: stopped only once it runs' $(try { Stop-RemoteDesktop; $script:status } catch { "$_" }) 'Stopped'
+
+  # --- it still worked with what Windows had loaded, but cannot on the old file
+  Computer $older @{ a = $bad }; $script:up = $true
+  Like 'worked until the restart: said' (Click) '*(Remote Desktop does not answer)*'
+  $script:web = @{ a = $good }
+  Expect 'worked until the restart: the next click is not blocked' "$(CutOff) $(Click) $script:up" 'False done True'
 
   # --- no settings: untouched, not even restarted
   foreach ($case in @(
@@ -353,14 +427,17 @@ function Auto-Tests {
 
   # --- never the public sources
   Computer $older @{ a = $good; b = $good }; $was = State
-  Like 'auto: no public source' (Auto) "failed: *There are no settings for this Windows build ($version) yet*"
+  Like 'auto: no public source' (Auto) "failed: *Access Portal has no settings for this Windows build ($version) yet. $clickFix"
   Expect 'auto: asked only its own' "$($script:did -join ',') $($was -eq (State)) $script:starts" 'get own True 0'
-  $script:offline = $true
-  Like 'auto: offline' (Auto) 'failed: *could not be downloaded. Check the internet connection.'
+  Expect 'auto: and that click works' "$(Click) $script:up" 'done True'
+  Computer $older @{ own = $good.Substring(0, $good.LastIndexOf('bFUS')); a = $good }
+  Like 'auto: damaged' (Auto) "failed: *are damaged. $clickFix"
+  Computer $older @{ a = $good }; $script:offline = $true
+  Like 'auto: offline' (Auto) "failed: *could not be downloaded. Check the internet connection. $clickFix"
 
   # --- does not work: put back
   Computer $older @{ own = $bad }; $was = State
-  Like 'auto: put back' (Auto) 'failed: *Everything was put back as it was.'
+  Like 'auto: put back' (Auto) "failed: *$clickFix Everything was put back as it was."
   Expect 'auto: really put back' (State) $was
 
   # --- leaves these alone: nothing changed, downloaded, installed or restarted
@@ -394,7 +471,7 @@ function Auto-Tests {
   # --- a repair cut off half way (power loss)
   Computer $older @{ own = $good }; $was = State
   Save-State $false; Write-Whole "$wrapDir\rdpwrap.ini" (Utf8 (CrLf $bad)); $script:web = @{}
-  Like 'cut off: undone, then no settings' (Auto) 'failed: *There are no settings*'
+  Like 'cut off: undone, then no settings' (Auto) 'failed: *Access Portal has no settings*'
   Expect 'cut off: old state' (State) $was
   # in the middle of a reinstall: uninstalled, Remote Desktop off, rule gone
   Computer (Merge-Settings $older (Take-Sections (CrLf $good) $version @($patchCodes.Keys)) $version) @{}; $was = State
@@ -407,6 +484,50 @@ function Auto-Tests {
   Computer $older @{ own = $good }; Save-State $false; Write-Whole "$wrapDir\rdpwrap.ini" (Utf8 $healthy); Load; $script:starts = 0
   Like 'cut off at the end: tidied' (Auto) 'repaired: *tidied up*'
   Expect 'cut off at the end: no restart, backup kept' "$script:starts $(CutOff) $(@(Get-ChildItem "$wrapDir\*.bak-*").Count) $script:up" '0 False 1 True'
+  Expect 'cut off at the end: helper service started' $script:helper 'Running'
+
+  # --- cut off between the stop and the start: the service is left stopped
+  function Cut-Between($ini, $pages, $worked) {
+    Computer $ini $pages; $script:up = $worked; $script:before = State
+    Save-State $false; Stop-RemoteDesktop; Write-Whole "$wrapDir\rdpwrap.ini" (Utf8 (CrLf $bad))
+    $script:helpers = @(); $script:starts = 0 # the next process knows only the note
+  }
+  Cut-Between $healthy @{} $true
+  Like 'left stopped: started again' (Auto) 'repaired: *cut off*'
+  Expect 'left stopped: old state, helper too' "$(State) $script:starts" "$script:before 1"
+  Cut-Between $healthy @{} $true; $script:people = -1
+  Like 'left stopped, Windows lists no sessions' (Auto) 'repaired: *cut off*'
+  Cut-Between $healthy @{} $true; $script:slowStart = 40
+  Like 'left stopped, slow start' (Auto) 'repaired: *cut off*'
+  Expect 'left stopped, slow start: old state' (State) $script:before
+  Cut-Between $older @{ own = $good } $false; $script:slowStart = 40
+  Like 'left stopped, did not work before: repaired in the same go' (Auto) 'repaired: *it answers again.'
+  Expect 'left stopped, did not work before: all runs' "$script:up $script:helper $(CutOff)" 'True Running False'
+  Cut-Between $older @{ own = $good } $true
+  Like 'left stopped, old file no longer works: repaired in the same go' (Auto) 'repaired: *it answers again.'
+  # cut off just after the start command: "starting"
+  Cut-Between $healthy @{} $true; $script:slowStart = 40; (Get-Service TermService).Start()
+  Like 'left starting: undone' (Auto) 'repaired: *cut off*'
+  Expect 'left starting: old state' (State) $script:before
+  Cut-Between $older @{} $false; Write-Whole "$wrapDir\rdpwrap.ini" (Utf8 $healthy); $script:slowStart = 40; (Get-Service TermService).Start(); $script:starts = 0
+  Like 'left starting with the good file: kept' (Auto) 'repaired: *tidied up*'
+  Expect 'left starting with the good file: no second start' "$script:starts $script:helper $((Ini) -ceq $healthy)" '1 Running True'
+
+  # --- what follows a stop by the time limit
+  function Recover { $r = Recover-Stopped; "$($r.result): $($r.detail)" }
+  Cut-Between $healthy @{} $true
+  Like 'time limit: undone' (Recover) 'repaired: *Remote Desktop answers.'
+  Expect 'time limit: old state' (State) $script:before
+  Cut-Between $older @{ own = $good } $false
+  Like 'time limit: undone, was broken before' (Recover) 'failed: Everything was put back*does not answer.'
+  Expect 'time limit: does not start a new repair' "$((State) -eq $script:before) $($script:did.Count)" 'True 0'
+
+  # --- RDP Wrapper uninstalled by hand after a repair was cut off: Windows' own stays
+  Computer $healthy @{}; $script:pro = $true; Save-State $false
+  Remove-Item "$wrapDir\rdpwrap.dll"; Set-ItemProperty $termService ServiceDll $windowsDll -Type ExpandString; Load
+  Like 'uninstalled since: said' (Auto) 'repaired: *'
+  Expect 'uninstalled since: registration left alone' "$(ServiceDll) $script:up $(CutOff)" "$windowsDll True False"
+
   # before the first change: the half-made copy is no undo note
   Computer $older @{ own = $good }; New-Item -ItemType Directory $undoDir | Out-Null; [IO.File]::WriteAllText("$undoDir\rdpwrap.ini", 'half')
   Like 'cut off while copying' (Auto) 'repaired: *it answers again.'
@@ -420,7 +541,7 @@ try {
 } finally {
   Let-Go
   Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
-  Remove-Item $key -Recurse -Force -ErrorAction SilentlyContinue
+  [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($key.Substring(6), $false)
 }
 "$script:passed passed, $script:failed failed"
 exit [int]($script:failed -gt 0 -or $script:passed -eq 0)
