@@ -49,34 +49,38 @@ form{display:inline}
 #cursor img{position:absolute;left:0;top:0;filter:drop-shadow(0 0 1px #000)}
 #kb{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px;z-index:1}
 /* ---- phones and tablets ---- */
-#fab,#scrim,#sheet,#keys{display:none}
+#fab,#scrim,#arc,#card,#keys{display:none}
 html.touch,html.touch body{touch-action:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
 html.touch #screen{left:0;top:0;transform-origin:0 0}
 html.touch #cursor{left:0;top:0}
 html.touch.full #tools,html.touch.full #menu{display:none}
-html.touch #fab{display:flex;position:fixed;left:0;top:0;z-index:13;width:48px;height:48px;border-radius:50%;align-items:center;justify-content:center;padding:0;border:1px solid rgba(232,236,246,.28);background:rgba(23,28,46,.82);color:#e8ecf6;touch-action:none;transition:opacity .2s}
+html.touch #fab{display:flex;position:fixed;left:0;top:0;z-index:17;width:48px;height:48px;border-radius:50%;align-items:center;justify-content:center;padding:0;border:1px solid rgba(232,236,246,.28);background:rgba(23,28,46,.82);color:#e8ecf6;touch-action:none;transition:opacity .2s}
 html.touch #fab.rest{opacity:.45}
 #fab i{position:absolute;right:3px;top:3px;width:10px;height:10px;border-radius:50%;display:none}
 #fab.poor i{display:block;background:#e6b450}#fab.live i{display:block;background:#ff6b6b}
 svg.ic{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;flex:0 0 auto}
-html.touch #scrim.open{display:block;position:fixed;inset:0;z-index:14;background:rgba(5,7,14,.45)}
-html.touch #sheet.open{display:block}
-#sheet{position:fixed;left:0;right:0;bottom:0;z-index:15;box-sizing:border-box;max-height:88%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;background:#171c2e;border-top:1px solid #2a3149;border-radius:18px 18px 0 0;padding:8px calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left))}
-@media (orientation:landscape){#sheet .cols{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:0 14px}#sheet .quick button{padding:8px 4px}#sheet .seg{margin:4px 0}#sheet .toggles{grid-template-columns:repeat(2,1fr);margin-top:4px}#sheet{left:auto;top:0;width:min(640px,100%);max-height:none;border-radius:18px 0 0 18px;border-left:1px solid #2a3149;padding:max(10px,env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) 14px}}
-#sheet button{font:inherit;color:#e8ecf6;border:0;background:none;cursor:pointer;touch-action:manipulation}
-#sheet .top{display:flex;justify-content:space-between;align-items:center;min-height:24px;font-size:.8rem;color:#9aa3ba;font-variant-numeric:tabular-nums}
-#sheet .quick{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:4px 0 12px}
-#sheet .quick button{display:flex;flex-direction:column;align-items:center;gap:6px;padding:12px 4px;border-radius:12px;background:#232a42;font-size:.85rem}
-#sheet .quick .danger,#sheet .rows .danger{color:#ff8a80}
-#sheet .seg{display:flex;align-items:center;gap:10px;margin:6px 0}
-#sheet .seg>span{width:62px;font-size:.85rem;color:#9aa3ba}
-#sheet .seg>div{flex:1;display:flex;background:#0e1220;border-radius:11px;padding:2px}
-#sheet .seg button{flex:1;min-height:44px;border-radius:9px;font-size:.9rem}
-#sheet .seg button[aria-pressed=true]{background:#2453d6}
-#sheet .toggles{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:12px 0}
-#sheet .toggles button{min-height:44px;border-radius:11px;border:1px solid #2a3149;font-size:.88rem;color:#9aa3ba}
-#sheet .toggles button[aria-pressed=true]{background:#2453d6;border-color:#2453d6;color:#fff}
-#sheet .rows button{display:block;width:100%;min-height:48px;text-align:left;border-top:1px solid #2a3149;font-size:.92rem}
+html.touch #scrim.open{display:block;position:fixed;inset:0;z-index:14;background:rgba(5,7,14,.22)}
+html.touch #arc.open{display:block}
+#arc button,#card button{font:inherit;color:#e8ecf6;border:0;background:none;cursor:pointer;touch-action:manipulation}
+#arc button{position:fixed;left:0;top:0;z-index:15;width:48px;height:48px;padding:0;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#171c2e;border:1px solid #46506f;box-shadow:0 4px 14px rgba(0,0,0,.4)}
+#arc button[aria-expanded=true]{background:#2453d6;border-color:#2453d6}
+#arc .danger{color:#ff8a80}
+html.touch #card.open{display:block}
+#card{position:fixed;left:0;top:0;z-index:16;box-sizing:border-box;width:232px;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;background:#171c2e;border:1px solid #2a3149;border-radius:14px;padding:6px;box-shadow:0 12px 32px rgba(0,0,0,.45)}
+#card section{display:none}
+#card section.on{display:block}
+#card .seg{display:flex;background:#0e1220;border-radius:11px;padding:2px;margin:4px 0}
+#card .seg button{flex:1;min-height:44px;border-radius:9px;font-size:.9rem}
+#card button[aria-pressed=true]{background:#2453d6;color:#fff}
+#card .toggles{display:grid;grid-template-columns:1fr 1fr;gap:4px}
+#card .toggles button{min-height:44px;border-radius:11px;border:1px solid #2a3149;font-size:.88rem;color:#9aa3ba}
+#card .rows button{display:block;width:100%;min-height:44px;text-align:left;padding:0 10px;border-radius:9px;font-size:.92rem}
+#card .rows .danger{color:#ff8a80}
+#card .info{display:flex;justify-content:space-between;padding:4px 6px 0;font-size:.8rem;color:#9aa3ba;font-variant-numeric:tabular-nums}
+#card .name{padding:4px 6px 0;font-size:.8rem;color:#9aa3ba}
+/* The print card (bottom of the page on a computer) stays clear of the menu, keys and panel. */
+html.touch #prints{top:calc(env(safe-area-inset-top) + 8px);bottom:auto}
+html.touch #arc.open ~ #prints,html.touch #panel:not(.hidden) ~ #prints{visibility:hidden}
 html.touch #keys.open{display:flex}
 #keys{position:fixed;left:0;top:0;width:100%;height:52px;box-sizing:border-box;z-index:12;gap:6px;padding:4px calc(6px + env(safe-area-inset-right)) 4px calc(6px + env(safe-area-inset-left));background:#171c2e;border-top:1px solid #2a3149;overflow-x:auto;overscroll-behavior:contain;white-space:nowrap;touch-action:pan-x;scrollbar-width:none}
 #keys::-webkit-scrollbar{display:none}
@@ -161,20 +165,37 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   <button type="button" data-act="cad">Ctrl+Alt+Del</button>
   <button type="button" data-act="hide" aria-label="Close keys"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
 </div>
-<button id="fab" type="button" aria-label="Menu" aria-haspopup="menu"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16"/></svg><i></i></button>
+<button id="fab" type="button" aria-label="Menu" aria-haspopup="menu" aria-expanded="false" aria-controls="arc"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16"/></svg><i></i></button>
 <div id="scrim"></div>
-<div id="sheet" role="dialog" aria-label="Menu">
-  <div class="top"><span id="tSig"></span><span id="tDev"></span></div>
-  <div class="cols"><div>
-  <div class="quick"><button type="button" data-go="keys"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>Keyboard</button><button type="button" data-go="files"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Files</button><button type="button" class="danger" data-go="disconnect"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>Disconnect</button></div>
-  <div class="seg"><span>Input</span><div data-set="input"><button type="button" data-v="mouse">Mouse</button><button type="button" data-v="touch">Touch</button></div></div>
-  <div class="seg"><span>View</span><div data-set="view"><button type="button" data-v="fit">Fit</button><button type="button" data-v="fill">Fill</button><button type="button" data-v="one">1:1</button></div></div>
-  <div class="seg"><span>Quality</span><div data-set="quality"><button type="button" data-v="auto">Auto</button><button type="button" data-v="sharp">Sharp</button><button type="button" data-v="fast">Fast</button></div></div>
-  <div class="seg"><span>Size</span><div data-set="size"><button type="button" data-v="device">Phone</button><button type="button" data-v="desktop">Desktop</button></div></div>
-  </div><div>
-  <div class="toggles"><button type="button" data-t="sound">Sound</button><button type="button" data-t="autoprint">Printing</button><button type="button" data-t="mic">Mic</button><button type="button" data-t="cam">Camera</button><button type="button" data-t="full">Full screen</button><button type="button" data-t="screen2">Screen 2</button></div>
-  <div class="rows"><button type="button" class="danger" data-go="signout">Sign out of Windows</button><button type="button" data-go="logout">Log out</button></div>
-  </div></div>
+<div id="arc" role="menu" aria-label="Menu">
+  <button type="button" role="menuitem" data-go="keys" aria-label="Keyboard" title="Keyboard"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg></button>
+  <button type="button" role="menuitem" data-card="input" aria-haspopup="true" aria-expanded="false" aria-label="Input" title="Input"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 3.5v15l4-3.6 2.6 5.9 2.6-1.1-2.6-5.7 5.2-.2z"/></svg></button>
+  <button type="button" role="menuitem" data-card="screen" aria-haspopup="true" aria-expanded="false" aria-label="Screen" title="Screen"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4.5" width="18" height="12" rx="1.5"/><path d="M9 20h6M12 16.5V20"/></svg></button>
+  <button type="button" role="menuitem" data-card="actions" aria-haspopup="true" aria-expanded="false" aria-label="Actions" title="Actions"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M5.5 12h.01M12 12h.01M18.5 12h.01" stroke-width="3"/></svg></button>
+  <button type="button" role="menuitem" data-card="settings" aria-haspopup="true" aria-expanded="false" aria-label="Settings" title="Settings"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg></button>
+  <button type="button" role="menuitem" data-card="close" aria-haspopup="true" aria-expanded="false" aria-label="Close" title="Close" class="danger"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+</div>
+<div id="card" role="group">
+  <section data-sec="input">
+    <div class="seg" role="group" aria-label="Input" data-set="input"><button type="button" data-v="mouse">Mouse</button><button type="button" data-v="touch">Touch</button></div>
+  </section>
+  <section data-sec="screen">
+    <div class="seg" role="group" aria-label="View" data-set="view"><button type="button" data-v="fit">Fit</button><button type="button" data-v="fill">Fill</button><button type="button" data-v="one">1:1</button></div>
+    <div class="seg" role="group" aria-label="Size" data-set="size"><button type="button" data-v="device">Phone</button><button type="button" data-v="desktop">Desktop</button></div>
+    <div class="toggles"><button type="button" data-t="full">Full screen</button><button type="button" data-t="screen2">Screen 2</button></div>
+  </section>
+  <section data-sec="actions">
+    <div class="rows"><button type="button" data-go="files">Files</button><button type="button" data-go="cad">Ctrl+Alt+Del</button></div>
+  </section>
+  <section data-sec="settings">
+    <div class="info"><span id="tSig"></span><span id="tDev"></span></div>
+    <div class="name">Quality</div>
+    <div class="seg" role="group" aria-label="Quality" data-set="quality"><button type="button" data-v="auto">Auto</button><button type="button" data-v="sharp">Sharp</button><button type="button" data-v="fast">Fast</button></div>
+    <div class="toggles"><button type="button" data-t="sound">Sound</button><button type="button" data-t="autoprint">Printing</button><button type="button" data-t="mic">Mic</button><button type="button" data-t="cam">Camera</button></div>
+  </section>
+  <section data-sec="close">
+    <div class="rows"><button type="button" data-go="disconnect">Disconnect</button><button type="button" data-go="signout" class="danger">Sign out of Windows</button><button type="button" data-go="logout">Log out</button></div>
+  </section>
 </div>
 <div id="panel" class="hidden">
   <h2>Files</h2>
@@ -273,7 +294,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   // ---- layout: the session follows the window; until the host catches up the picture is scaled ----
-  var zoom = 1, cur = { x: 0, y: 0 }, touchUi = false, barH = 0, screens = null;
+  var zoom = 1, cur = { x: 0, y: 0 }, touchUi = false, barH = 0, barW = 0, screens = null;
   var coarse = !!(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
   // The notch and home bar: the picture is fitted inside them.
   var safeProbe = document.createElement("div");
@@ -283,7 +304,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var c = getComputedStyle(safeProbe);
     return { t: parseFloat(c.paddingTop) || 0, r: parseFloat(c.paddingRight) || 0, b: parseFloat(c.paddingBottom) || 0, l: parseFloat(c.paddingLeft) || 0 };
   }
-  if (coarse) barH = Math.round(safe().t + safe().b);
+  // Both in CSS pixels, 0 on a computer: the session is sized inside them.
+  function insets(i) { barH = Math.round(i.t + i.b); barW = Math.round(i.l + i.r); }
+  if (coarse) insets(safe());
   function view() {
     var v = window.visualViewport;
     return v ? { w: v.width, h: v.height, x: v.offsetLeft, y: v.offsetTop } : { w: window.innerWidth, h: window.innerHeight, x: 0, y: 0 };
@@ -306,13 +329,16 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // The canvas keeps its own pixel size and is placed with one transform, so
   // panning and zooming never cause layout or resampling work.
   // tg.s0: scale that fits the whole screen; zoom: on top of it; tg.x/y: corner.
-  var tg = { s0: 1, x: 0, y: 0, key: "", V: { x: 0, y: 0, w: 1, h: 1 }, L: { w: 1, h: 1 } };
-  var viewMode = prefText("view", "fit"), keysOpen = false, mouseSeen = false;
+  var tg = { s0: 1, x: 0, y: 0, cx: 0.5, cy: 0.5, fx: 0, fy: 0, kbUp: false, key: "", V: { x: 0, y: 0, w: 1, h: 1 }, L: { w: 1, h: 1 } };
+  // viewMode is the chosen view; byHand says a pinch has changed the zoom since.
+  var viewMode = prefText("view", "fit"), byHand = false, keysOpen = false, mouseSeen = false;
   function shownWidth() { return screens ? Math.min(screens[0].w, canvas.width) : canvas.width; }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
-  function zoomRange() { return { min: Math.min(1, 1 / tg.s0), max: Math.max(6, 4 / tg.s0) }; }
+  // 1:1 is one session pixel on one physical pixel of this screen.
+  function oneToOne() { return 1 / (tg.s0 * (window.devicePixelRatio || 1)); }
+  function zoomRange() { return { min: Math.min(1, oneToOne()), max: Math.max(6, 4 / tg.s0) }; }
   function modeZoom(mode) {
-    if (mode === "one") return 1 / tg.s0;
+    if (mode === "one") return oneToOne();
     if (mode === "fill") return Math.max(tg.L.w / (shownWidth() * tg.s0), tg.L.h / (canvas.height * tg.s0));
     return 1;
   }
@@ -320,7 +346,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function measure() {
     var v = view(), i = safe(), W = window.innerWidth, H = window.innerHeight;
     var kbUp = H - v.h > 120;                       // the on-screen keyboard is showing
-    if (coarse) barH = Math.round(i.t + i.b);        // insets change on rotation; the session size uses this
+    if (coarse) insets(i);                          // they change on rotation
+    // Android's Back can hide the keyboard and leave the box focused: let go of it.
+    if (tg.kbUp && !kbUp && document.activeElement === $("kb")) $("kb").blur();
+    tg.kbUp = kbUp;
     // The fitted scale comes from the whole window, so the keyboard never shrinks the picture.
     tg.L = { w: W - i.l - i.r, h: H - i.t - i.b };
     var keysH = keysOpen ? 52 : 0, bottom = kbUp ? 0 : i.b;
@@ -341,6 +370,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     // At rest, whole pixels keep text sharp.
     var dpr = window.devicePixelRatio || 1;
     canvas.style.transform = "translate3d(" + Math.round(tg.x * dpr) / dpr + "px," + Math.round(tg.y * dpr) / dpr + "px,0) scale(" + s + ")";
+    // What is in the middle, so a new session size can show the same place.
+    tg.cx = (V.x + V.w / 2 - tg.x) / w; tg.cy = (V.y + V.h / 2 - tg.y) / h;
     placeCursor();
   }
   // Pans just enough to show the pointer (it marks where typing goes).
@@ -350,17 +381,34 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (px < V.x + mx) tg.x += V.x + mx - px; else if (px > V.x + V.w - mx) tg.x -= px - (V.x + V.w - mx);
     if (py < V.y + my) tg.y += V.y + my - py; else if (py > V.y + V.h - my) tg.y -= py - (V.y + V.h - my);
   }
-  var lastShape = "";
+  // Keeps the pointer inside what is on screen after the picture was moved, so
+  // a tap never clicks something out of sight.
+  function keepPointer() {
+    var s = tg.s0 * zoom, V = tg.V, m = 10;
+    var x = clamp(cur.x, Math.max(0, (V.x + m - tg.x) / s), Math.min(canvas.width - 1, (V.x + V.w - m - tg.x) / s));
+    var y = clamp(cur.y, Math.max(0, (V.y + m - tg.y) / s), Math.min(canvas.height - 1, (V.y + V.h - m - tg.y) / s));
+    if (x === cur.x && y === cur.y) return;
+    cur.x = x; cur.y = y;
+    queueMove(curPos());
+    placeCursor();
+  }
+  var lastScreen = "", lastSize = "";
   function touchLayout() {
-    var shape = window.innerWidth + "x" + window.innerHeight + " " + canvas.width + "x" + canvas.height;
+    var screenNow = window.innerWidth + "x" + window.innerHeight, sizeNow = canvas.width + "x" + canvas.height;
+    var turned = screenNow !== lastScreen, resized = sizeNow !== lastSize;
+    lastScreen = screenNow; lastSize = sizeNow;
     measure();
     cur.x = clamp(cur.x, 0, canvas.width - 1); cur.y = clamp(cur.y, 0, canvas.height - 1);
-    // Rotating or a new session size goes back to the chosen view.
-    if (shape !== lastShape) {
-      lastShape = shape;
+    if (turned || (resized && !byHand)) {
+      // Rotation goes back to the chosen view.
+      byHand = false;
       zoom = modeZoom(viewMode);
       tg.x = tg.V.x; tg.y = tg.V.y;
       if (zoom > 1) { var s = tg.s0 * zoom; tg.x = tg.V.x + tg.V.w / 2 - cur.x * s; tg.y = tg.V.y + tg.V.h / 2 - cur.y * s; }
+    } else if (resized) {
+      // A new session size (a slow link) keeps a pinched view where it was.
+      var k = tg.s0 * zoom;
+      tg.x = tg.V.x + tg.V.w / 2 - tg.cx * shownWidth() * k; tg.y = tg.V.y + tg.V.h / 2 - tg.cy * canvas.height * k;
     }
     var r = zoomRange();
     zoom = clamp(zoom, r.min, r.max);
@@ -435,6 +483,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   var query = "?w=" + firstSize.w + "&h=" + firstSize.h + "&sz=1";
   var link = null;                       // { send(string), kind }
   function send(obj) {
+    if (obj.t === "rel") clearMods();    // Windows lets go of Ctrl, Alt, Shift and Win too
     if (!link) return;
     // Diagnostics: a key press, click or wheel turn starts a "time to next paint" probe.
     if ((obj.t === "k" || obj.t === "b") && obj.d || obj.t === "w") { if (!lat.at) lat.at = performance.now(); }
@@ -886,6 +935,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   function showLink() {
+    clearMods();
     if (!soundOn) send({ t: "snd", on: false });
     var b = document.getElementById("filesBtn"), d = document.getElementById("linkDot");
     b.title = (link.kind === "direct" ? "Connected directly (peer-to-peer)" : "Connected through the portal server") + ". Shared files and print jobs.";
@@ -1072,7 +1122,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // own Back button still leaves.
   var sideAt = 0, spare = false;
   function armSpare() {
-    if (spare || closed) return;
+    if (spare || closed || (coarse && !mouseSeen)) return;
     try { history.pushState({ portal: "spare" }, ""); spare = true; } catch (e) {}
   }
   window.addEventListener("popstate", function () {
@@ -1136,9 +1186,31 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     follow(); place();
   }
   function clickAt(button, p) { press(button, p); release(button, p); }
+  // A click at the pointer, brought on screen first.
+  function clickPointer(button) { keepPointer(); clickAt(button, curPos()); }
+  // Windows joins two presses that are close in time and place into a
+  // double-click (maximise, select a word): a drag must not start like that.
+  function wouldDouble(p) {
+    return !!lastTap && performance.now() - lastTap.t < 550 && Math.hypot(p.x - lastTap.p.x, p.y - lastTap.p.y) < 6;
+  }
+  // Starts the pending drag once it is safe to: not before a second finger has
+  // had time to land, and not where it would count as a double-click.
+  function startDrag() {
+    if (!g || g.drag || !g.pending || g.max > 1) return;
+    if (performance.now() - g.t0 < 120 && Math.hypot(g.lx - g.x, g.ly - g.y) < 30) return;
+    if (padMode) {
+      if (wouldDouble(curPos())) return;
+      g.drag = true; keepPointer(); press(0, curPos());
+    } else {
+      var p = at(g.x, g.y);
+      if (wouldDouble(p)) { p = at(g.lx, g.ly); if (wouldDouble(p)) return; }
+      g.drag = true; cur = { x: p.x, y: p.y }; press(0, p);
+      queueMove(touchPoint(g.lx, g.ly));
+    }
+  }
   function buzz() { if (navigator.vibrate) navigator.vibrate(12); }
 
-  var g = null, lastTap = null, holdTimer = null;
+  var g = null, lastTap = null, holdTimer = null, dragTimer = null;
   // Fingers on the picture or the empty space around it (not on buttons or panels).
   function onStage(el) { return el === canvas || el === document.body || el === document.documentElement; }
   function fingers(e) { return Array.prototype.filter.call(e.touches, function (t) { return onStage(t.target); }); }
@@ -1172,26 +1244,27 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     restFab();
     var ts = fingers(e), t = ts[0], now = performance.now();
     if (!g) {
-      g = { t0: now, x: t.clientX, y: t.clientY, lx: t.clientX, ly: t.clientY, max: 1, moved: false, inside: inPicture(t.clientX, t.clientY) };
+      g = { id: t.identifier, t0: now, x: t.clientX, y: t.clientY, lx: t.clientX, ly: t.clientY, max: 1, moved: false, inside: inPicture(t.clientX, t.clientY) };
       // Mouse mode, a tap just before: sliding now drags.
       g.armed = padMode && !!lastTap && now - lastTap.t < 320;
       if (!g.armed && (padMode || g.inside)) holdTimer = setTimeout(function () {
         if (!g || g.moved || g.max > 1) return;
         g.held = true; buzz();
-        clickAt(2, padMode ? curPos() : touchPoint(g.x, g.y));
+        if (padMode) clickPointer(2); else clickAt(2, touchPoint(g.x, g.y));
         placeCursor();
       }, 500);
     }
     if (ts.length > 1) {
-      clearTimeout(holdTimer);
-      if (g.drag) return;
+      clearTimeout(holdTimer); clearTimeout(dragTimer);
+      if (g.drag || g.done) return;
+      g.pending = false;
       g.max = Math.max(g.max, ts.length); g.mode = null;
       rebase(ts);
     }
     placeCursor();
   }, { passive: false });
   document.addEventListener("touchmove", function (e) {
-    if (!g) return;
+    if (!g || g.done) return;
     var ts = fingers(e);
     if (!ts.length) return;
     e.preventDefault();
@@ -1199,7 +1272,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       if (ts.length < 2) return;                // one finger of a gesture left behind
       var m = middle(ts), b = g.base, dx = m.x - b.x, dy = m.y - b.y;
       if (ts.length > 2) {
-        if (g.mode !== "wheel3") { if (Math.hypot(dx, dy) < 14) return; g.mode = "wheel3"; rebase(ts); return; }
+        if (g.mode !== "wheel3") { if (Math.hypot(dx, dy) < 14) return; g.mode = "wheel3"; rebase(ts); scrollHere(m); return; }
         wheelSteps(m);
         return;
       }
@@ -1212,33 +1285,45 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         var s = tg.s0 * zoom, hidden = Math.abs(dx) > Math.abs(dy) ? shownWidth() * s > tg.V.w + 1 : canvas.height * s > tg.V.h + 1;
         g.mode = zoom > 1.01 || hidden ? "pan" : "wheel";
         rebase(ts);
+        if (g.mode === "wheel") scrollHere(m);
         return;
       }
       if (g.mode === "pinch") {
         var r = zoomRange(), z = clamp(b.z * d / b.d, r.min, r.max), k = z / b.z;
         // The spot between the fingers stays between the fingers.
-        zoom = z; viewMode = "";
+        zoom = z; byHand = true;
         tg.x = m.x - (b.x - b.tx) * k; tg.y = m.y - (b.y - b.ty) * k;
         place();
+        if (padMode) keepPointer();
       } else if (g.mode === "pan") {
         tg.x = b.tx + dx; tg.y = b.ty + dy;
         place();
+        if (padMode) keepPointer();
       } else wheelSteps(m);
       return;
     }
-    var t = ts[0], mx = t.clientX - g.lx, my = t.clientY - g.ly;
-    if (g.held) return;
+    // Only the finger that started the gesture moves it.
+    var t = ts.filter(function (f) { return f.identifier === g.id; })[0];
+    if (!t || g.held) return;
+    var mx = t.clientX - g.lx, my = t.clientY - g.ly;
     if (!g.moved) {
       if (Math.hypot(t.clientX - g.x, t.clientY - g.y) < 8) return;
       g.moved = true;
       clearTimeout(holdTimer);
-      if (padMode && g.armed) { g.drag = true; press(0, curPos()); }
-      if (!padMode && g.inside) { g.drag = true; press(0, touchPoint(g.x, g.y)); }
+      g.pending = padMode ? g.armed : g.inside;
+      if (g.pending) dragTimer = setTimeout(startDrag, 130);
     }
     g.lx = t.clientX; g.ly = t.clientY;
     if (padMode) moveCursor(mx, my);
-    else if (g.drag) queueMove(touchPoint(t.clientX, t.clientY));
+    if (g.pending && !g.drag) startDrag();
+    else if (g.drag && !padMode) queueMove(touchPoint(t.clientX, t.clientY));
   }, { passive: false });
+  // Direct touch scrolls what is under the fingers, not the last tapped place.
+  function scrollHere(m) {
+    if (padMode) return;
+    queueMove(touchPoint(m.x, m.y));
+    flushMove();
+  }
   function wheelSteps(m) {
     var b = g.base, step = 22;
     // Fingers up = content up, like a touch screen.
@@ -1248,30 +1333,41 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function touchDone(e) {
     if (!g) return;
     if (e.cancelable && onStage(e.target)) e.preventDefault();
-    if (fingers(e).length) return;            // wait until every finger is up
-    clearTimeout(holdTimer);
+    var left = fingers(e).length, lifted = Array.prototype.some.call(e.changedTouches, function (t) { return t.identifier === g.id; });
+    // The dragging finger lifted: the drag ends there, whatever else still rests.
+    if (g.drag && lifted) { release(0, curPos()); g.drag = false; g.done = true; }
+    // One finger was leading and it lifted while a late one stays: nothing more happens.
+    else if (g.max === 1 && lifted && left) g.done = true;
+    if (left) return;                         // wait until every finger is up
+    clearTimeout(holdTimer); clearTimeout(dragTimer);
     var now = performance.now(), quick = now - g.t0 < 400, done = g;
     g = null;
-    if (done.drag) { release(0, curPos()); return; }
-    if (e.type === "touchcancel" || done.held) return;
+    if (done.done || e.type === "touchcancel" || done.held) return;
     if (done.max > 1) {
-      if (quick && !done.mode && !done.scrolled) clickAt(done.max > 2 ? 1 : 2, padMode ? curPos() : touchPoint(done.x, done.y));
+      if (quick && !done.mode && !done.scrolled) { if (padMode) clickPointer(done.max > 2 ? 1 : 2); else clickAt(done.max > 2 ? 1 : 2, touchPoint(done.x, done.y)); }
       return;
     }
+    if (done.pending && done.moved) {
+      // A flick that ended before the drag started: still a short drag.
+      var from = padMode ? curPos() : at(done.x, done.y);
+      if (!wouldDouble(from)) { clickDrag(from, padMode ? curPos() : touchPoint(done.lx, done.ly)); return; }
+    }
     if (done.moved) return;
-    if (padMode) { clickAt(0, curPos()); lastTap = { t: now }; return; }
+    if (padMode) { clickPointer(0); lastTap = { t: now, p: curPos() }; return; }
     if (!done.inside) return;
     // Windows only counts two clicks as a double-click when they land together.
-    var again = lastTap && now - lastTap.t < 400 && Math.hypot(done.x - lastTap.x, done.y - lastTap.y) < 30;
+    var again = lastTap && lastTap.x !== undefined && now - lastTap.t < 400 && Math.hypot(done.x - lastTap.x, done.y - lastTap.y) < 30;
     var p = again ? lastTap.p : touchPoint(done.x, done.y);
     clickAt(0, p);
-    lastTap = again ? null : { t: now, x: done.x, y: done.y, p: p };
+    lastTap = { t: now, p: p };
+    if (!again) { lastTap.x = done.x; lastTap.y = done.y; }
   }
+  function clickDrag(from, to) { press(0, from); release(0, to); }
   document.addEventListener("touchend", touchDone, { passive: false });
   document.addEventListener("touchcancel", touchDone, { passive: false });
   document.addEventListener("visibilitychange", function () {
     if (!document.hidden) return;
-    clearTimeout(holdTimer);
+    clearTimeout(holdTimer); clearTimeout(dragTimer);
     if (g && g.drag) release(0, curPos());
     g = null;
     send({ t: "rel" }); held = 0;
@@ -1284,11 +1380,14 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   document.addEventListener("gesturestart", function (e) { if (touchUi) e.preventDefault(); });
 
   // ---- floating button and menu ----
-  var fab = $("fab"), sheet = $("sheet"), scrim = $("scrim"), restTimer = null;
+  var fab = $("fab"), arc = $("arc"), card = $("card"), scrim = $("scrim"), restTimer = null;
   var fabAt = (function () { var a = prefText("fab", "1,0.32").split(","); return { x: +a[0] || 0, y: +a[1] || 0 }; })();
   function placeFab() {
-    var V = tg.V, m = 6;
-    fab.style.transform = "translate3d(" + Math.round(V.x + m + fabAt.x * Math.max(0, V.w - 48 - 2 * m)) + "px," + Math.round(V.y + m + fabAt.y * Math.max(0, V.h - 48 - 2 * m)) + "px,0)";
+    var V = tg.V, m = 6, top = Math.min(64, Math.max(m, V.h - 60));   // the print card's strip stays free
+    tg.fx = Math.round(V.x + m + fabAt.x * Math.max(0, V.w - 48 - 2 * m));
+    tg.fy = Math.round(V.y + top + fabAt.y * Math.max(0, V.h - 48 - m - top));
+    fab.style.transform = "translate3d(" + tg.fx + "px," + tg.fy + "px,0)";
+    if (menuOpen()) layoutMenu();
   }
   function restFab() {
     fab.classList.remove("rest");
@@ -1306,8 +1405,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var d = fabDrag;
     if (!d || (!d.moved && Math.hypot(e.clientX - d.x, e.clientY - d.y) < 8)) return;
     d.moved = true;
-    var V = tg.V;
-    fabAt = { x: clamp((e.clientX - d.ox - V.x - 6) / Math.max(1, V.w - 60), 0, 1), y: clamp((e.clientY - d.oy - V.y - 6) / Math.max(1, V.h - 60), 0, 1) };
+    var V = tg.V, top = Math.min(64, Math.max(6, V.h - 60));
+    fabAt = { x: clamp((e.clientX - d.ox - V.x - 6) / Math.max(1, V.w - 60), 0, 1), y: clamp((e.clientY - d.oy - V.y - top) / Math.max(1, V.h - 54 - top), 0, 1) };
     placeFab(); restFab();
   });
   fab.addEventListener("pointerup", function () {
@@ -1318,56 +1417,172 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   fab.addEventListener("click", function () {
     var dragged = fabDrag && fabDrag.moved;
     fabDrag = null;
-    if (!dragged) setSheet(true);
+    if (!dragged) setMenu2(!menuOpen());
   });
-  function setSheet(open) {
-    if (open) { kb.blur(); syncSheet(); sheet.scrollTop = 0; }
-    sheet.classList.toggle("open", open); scrim.classList.toggle("open", open);
+  var items = Array.prototype.slice.call(arc.querySelectorAll("button")), section = "";
+  function menuOpen() { return arc.classList.contains("open"); }
+  // Where the icons go: an arc around the button, turned so that all of them are
+  // on screen; a small block beside it when the screen is too low for an arc.
+  function arcPoints() {
+    var V = tg.V, cx = tg.fx + 24, cy = tg.fy + 24, n = items.length;
+    var x0 = V.x + 28, x1 = V.x + V.w - 28, y0 = V.y + 28, y1 = V.y + V.h - 28;
+    var toMiddle = Math.atan2(V.y + V.h / 2 - cy, V.x + V.w / 2 - cx) * 180 / Math.PI;
+    var spans = [200, 180, 150, 120, 90];
+    for (var a = 0; a < spans.length; a++) {
+      var step = spans[a] / (n - 1), R = Math.max(80, 53 / (2 * Math.sin(step * Math.PI / 360)));
+      for (var turn = 0; turn <= 180; turn += 10) for (var side = -1; side <= 1; side += 2) {
+        var from = toMiddle + side * turn - spans[a] / 2, pts = [], fits = true;
+        for (var i = 0; i < n && fits; i++) {
+          var t = (from + i * step) * Math.PI / 180, x = cx + R * Math.cos(t), y = cy + R * Math.sin(t);
+          fits = x >= x0 && x <= x1 && y >= y0 && y <= y1;
+          pts.push({ x: x, y: y });
+        }
+        if (fits) return pts;
+      }
+    }
+    var cols = V.h >= 112 ? 3 : 6, rows = Math.ceil(n / cols), w = cols * 54 - 6, h = rows * 54 - 6;
+    var left = cx - 32 - w >= V.x ? cx - 32 - w : cx + 32;
+    left = clamp(left, V.x + 4, V.x + V.w - w - 4);
+    var top = clamp(cy - h / 2, V.y + 4, V.y + V.h - h - 4);
+    return items.map(function (b, i) { return { x: left + 24 + (i % cols) * 54, y: top + 24 + Math.floor(i / cols) * 54 }; });
   }
-  scrim.addEventListener("click", function () { setSheet(false); });
-  function syncSheet() {
+  // The open set of choices goes beside the icons, where it covers least.
+  function layoutMenu() {
+    var pts = arcPoints(), V = tg.V;
+    var box = { l: tg.fx, t: tg.fy, r: tg.fx + 48, b: tg.fy + 48 };
+    pts.forEach(function (p, i) {
+      items[i].style.transform = "translate3d(" + Math.round(p.x - 24) + "px," + Math.round(p.y - 24) + "px,0)";
+      box.l = Math.min(box.l, p.x - 24); box.r = Math.max(box.r, p.x + 24);
+      box.t = Math.min(box.t, p.y - 24); box.b = Math.max(box.b, p.y + 24);
+    });
+    if (!section) return;
+    card.style.maxHeight = (V.h - 8) + "px";
+    var w = card.offsetWidth, h = card.offsetHeight;
+    var midX = clamp((box.l + box.r) / 2 - w / 2, V.x + 4, V.x + V.w - w - 4);
+    var midY = clamp((box.t + box.b) / 2 - h / 2, V.y + 4, V.y + V.h - h - 4);
+    var spot = [[box.l - 8 - w, midY], [box.r + 8, midY], [midX, box.b + 8], [midX, box.t - 8 - h]].filter(function (c) {
+      return c[0] >= V.x + 4 && c[0] + w <= V.x + V.w - 4 && c[1] >= V.y + 4 && c[1] + h <= V.y + V.h - 4;
+    })[0];
+    if (!spot) {
+      // No room beside them: the side of the screen away from the button.
+      spot = [tg.fx + 24 > V.x + V.w / 2 ? V.x + 4 : V.x + V.w - w - 4, midY];
+    }
+    card.style.transform = "translate3d(" + Math.round(spot[0]) + "px," + Math.round(spot[1]) + "px,0)";
+  }
+  function setSection(name, quiet) {
+    section = name;
+    card.classList.toggle("open", !!name);
+    Array.prototype.forEach.call(card.querySelectorAll("section"), function (s) { s.classList.toggle("on", s.dataset.sec === name); });
+    items.forEach(function (b) { if (b.dataset.card) b.setAttribute("aria-expanded", String(b.dataset.card === name)); });
+    if (name) {
+      card.setAttribute("aria-label", arc.querySelector('[data-card="' + name + '"]').getAttribute("aria-label"));
+      card.scrollTop = 0; syncMenu(); layoutMenu();
+      card.querySelector("section.on button").focus({ preventScroll: true });
+    }
+    if (!quiet) backGuard();
+  }
+  // (Named apart from the computer toolbar's setMenu.)
+  function setMenu2(open, keepHistory) {
+    if (open) kb.blur();
+    var was = menuOpen();
+    arc.classList.toggle("open", open); scrim.classList.toggle("open", open);
+    fab.setAttribute("aria-expanded", String(open));
+    setSection("", true);
+    if (open) { fab.classList.remove("rest"); clearTimeout(restTimer); layoutMenu(); items[0].focus({ preventScroll: true }); }
+    else if (was) { if (card.contains(document.activeElement) || arc.contains(document.activeElement)) fab.focus({ preventScroll: true }); restFab(); }
+    if (keepHistory) pushed = false; else backGuard();
+  }
+  scrim.addEventListener("click", function () { setMenu2(false); });
+  [fab, arc, card].forEach(function (el) { el.addEventListener("mousedown", function (e) { e.preventDefault(); }); });
+  function syncMenu() {
+    if (!card) return;
     var values = { input: padMode ? "mouse" : "touch", view: viewMode, quality: quality, size: fitWindow ? "device" : "desktop" };
     var on = { sound: soundOn, autoprint: autoPrint, mic: micAllowed, cam: camAllowed, full: !!fullscreenOn(), screen2: !!screen2 };
-    Array.prototype.forEach.call(sheet.querySelectorAll("[data-set] button"), function (b) {
+    Array.prototype.forEach.call(card.querySelectorAll("[data-set] button"), function (b) {
       b.setAttribute("aria-pressed", String(values[b.parentNode.dataset.set] === b.dataset.v));
     });
-    Array.prototype.forEach.call(sheet.querySelectorAll("[data-t]"), function (b) {
+    Array.prototype.forEach.call(card.querySelectorAll("[data-t]"), function (b) {
       b.setAttribute("aria-pressed", String(on[b.dataset.t]));
     });
   }
-  sheet.addEventListener("click", function (e) {
+  arc.addEventListener("click", function (e) {
+    var b = e.target.closest ? e.target.closest("button") : null;
+    if (!b) return;
+    if (b.dataset.go === "keys") { setMenu2(false, true); openKeys(); return; }
+    var name = b.dataset.card;
+    if (section === name) { setSection(""); b.focus({ preventScroll: true }); } else setSection(name);
+  });
+  card.addEventListener("click", function (e) {
     var b = e.target.closest ? e.target.closest("button") : null;
     if (!b) return;
     var go = b.dataset.go, t = b.dataset.t;
     if (go) {
-      setSheet(false);
-      if (go === "keys") openKeys();
-      else if (go === "files") { panel.classList.remove("hidden"); refresh(); }
-      else menuAction(go);
+      // Leaving the page or the session: leave the history alone.
+      setMenu2(false, true);
+      if (go === "files") { panel.classList.remove("hidden"); refresh(); backGuard(); $("pick").focus({ preventScroll: true }); }
+      else if (go === "cad") { ctrlAltDel(); backGuard(); }
+      else { menuAction(go); if (go === "signout") backGuard(); }
       return;
     }
     if (t === "full") toggleFullscreen();
     else if (t) menuAction(t);
     else {
       var set = b.parentNode.dataset.set, v = b.dataset.v;
-      if (set === "input") { padMode = v === "mouse"; setPref("mouse", padMode); placeCursor(); }
-      else if (set === "view") { viewMode = v; setPrefText("view", v); lastShape = ""; fit(); }
+      if (set === "input") { padMode = v === "mouse"; setPref("mouse", padMode); if (padMode) keepPointer(); placeCursor(); }
+      else if (set === "view") { viewMode = v; setPrefText("view", v); lastScreen = ""; fit(); }
       else if (set === "quality") { quality = v; setPrefText("quality", v); showPrefs(); applySize(); }
       else if (set === "size" && fitWindow !== (v === "device")) menuAction("fit");
     }
-    syncSheet();
+    syncMenu();
+  });
+  // Android's Back closes what is open (choices, menu, files, keys) before it
+  // leaves the session. One spare history entry stands for all of them.
+  var pushed = false, popping = false;
+  function anythingOpen() { return menuOpen() || keysOpen || !panel.classList.contains("hidden"); }
+  function backGuard() {
+    if (!touchUi || popping) return;
+    try {
+      if (anythingOpen()) { if (!pushed) { history.pushState({ portal: "ui" }, ""); pushed = true; } }
+      else if (pushed) { pushed = false; popping = true; history.back(); }
+    } catch (e) {}
+  }
+  function closeTop() {
+    if (section) setSection("", true);
+    else if (menuOpen()) setMenu2(false);
+    else if (!panel.classList.contains("hidden")) panel.classList.add("hidden");
+    else if (keysOpen) closeKeys();
+  }
+  window.addEventListener("popstate", function () {
+    if (popping) { popping = false; backGuard(); return; }
+    if (!pushed) return;
+    pushed = false; popping = true;           // no history calls from inside closeTop
+    closeTop();
+    popping = false;
+    backGuard();
   });
 
   // ---- on-screen keyboard and extra keys ----
   var kb = document.getElementById("kb"), typed = "", composing = false, mods = {};
   var keysEl = document.getElementById("keys");
-  function openKeys() { keysOpen = true; keysEl.classList.add("open"); kb.focus({ preventScroll: true }); fit(); }
-  function closeKeys() { keysOpen = false; keysEl.classList.remove("open"); kb.blur(); releaseMods(); fit(); }
+  // Focus alone does not show a keyboard that Back has hidden: ask again.
+  function showKeyboard() { kb.blur(); kb.focus({ preventScroll: true }); }
+  function openKeys() { keysOpen = true; keysEl.classList.add("open"); showKeyboard(); fit(); backGuard(); }
+  function closeKeys() { keysOpen = false; keysEl.classList.remove("open"); kb.blur(); releaseMods(); fit(); backGuard(); }
+  // Ctrl+Alt+End is Remote Desktop's Ctrl+Alt+Del.
+  function ctrlAltDel() {
+    ["ControlLeft", "AltLeft", "End"].forEach(function (c) { send({ t: "k", c: c, d: true }); });
+    ["End", "AltLeft", "ControlLeft"].forEach(function (c) { send({ t: "k", c: c, d: false }); });
+    releaseMods();
+  }
   function tapKey(code) { send({ t: "k", c: code, d: true }); send({ t: "k", c: code, d: false }); releaseMods(); }
   function releaseMods() {
-    Object.keys(mods).forEach(function (code) {
-      if (mods[code]) { send({ t: "k", c: code, d: false }); mods[code] = false; }
+    Object.keys(mods || {}).forEach(function (code) {
+      if (mods[code]) send({ t: "k", c: code, d: false });
     });
+    clearMods();
+  }
+  function clearMods() {
+    mods = {};
     Array.prototype.forEach.call(document.querySelectorAll("#keys [data-mod]"), function (b) { b.classList.remove("on"); });
   }
   function sendText(text) {
@@ -1407,13 +1622,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       send({ t: "k", c: code, d: mods[code] });
       b.classList.toggle("on", mods[code]);
     } else if (b.dataset.act === "kb") {
-      if (document.activeElement === kb) kb.blur(); else kb.focus({ preventScroll: true });
-    } else if (b.dataset.act === "cad") {
-      // Ctrl+Alt+End is Remote Desktop's Ctrl+Alt+Del.
-      ["ControlLeft", "AltLeft", "End"].forEach(function (c) { send({ t: "k", c: c, d: true }); });
-      ["End", "AltLeft", "ControlLeft"].forEach(function (c) { send({ t: "k", c: c, d: false }); });
-      releaseMods();
-    } else if (b.dataset.act === "hide") closeKeys();
+      if (tg.kbUp) kb.blur(); else showKeyboard();
+    } else if (b.dataset.act === "cad") ctrlAltDel();
+    else if (b.dataset.act === "hide") closeKeys();
   });
 
   canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
@@ -1432,9 +1643,16 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function isPaste(e) {
     return ((e.ctrlKey || e.metaKey) && !e.altKey && e.code === "KeyV") || (e.shiftKey && e.code === "Insert");
   }
+  function menuKey(e) {
+    if (!touchUi || !/^(Enter| |Tab|Escape)$/.test(e.key)) return false;
+    var el = e.target;
+    return el === fab || arc.contains(el) || card.contains(el);
+  }
   var SPECIAL = { Enter: 1, Tab: 1, Escape: 1, Backspace: 1, Delete: 1, ArrowLeft: 1, ArrowRight: 1, ArrowUp: 1, ArrowDown: 1, Home: 1, End: 1, PageUp: 1, PageDown: 1 };
   window.addEventListener("keydown", function (e) {
     if (closed) return;
+    // Keys that work the phone menu stay in it.
+    if (menuKey(e)) { if (e.key === "Escape") { e.preventDefault(); if (e.type === "keydown") closeTop(); } return; }
     if (e.target === kb) {
       // Typing box: characters arrive as text; only named keys are sent as keys.
       if (SPECIAL[e.key] && !e.isComposing && !(e.key === "Backspace" && kb.value !== "")) { e.preventDefault(); tapKey(e.key); }
@@ -1447,7 +1665,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     send({ t: "k", c: e.code, d: true });
   });
   window.addEventListener("keyup", function (e) {
-    if (closed || e.target === kb) return;
+    if (closed || e.target === kb || menuKey(e)) return;
     e.preventDefault();
     send({ t: "k", c: e.code, d: false });
   });
@@ -1595,6 +1813,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var on = !!fullscreenOn();
     $("fullBtn").textContent = on ? "Exit full screen" : "Full screen";
     lockKeys(on);
+    syncMenu();
     if (on && !touchUi) say("Windows key, Alt+Tab and other shortcuts now go to the session. Hold Esc to leave full screen.");
     // keys held across the switch would stay down on the host
     send({ t: "rel" }); synced = false; held = 0;
@@ -1648,6 +1867,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     $("micState").textContent = micAllowed ? "Used when an app in the session asks" : "Off";
     $("camState").textContent = camAllowed ? "Used when an app in the session asks" : "Off";
     $("screen2State").textContent = screen2 ? "On · click to go back to one screen" : "Opens the session's second monitor in a new window";
+    syncMenu();
     $("qualityState").textContent = {
       auto: "Auto · lower resolution while the connection is slow",
       sharp: "Sharp · always full resolution",
@@ -1889,12 +2109,12 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   showPrefs();
   // The phone interface starts here, once everything it uses exists.
   if (!document.documentElement.requestFullscreen && !document.documentElement.webkitRequestFullscreen)
-    sheet.querySelector('[data-t="full"]').style.display = "none";
-  if (Math.min(screen.width, screen.height) >= 600) sheet.querySelector('[data-v="device"]').textContent = "Tablet";
+    card.querySelector('[data-t="full"]').style.display = "none";
+  if (Math.min(screen.width, screen.height) >= 600) card.querySelector('[data-v="device"]').textContent = "Tablet";
   if (coarse) enableTouchUi();
 
   $("filesBtn").addEventListener("click", function () { panel.classList.toggle("hidden"); if (!panel.classList.contains("hidden")) refresh(); });
-  $("closePanel").addEventListener("click", function () { panel.classList.add("hidden"); canvas.focus(); });
+  $("closePanel").addEventListener("click", function () { panel.classList.add("hidden"); canvas.focus(); backGuard(); });
   $("pick").addEventListener("click", function () { $("picker").click(); });
   $("picker").addEventListener("change", function (e) { upload(e.target.files); e.target.value = ""; });
 

@@ -434,9 +434,17 @@ the other screen once the browser's window-management permission is allowed;
 its *Full screen* button fills that screen.
 
 **Phones and tablets.** The session fills the whole screen (inside the notch and
-home bar). A round button, which can be dragged anywhere, opens the menu:
-keyboard, files, disconnect, input, view, quality, size, sound, printing,
-microphone, camera, full screen, second screen, sign out of Windows and log out.
+home bar). A round button, which can be dragged anywhere, opens an arc of six
+icons around it, with the session still in view:
+
+- **Keyboard** opens at once.
+- **Input**: Mouse or Touch.
+- **Screen**: View, Size, Full screen, Screen 2.
+- **Actions**: Files, Ctrl+Alt+Del.
+- **Settings**: Quality, Sound, Printing, Mic, Camera.
+- **Close**: Disconnect, Sign out of Windows, Log out.
+
+Android's Back closes the open choices, menu, keys or files before it leaves.
 
 - **Mouse** (default): the screen is a trackpad. Slide to move the pointer, tap
   to click, tap twice to double-click, tap then hold and slide to drag, hold
@@ -448,9 +456,14 @@ microphone, camera, full screen, second screen, sign out of Windows and log out.
   tap middle-clicks.
 
 **View** is Fit, Fill (no empty borders, pan to see the rest) or 1:1. **Size** is
-the phone's own screen or the fixed desktop size. The keyboard comes with a row
+the phone's own screen or the fixed desktop size. 1:1 is one session pixel
+per screen pixel. A pinch does not change the chosen view: rotating the phone
+goes back to it. The keyboard comes with a row
 of Esc, Tab, Ctrl, Alt, Shift, Win, arrows, F1–F12 and Ctrl+Alt+Del; the picture
 moves so the pointer stays above the keyboard.
+
+The gesture tests for this view are in `tests/`: run
+`python3 tests/touch_page.py out`, serve `out` and open `run.html`.
 
 **Microphone and camera.** When an app in the session starts recording or opens
 the camera, the browser asks the user once and then sends its microphone (as
