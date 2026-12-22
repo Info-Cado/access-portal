@@ -1902,13 +1902,16 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   printCard.id = "prints"; printCard.className = "hidden";
   printCard.setAttribute("role", "status");
   var printStyle = document.createElement("style");
-  // Below a phone's menu and keys (which may cover it, never the reverse), above
-  // the picture; placePrint() keeps it clear of the notice and the keyboard.
-  printStyle.textContent = "#prints{position:fixed;left:8px;right:8px;z-index:12;display:flex;flex-direction:column;align-items:center;gap:6px;pointer-events:none}" +
-    "#prints.hidden{display:none}#prints div{pointer-events:auto;display:flex;align-items:center;gap:8px;box-sizing:border-box;max-width:100%;background:#171c2e;border:1px solid #2a3149;border-radius:10px;padding:8px 8px 8px 14px;font-size:.9rem}" +
+  // On a computer it shares the title bar row with the portal's own menu, where
+  // a program has nothing to click (placePrint). On a phone it sits at the top,
+  // and the menu and keys may cover it, never the reverse.
+  printStyle.textContent = "#prints{position:fixed;left:8px;right:8px;top:0;z-index:9;display:flex;flex-direction:column;align-items:center;gap:2px;pointer-events:none}" +
+    "#prints.hidden{display:none}#prints div{pointer-events:auto;display:flex;align-items:center;gap:6px;box-sizing:border-box;max-width:100%;background:#171c2e;border:1px solid #2a3149;border-radius:0 0 8px 8px;padding:1px 2px 1px 10px;font-size:.8rem}" +
     "#prints span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}" +
-    "#prints button{flex:0 0 auto;min-height:44px;min-width:44px;border:0;border-radius:8px;background:#2453d6;color:#fff;font-size:.95rem;padding:0 16px;cursor:pointer}" +
-    "#prints button.sec{background:#2a3149}";
+    "#prints button{flex:0 0 auto;min-height:26px;min-width:28px;border:0;border-radius:6px;background:#2453d6;color:#fff;font-size:.8rem;padding:0 10px;cursor:pointer}" +
+    "#prints button.sec{background:#2a3149}" +
+    "html.touch #prints{z-index:12;gap:6px}html.touch #prints div{gap:8px;border-radius:10px;padding:6px 8px 6px 14px;font-size:.9rem}" +
+    "html.touch #prints button{min-height:44px;min-width:44px;border-radius:8px;font-size:.95rem;padding:0 16px}";
   document.head.appendChild(printStyle);
   document.body.appendChild(printCard);
 
@@ -1938,6 +1941,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   function finishPrint(job) {
     if (printSeen[job.id] !== "done") struck(job.id);
+    // Its window may still be open, so the frame stays a while longer.
+    printFrames.forEach(function (frame) { if (frame.job === job) setTimeout(function () { dropFrame(frame); }, 60000); });
     if (printJob === job) printJob = null;
     nextPrint();
   }
@@ -1975,21 +1980,28 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     f.style.cssText = "position:fixed;left:-20px;top:-20px;width:10px;height:10px;opacity:0;border:0";
     f.setAttribute("aria-hidden", "true"); f.tabIndex = -1;
     f.onload = function () {
-      if (printJob !== job) { dropFrame(frame); return; }
-      if (document.hidden) { dropFrame(frame); job.waiting = true; showPrint(); return; }
-      // keys held while the print window opens would stay down on the host
-      send({ t: "rel" }); synced = false; held = 0;
-      if (!isPrintFrame(document.activeElement)) printBack = document.activeElement;
-      try {
-        f.contentWindow.focus(); f.contentWindow.print();
-        frame.at = performance.now(); job.shown = true;
-        window.__printed = (window.__printed || 0) + 1;   // for tests
-      } catch (e) { job.blocked = true; }
-      typingBack(); setTimeout(typingBack, 500);
-      showPrint();
+      // A moment for the PDF viewer to draw, or the page can print blank.
+      setTimeout(function () {
+        if (printJob !== job) { dropFrame(frame); return; }
+        if (document.hidden) { dropFrame(frame); job.waiting = true; showPrint(); return; }
+        // keys held while the print window opens would stay down on the host
+        send({ t: "rel" }); synced = false; held = 0;
+        if (!isPrintFrame(document.activeElement)) printBack = document.activeElement;
+        var called = performance.now();
+        try {
+          f.contentWindow.focus(); f.contentWindow.print();
+          frame.at = performance.now(); job.shown = true;
+          window.__printed = (window.__printed || 0) + 1;   // for tests
+        } catch (e) { job.blocked = true; dropFrame(frame); }
+        typingBack(); setTimeout(typingBack, 500);
+        // Where print() waits for its window, returning means it has closed.
+        if (frame.at && frame.at - called > 250) windowsClosed([frame]); else showPrint();
+      }, 500);
     };
     f.src = URL.createObjectURL(job.blob);
     printFrames.push(frame);
+    // Windows that were never seen to close must not pile up in memory.
+    while (printFrames.length > 4) dropFrame(printFrames[0]);
     document.body.appendChild(f);
     showPrint();
   }
@@ -2011,9 +2023,12 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // after print() means it has closed. Moving the mouse proves nothing.
   function printWindowClosed(e) {
     if (printCard.contains(e.target)) return;
-    var now = performance.now(), mine = null;
-    printFrames.forEach(function (frame) {
-      if (!frame.at || frame.closed || now - frame.at < 3000) return;
+    var now = performance.now();
+    windowsClosed(printFrames.filter(function (frame) { return frame.at && !frame.closed && now - frame.at >= 3000; }));
+  }
+  function windowsClosed(frames) {
+    var mine = null;
+    frames.forEach(function (frame) {
       frame.closed = true;
       // Kept a while longer in case the browser is still reading it.
       setTimeout(function () { dropFrame(frame); }, 60000);
@@ -2023,7 +2038,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     typingBack();
     mine.closed = true; struck(mine.id);
     if (printQueue.length) { finishPrint(mine); return; }
-    // Keep Print at hand for a moment, in case no window actually opened.
+    // Keep it at hand for a moment, in case no window actually opened.
     showPrint();
     setTimeout(function () { if (printJob === mine && mine.closed) finishPrint(mine); }, 10000);
   }
@@ -2081,7 +2096,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var job = printJob;
     if (job) {
       var button = row(job.noShare ? "Couldn’t share" : job.blob ? job.name : "Preparing…");
-      if (job.blob) button("Print", "", pressPrint);
+      // Once its window has been opened it is "Again": a second press is a
+      // second copy.
+      if (job.blob) button(job.shown ? "Again" : "Print", job.shown ? "sec" : "", pressPrint);
       // A print window may still be open: moving on is the user's call.
       if (printQueue.length) button("Next", "sec", function () { finishPrint(job); });
       button("✕", "sec", function () { finishPrint(job); }).setAttribute("aria-label", "Close");
@@ -2089,22 +2106,19 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     printCard.classList.toggle("hidden", !printCard.firstChild);
     placePrint();
   }
-  // Above the phone's keys, the on-screen keyboard and any notice.
+  // Beside the portal's menu, leaving the window buttons at the far right; under
+  // it when the window is too narrow for that.
   function placePrint() {
-    // Phones and tablets: the style sheet puts it at the top, clear of the menu
-    // button's home, the keys and the keyboard.
-    if (touchUi) { printCard.style.bottom = ""; return; }
-    var v = view(), bottom = Math.max(0, window.innerHeight - v.y - v.h) + barH + 12;
-    var notice = document.getElementById("toast");
-    if (!notice.classList.contains("hidden")) bottom = Math.max(bottom, window.innerHeight - notice.getBoundingClientRect().top + 8);
-    printCard.style.bottom = Math.round(bottom) + "px";
+    var style = printCard.style;
+    style.left = style.right = style.top = style.alignItems = "";
+    if (touchUi) return;
+    var menu = document.getElementById("tools").getBoundingClientRect();
+    if (window.innerWidth - menu.right - 156 >= 280) {
+      style.left = Math.round(menu.right + 6) + "px"; style.right = "150px"; style.alignItems = "flex-start";
+    } else style.top = Math.round(menu.bottom + 4) + "px";
   }
-  new MutationObserver(placePrint).observe(document.getElementById("toast"), { attributes: true, childList: true, subtree: true });
   window.addEventListener("resize", placePrint);
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", placePrint);
-    window.visualViewport.addEventListener("scroll", placePrint);
-  }
+  if (window.ResizeObserver) new ResizeObserver(placePrint).observe(document.getElementById("tools"));
   // Where jobs never print by themselves the menu's switch would do nothing.
   if (!canAutoPrint) Array.prototype.forEach.call(document.querySelectorAll('[data-menu="autoprint"],#card [data-t="autoprint"]'), function (b) { b.style.display = "none"; });
 

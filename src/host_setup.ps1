@@ -694,6 +694,17 @@ function Auto-Repair {
   finally { Exit-Repair }
 }
 
+# ---------------------------------------------------------------- PDF printer
+# The 'pdf' fix may have to switch the Windows feature off and on again. A run
+# can be stopped in between, so a marker makes the next check or fix finish it.
+$pdfFeature = 'Printing-PrintToPDFServices-Features'
+$pdfOff = Join-Path $env:ProgramData 'AccessPortal\pdf-printer-off'
+function Restore-PdfFeature {
+  $needs = (Enable-WindowsOptionalFeature -Online -FeatureName $pdfFeature -NoRestart -ErrorAction Stop).RestartNeeded
+  Remove-Item $pdfOff -Force -ErrorAction SilentlyContinue
+  $needs
+}
+
 # ---------------------------------------------------------------- fixes
 function Fix($id) {
   if ($id -notin 'rdp', 'wrapper', 'wrapper-repair') { Fix-Now $id; return }
@@ -730,15 +741,20 @@ function Fix-Now($id) {
     'pdf' {
       Set-Service Spooler -StartupType Automatic
       Start-Service Spooler
-      $feature = 'Printing-PrintToPDFServices-Features'
       $driver = 'Microsoft Print To PDF'
-      $restart = (Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop).RestartNeeded
+      $restart = (Enable-WindowsOptionalFeature -Online -FeatureName $pdfFeature -NoRestart -ErrorAction Stop).RestartNeeded
       # The feature can be on while the driver is gone (someone removed it).
       if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
         try { Add-PrinterDriver -Name $driver -ErrorAction Stop }
         catch {
-          $off = (Disable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop).RestartNeeded
-          $on = (Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop).RestartNeeded
+          # Switching the feature off removes its printer, and with it the
+          # owner's default printer if that was the one. Only do it when there
+          # is no printer to lose.
+          if (Get-Printer -Name $driver -ErrorAction SilentlyContinue) { throw "Restart Windows, then try again: $driver has no driver." }
+          New-Item -ItemType Directory -Force -Path (Split-Path $pdfOff) | Out-Null
+          Set-Content $pdfOff 'Access Portal switched this feature off to repair it.'
+          $off = (Disable-WindowsOptionalFeature -Online -FeatureName $pdfFeature -NoRestart -ErrorAction Stop).RestartNeeded
+          $on = Restore-PdfFeature
           $restart = $restart -or $off -or $on
         }
       }
@@ -876,6 +892,9 @@ if ($env:AP_ACTION -in 'auto', 'recover') {
 }
 
 $errors = @{}
+if ((Test-Path $pdfOff) -and (Test-Admin)) {
+  try { Restore-PdfFeature | Out-Null } catch { $errors['pdf'] = $_.Exception.Message }
+}
 if ($env:AP_ACTION -eq 'fix') {
   if (-not (Test-Admin)) { $errors['admin'] = 'Access Portal is not running as administrator.' }
   else {
