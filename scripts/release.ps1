@@ -5,8 +5,8 @@
 #
 # Needs admin-app/src-tauri/updater.key (the updater's private key, not
 # committed; installs only accept updates signed with it) and a token with
-# Account > Workers R2 Storage > Edit. Also publishes this computer's RDP
-# Wrapper settings, so new installs get settings that work on this Windows build.
+# Account > Workers R2 Storage > Edit. The RDP Wrapper settings on the update
+# service are not touched: scripts/rdp-settings.ps1 adds to those.
 #
 # Then makes a GitHub Release (tag v<Version> on the pushed HEAD commit) in
 # $Repo with the notes, installer and signature, using the `gh` CLI. Commit and
@@ -57,7 +57,7 @@ if (-not $installer) { throw "No installer for $Version was built." }
 $sig = [IO.File]::ReadAllText("$($installer.FullName).sig").Trim()
 $file = "AccessPortal_${Version}_x64-setup.exe"
 
-# 3. Publish: the installer, then latest.json (installs look at that), then the RDP Wrapper settings.
+# 3. Publish: the installer, then latest.json (installs look at that).
 $token = (Get-Content $TokenFile -Raw).Trim()
 $h = @{ Authorization = "Bearer $token" }
 $api = "https://api.cloudflare.com/client/v4"
@@ -76,8 +76,6 @@ $latest = @{
 } | ConvertTo-Json -Depth 4
 $tmp = [IO.Path]::GetTempFileName()
 try { [IO.File]::WriteAllText($tmp, $latest); Put-Object "latest.json" $tmp "application/json" } finally { Remove-Item $tmp -Force }
-$ini = "C:\Program Files\RDP Wrapper\rdpwrap.ini"
-if (Test-Path $ini) { Put-Object "rdpwrap.ini" $ini "text/plain" }
 "Published $Version ($([math]::Round($installer.Length / 1MB, 1)) MB). Installs update within 6 hours, when nobody is connected."
 
 # 4. The public GitHub Release, with the installer under the same name as the update service uses.

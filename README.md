@@ -224,18 +224,42 @@ after an update) use to come back with them, without asking
   Pro (the official v1.6.2 release, checked against its known checksum, with
   Microsoft Defender exclusions for its folder and for the folder it is
   downloaded to, `C:\ProgramData\AccessPortal\rdpwrap-setup`) and its settings for this
-  Windows build, fetched from the portal's update service first and then from
-  community sources; after a Windows update breaks it, the same button fixes it;
+  Windows build. They come from the portal's update service first, then from
+  public sources on GitHub. From a downloaded file only the part for this exact
+  Windows build is used, and only if every line of it is a known setting. A
+  repair counts only once Remote Desktop answers on its port (that a person can
+  sign in is not tested); if it doesn't, everything is put back as it was;
 - the "Portal RDP Users" group and its permission to sign in over Remote Desktop;
 - Windows' PDF printer driver;
 - the Remote Desktop settings the portal is tuned for.
 
 Fixing RDP Wrapper restarts Remote Desktop (connected users drop for a moment;
 it asks first). A banner in the app points here while anything is missing.
+
+**What happens without a click:** a Windows update can leave RDP Wrapper without
+settings for the new build, and then Remote Desktop listens to nobody. The portal
+looks for that 1, 11 and 71 minutes after it starts. If so, and only while nobody
+is connected over Remote Desktop, it repairs the settings file: first with what is
+already on the computer, then with the file on the portal's update service. That
+restarts Remote Desktop. It never uses the public sources, never downloads or
+installs RDP Wrapper, never touches the antivirus or the firewall, and does
+nothing when Remote Desktop is turned off (here, by a group policy, or by
+disabling or stopping its service). If a repair was cut off half way, a power cut
+say, it is undone first: that puts back everything that repair had changed. If an
+antivirus keeps removing RDP Wrapper's file, Windows' own Remote Desktop (one
+person at a time) is used until **Repair** works. What
+it did, or why it could not, is under Activity. Until then the banner and the
+list say what is wrong, and **Fix** does it at once, with the public sources too
+(when the portal's own have nothing for the build, Activity says so).
+
+One repair runs at a time. After 15 minutes it is stopped and undone. Services
+that stop with Remote Desktop, such as the one for a session's printers and
+drives, are started again. The settings a repair replaced stay beside the new
+ones (`rdpwrap.ini.bak-<date>`, the last three).
 Every check and fix result also goes to `portal.log`. **Repair** on the RDP
 Wrapper row reinstalls it from scratch even when it looks fine (antivirus
-exclusions first, its settings for this build kept), for when an antivirus
-removed part of it.
+exclusions first, its settings for this build kept, everything put back if it
+fails), for when an antivirus removed part of it.
 
 **Problem reports:** **Send report** on the same card (after a confirmation)
 sends the checks, Windows version, Remote Desktop and antivirus details, the
@@ -251,6 +275,14 @@ installs only accept updates signed with it) and publishes to the update
 service. Installed copies check every 2 minutes and install a new version
 straight away, whoever is connected, then restart into it; this can't be turned
 off (`"Access Portal.exe" --update` installs at once).
+A release leaves the RDP Wrapper settings on the update service alone. To add a
+new Windows build to them, run `.\scripts\rdp-settings.ps1 -From <settings file>
+-TokenFile <Cloudflare token>` with a file that was seen to work. It checks every
+new build line by line and only adds: a build that is already live is never
+changed or removed. It compares the live file it downloaded with the size and
+checksum the service reports, reads it again just before the upload and once after
+it, and stops if anything differs. With `-Live <copy>` in place of the token it
+only shows what it would add.
 Commit and push the version first: the script then also makes a public GitHub
 Release (`v<version>`, with the installer) on
 [Releases](https://github.com/Info-Cado/access-portal/releases). `-SkipGitHub`
@@ -632,6 +664,7 @@ get around per-user Windows licensing.
 | `src/backup.rs` | daily backups and restoring one |
 | `src/devices.rs` | the user's microphone and camera (MS-RDPEAI, MS-RDPECAM) |
 | `src/host_setup.ps1` | checks and sets up a computer for the portal |
+| `src/host_setup.test.ps1` | tests its RDP Wrapper repair (run by `cargo test` on Windows) |
 | `scripts/release.ps1` | builds, signs and publishes an update |
 | `provision/` | the sign-up service (Cloudflare Worker) and its deploy script |
 | `admin-app/` | the Access Portal app (Tauri): `src-tauri/` starts the portal, tray icon; `src/` the window's page (React + shadcn/ui) |

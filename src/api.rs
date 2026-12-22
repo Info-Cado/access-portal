@@ -1141,15 +1141,20 @@ async fn set_alert_settings(State(state): State<AppState>, _: Admin, Json(input)
     Ok(Json(json!({ "alerts": value })))
 }
 
+/// Whether Remote Desktop on this computer accepts connections.
+pub(crate) async fn rdp_listening() -> bool {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::net::TcpStream::connect(("127.0.0.1", host::rdp_port())),
+    )
+    .await
+    .is_ok_and(|r| r.is_ok())
+}
+
 /// For the app's alerts: problems the portal can see from here.
 async fn health(State(state): State<AppState>, _: Admin) -> ApiResult {
     let (failures, last_failure) = state.health.recent_failures(10 * 60);
-    let listening = tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        tokio::net::TcpStream::connect("127.0.0.1:3389"),
-    )
-    .await
-    .is_ok_and(|r| r.is_ok());
+    let listening = rdp_listening().await;
     let alerts = settings::alerts(&state.pool).await;
     Ok(Json(json!({
         "alerts": { "topic": alerts.topic, "server": alerts.server() },
