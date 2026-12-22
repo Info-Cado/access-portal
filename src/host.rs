@@ -1100,10 +1100,6 @@ pub fn tune_remote_desktop() {
         let settings = [
             (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "AVCHardwareEncodePreferred", 1u32),
             (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "bEnumerateHWBeforeSW", 1),
-            // Lossless RemoteFX Adaptive Graphics (1 = Lossless on Windows 11):
-            // lets the graphics pipeline deliver exact Planar pixels with real
-            // StartFrame/EndFrame boundaries instead of lossy wavelets or strips.
-            (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "ImageQuality", 1),
             (r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations", "DWMFRAMEINTERVAL", 15),
             // New accounts would otherwise start with Windows' privacy-settings screen.
             (r"SOFTWARE\Policies\Microsoft\Windows\OOBE", "DisablePrivacyExperience", 1),
@@ -1121,6 +1117,134 @@ pub fn tune_remote_desktop() {
                 tracing::info!("remote desktop tuned: {name} = {value}");
             }
         }
+        sync_image_quality_policy();
+    }
+}
+
+const TS_POLICIES_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
+const PORTAL_STATE_KEY: &str = r"SOFTWARE\Access Portal";
+const IMAGE_QUALITY_VALUE: &str = "ImageQuality";
+const IMAGE_QUALITY_MANAGED: &str = "ImageQualityManaged";
+
+/// Decision for the machine-wide `ImageQuality` RemoteFX Adaptive Graphics policy.
+///
+/// Rule: never overwrite a value set by an administrator or Group Policy, and
+/// when `EGFX_LOSSLESS=off` only delete `ImageQuality` if Access Portal itself
+/// created it (tracked by `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageQualityAction {
+    /// Leave the registry untouched.
+    Keep,
+    /// Write `ImageQuality = 1` and record `ImageQualityManaged = 1`.
+    SetLosslessAndMark,
+    /// Remove `ImageQuality` and clear `ImageQualityManaged`.
+    DeleteLosslessAndUnmark,
+    /// Leave `ImageQuality` untouched, but remove a stale `ImageQualityManaged` marker.
+    ClearMarkerOnly,
+}
+
+fn decide_image_quality(
+    want_lossless: bool,
+    current: Option<u32>,
+    managed_by_portal: bool,
+) -> ImageQualityAction {
+    if want_lossless {
+        match current {
+            None => ImageQualityAction::SetLosslessAndMark,
+            Some(1) => ImageQualityAction::Keep,
+            Some(_) => {
+                if managed_by_portal {
+                    ImageQualityAction::ClearMarkerOnly
+                } else {
+                    ImageQualityAction::Keep
+                }
+            }
+        }
+    } else if managed_by_portal && current == Some(1) {
+        ImageQualityAction::DeleteLosslessAndUnmark
+    } else if managed_by_portal {
+        ImageQualityAction::ClearMarkerOnly
+    } else {
+        ImageQualityAction::Keep
+    }
+}
+
+/// Apply the `ImageQuality` policy rule at portal start.
+#[cfg(windows)]
+fn sync_image_quality_policy() {
+    use crate::win::{Key, HKEY_LOCAL_MACHINE};
+    let want_lossless = !matches!(
+        std::env::var("EGFX_LOSSLESS").as_deref(),
+        Ok("0" | "false" | "off" | "no")
+    );
+    let current = Key::open(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY, false)
+        .ok()
+        .flatten()
+        .and_then(|k| k.get_dword(IMAGE_QUALITY_VALUE));
+    let managed = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, false)
+        .ok()
+        .flatten()
+        .and_then(|k| k.get_dword(IMAGE_QUALITY_MANAGED))
+        == Some(1);
+
+    match decide_image_quality(want_lossless, current, managed) {
+        ImageQualityAction::Keep => {
+            if want_lossless {
+                if let Some(other) = current.filter(|&v| v != 1) {
+                    tracing::info!(
+                        "keeping existing administrator ImageQuality={other}; sessions will use the fallback tile path"
+                    );
+                }
+            }
+        }
+        ImageQualityAction::SetLosslessAndMark => {
+            match Key::create(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY)
+                .and_then(|k| k.set_dword(IMAGE_QUALITY_VALUE, 1))
+            {
+                Ok(()) => {
+                    let _ = Key::create(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY)
+                        .and_then(|k| k.set_dword(IMAGE_QUALITY_MANAGED, 1));
+                    tracing::info!("remote desktop tuned: ImageQuality = 1 (Lossless)");
+                }
+                Err(e) => {
+                    tracing::warn!("could not set ImageQuality (needs administrator rights): {e:#}");
+                }
+            }
+        }
+        ImageQualityAction::DeleteLosslessAndUnmark => {
+            let deleted = match Key::open(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY, true) {
+                Ok(Some(k)) => match k.delete_value(IMAGE_QUALITY_VALUE) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!("could not remove ImageQuality: {e:#}");
+                        false
+                    }
+                },
+                Ok(None) => true,
+                Err(e) => {
+                    tracing::warn!("could not open Terminal Services policy key to remove ImageQuality: {e:#}");
+                    false
+                }
+            };
+            if deleted {
+                if let Ok(Some(k)) = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, true) {
+                    let _ = k.delete_value(IMAGE_QUALITY_MANAGED);
+                }
+                tracing::info!("EGFX_LOSSLESS=off: removed portal-managed ImageQuality=1");
+            }
+        }
+        ImageQualityAction::ClearMarkerOnly => {
+            if let Ok(Some(k)) = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, true) {
+                let _ = k.delete_value(IMAGE_QUALITY_MANAGED);
+            }
+            if want_lossless {
+                if let Some(other) = current.filter(|&v| v != 1) {
+                    tracing::info!(
+                        "keeping existing administrator ImageQuality={other}; sessions will use the fallback tile path"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1131,14 +1255,10 @@ pub fn egfx_lossless_policy_enabled() -> bool {
     #[cfg(windows)]
     {
         use crate::win::{Key, HKEY_LOCAL_MACHINE};
-        Key::open(
-            HKEY_LOCAL_MACHINE,
-            r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
-            false,
-        )
-        .ok()
-        .flatten()
-        .and_then(|k| k.get_dword("ImageQuality"))
+        Key::open(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY, false)
+            .ok()
+            .flatten()
+            .and_then(|k| k.get_dword(IMAGE_QUALITY_VALUE))
             == Some(1)
     }
     #[cfg(not(windows))]
@@ -2716,5 +2836,31 @@ mod record_tests {
         // No complete record yet: an account it lacks cannot be told.
         assert!(shut_out(false, None, None));
         assert!(!shut_out(false, None, Some(false)));
+    }
+
+    #[test]
+    fn image_quality_policy_never_overwrites_admin_and_cleans_only_own_value() {
+        use super::{decide_image_quality, ImageQualityAction as A};
+        // Default (want lossless):
+        // - Absent -> set 1 and mark as portal-managed.
+        assert_eq!(decide_image_quality(true, None, false), A::SetLosslessAndMark);
+        assert_eq!(decide_image_quality(true, None, true), A::SetLosslessAndMark);
+        // - Already 1 -> keep as is (do not mark an admin-set 1 as portal-managed).
+        assert_eq!(decide_image_quality(true, Some(1), false), A::Keep);
+        assert_eq!(decide_image_quality(true, Some(1), true), A::Keep);
+        // - Admin/GPO set another value (2=High, 3=Medium, 4=Default) -> NEVER overwrite.
+        assert_eq!(decide_image_quality(true, Some(3), false), A::Keep);
+        assert_eq!(decide_image_quality(true, Some(2), true), A::ClearMarkerOnly);
+
+        // Switched off (EGFX_LOSSLESS=off):
+        // - Portal set it (managed + still 1) -> remove it and clear marker.
+        assert_eq!(decide_image_quality(false, Some(1), true), A::DeleteLosslessAndUnmark);
+        // - Admin set 1 (not managed) -> NEVER delete admin's value.
+        assert_eq!(decide_image_quality(false, Some(1), false), A::Keep);
+        // - Admin changed value to 3 after portal set 1 -> leave value, clear marker.
+        assert_eq!(decide_image_quality(false, Some(3), true), A::ClearMarkerOnly);
+        // - Already absent -> clear stale marker if present, else no-op.
+        assert_eq!(decide_image_quality(false, None, true), A::ClearMarkerOnly);
+        assert_eq!(decide_image_quality(false, None, false), A::Keep);
     }
 }

@@ -113,7 +113,6 @@ function PolicyValue($path, $name) { (Get-ItemProperty $path -ErrorAction Silent
 $wanted = @(
   @($policies, 'AVCHardwareEncodePreferred', 1),
   @($policies, 'bEnumerateHWBeforeSW', 1),
-  @($policies, 'ImageQuality', 1),
   @("$ts\WinStations", 'DWMFRAMEINTERVAL', 15),
   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'DisablePrivacyExperience', 1),
   @($policies, 'fDisableAudioCapture', 0),
@@ -773,6 +772,15 @@ function Fix-Now($id) {
       foreach ($w in $wanted) {
         if (-not (Test-Path $w[0])) { New-Item -Path $w[0] -Force | Out-Null }
         Set-ItemProperty $w[0] $w[1] $w[2] -Type DWord
+      }
+      # Only set ImageQuality=1 (Lossless) when absent; never overwrite an
+      # administrator's policy, and mark it so EGFX_LOSSLESS=off can remove it.
+      if ($null -eq (PolicyValue $policies 'ImageQuality')) {
+        if (-not (Test-Path $policies)) { New-Item -Path $policies -Force | Out-Null }
+        Set-ItemProperty $policies 'ImageQuality' 1 -Type DWord
+        $portalState = 'HKLM:\SOFTWARE\Access Portal'
+        if (-not (Test-Path $portalState)) { New-Item -Path $portalState -Force | Out-Null }
+        Set-ItemProperty $portalState 'ImageQualityManaged' 1 -Type DWord
       }
     }
   }
