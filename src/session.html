@@ -1193,20 +1193,29 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function wouldDouble(p) {
     return !!lastTap && performance.now() - lastTap.t < 550 && Math.hypot(p.x - lastTap.p.x, p.y - lastTap.p.y) < 6;
   }
-  // Starts the pending drag once it is safe to: not before a second finger has
-  // had time to land, and not where it would count as a double-click.
+  // Where a drag presses (the spot first touched) and where it is now. Just
+  // after a tap on that spot, the press moves 7 px along the drag, which is
+  // enough not to be a double-click and still the same thing on screen.
+  function dragEnds() {
+    var from = padMode ? g.start : at(g.x, g.y), to = padMode ? curPos() : at(g.lx, g.ly);
+    if (wouldDouble(from)) {
+      var dx = to.x - from.x, dy = to.y - from.y, len = Math.hypot(dx, dy);
+      if (len < 7) return null;
+      from = { x: Math.round(from.x + dx * 7 / len), y: Math.round(from.y + dy * 7 / len) };
+    }
+    return { from: from, to: to };
+  }
+  // Starts the pending drag; in Touch mode not before a second finger has had
+  // time to land.
   function startDrag() {
     if (!g || g.drag || !g.pending || g.max > 1) return;
-    if (performance.now() - g.t0 < 120 && Math.hypot(g.lx - g.x, g.ly - g.y) < 30) return;
-    if (padMode) {
-      if (wouldDouble(curPos())) return;
-      g.drag = true; keepPointer(); press(0, curPos());
-    } else {
-      var p = at(g.x, g.y);
-      if (wouldDouble(p)) { p = at(g.lx, g.ly); if (wouldDouble(p)) return; }
-      g.drag = true; cur = { x: p.x, y: p.y }; press(0, p);
-      queueMove(touchPoint(g.lx, g.ly));
-    }
+    if (!padMode && performance.now() - g.t0 < 120 && Math.hypot(g.lx - g.x, g.ly - g.y) < 30) return;
+    var d = dragEnds();
+    if (!d) return;
+    g.drag = true;
+    if (!padMode) cur = { x: d.to.x, y: d.to.y };
+    press(0, d.from);
+    queueMove(d.to);
   }
   function buzz() { if (navigator.vibrate) navigator.vibrate(12); }
 
@@ -1244,7 +1253,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     restFab();
     var ts = fingers(e), t = ts[0], now = performance.now();
     if (!g) {
-      g = { id: t.identifier, t0: now, x: t.clientX, y: t.clientY, lx: t.clientX, ly: t.clientY, max: 1, moved: false, inside: inPicture(t.clientX, t.clientY) };
+      g = { id: t.identifier, start: curPos(), t0: now, x: t.clientX, y: t.clientY, lx: t.clientX, ly: t.clientY, max: 1, moved: false, inside: inPicture(t.clientX, t.clientY) };
       // Mouse mode, a tap just before: sliding now drags.
       g.armed = padMode && !!lastTap && now - lastTap.t < 320;
       if (!g.armed && (padMode || g.inside)) holdTimer = setTimeout(function () {
@@ -1349,8 +1358,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     }
     if (done.pending && done.moved) {
       // A flick that ended before the drag started: still a short drag.
-      var from = padMode ? curPos() : at(done.x, done.y);
-      if (!wouldDouble(from)) { clickDrag(from, padMode ? curPos() : touchPoint(done.lx, done.ly)); return; }
+      g = done; var d = dragEnds(); g = null;
+      if (d) { press(0, d.from); release(0, d.to); return; }
     }
     if (done.moved) return;
     if (padMode) { clickPointer(0); lastTap = { t: now, p: curPos() }; return; }
@@ -1362,7 +1371,6 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     lastTap = { t: now, p: p };
     if (!again) { lastTap.x = done.x; lastTap.y = done.y; }
   }
-  function clickDrag(from, to) { press(0, from); release(0, to); }
   document.addEventListener("touchend", touchDone, { passive: false });
   document.addEventListener("touchcancel", touchDone, { passive: false });
   document.addEventListener("visibilitychange", function () {

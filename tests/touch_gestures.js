@@ -113,7 +113,9 @@
       P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 220, 450); P.up(1); await sleep(100);
       var p = P.presses();
       ok(p.length === 2, "expected 2 presses, got " + p.length);
-      ok(Math.abs(p[1].x - p[0].x) > 2 || Math.abs(p[1].y - p[0].y) > 2, "second press on the same pixel");
+      var gap = Math.hypot(p[1].x - p[0].x, p[1].y - p[0].y);
+      ok(gap >= 6, "second press on the same pixel");
+      ok(gap <= 9, "the drag started " + Math.round(gap) + " px from the spot touched");
     });
     test("3 " + mode + " mode: a double-tap is still a double-click", async function () {
       var P = await open({ prefs: prefs });
@@ -121,6 +123,14 @@
       var p = P.presses();
       ok(p.length === 2 && p[0].x === p[1].x && p[0].y === p[1].y, "presses " + JSON.stringify(p));
     });
+  });
+
+  test("3 Touch mode: a drag presses where the finger started", async function () {
+    var P = await open({ prefs: { fit: "0", mouse: "0" } });
+    var want = P.toSession(150, 400); P.clear();
+    P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 230, 470); P.up(1); await sleep(100);
+    var p = P.presses()[0];
+    ok(p && Math.hypot(p.x - want.x, p.y - want.y) < 4, "pressed at " + JSON.stringify(p));
   });
 
   test("4 Touch mode: two-finger scroll goes to what is under the fingers", async function () {
