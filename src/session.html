@@ -729,7 +729,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     } else if (m.t === "vstop") {
       vstop(m.b);
     } else if (m.t === "print") {
-      printed(m.name, m.size);
+      printed(m);
     } else if (m.t === "mic") {
       if (m.on) micStart(m.rate, m.ch); else micStop();
     } else if (m.t === "cam") {
@@ -1885,37 +1885,111 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   document.addEventListener("webkitfullscreenchange", onFullscreen);
 
   // ---- printing: the session's "Portal printer" saves jobs as PDFs in the shared folder ----
-  // With "Printing" on (the default), the job opens straight in this browser's
-  // print dialog, to print on this computer's printer.
-  function printPdf(url) {
-    var f = document.createElement("iframe");
-    f.style.cssText = "position:fixed;left:-20px;top:-20px;width:10px;height:10px;opacity:0;border:0";
-    f.src = url;
-    f.addEventListener("load", function () {
-      // The PDF viewer needs a moment after loading before it can print.
-      setTimeout(function () {
-        try { f.contentWindow.focus(); f.contentWindow.print(); }
-        catch (e) { window.open(url, "_blank", "noopener"); }
-      }, 700);
-      setTimeout(function () { f.remove(); }, 10 * 60 * 1000);
-    });
-    document.body.appendChild(f);
-    window.__printed = (window.__printed || 0) + 1;   // for tests
-  }
-  function printed(name, bytes) {
-    var url = "/files/dl/" + encodeURIComponent(name);
-    var pdf = /\.pdf$/i.test(name);
-    if (autoPrint && pdf) printPdf(url + "?inline=1");
-    toast.innerHTML = "";
-    var title = document.createElement("div"); title.textContent = (autoPrint && pdf ? "Printing: " : "Printed: ") + name + " (" + size(bytes) + ")";
-    var acts = document.createElement("div"); acts.className = "acts";
-    var open = document.createElement("a"); open.href = url + "?inline=1"; open.target = "_blank"; open.rel = "noopener"; open.textContent = /\.pdf$/i.test(name) ? "Open to print" : "Open";
-    var dl = document.createElement("a"); dl.href = url; dl.className = "sec"; dl.setAttribute("download", name); dl.textContent = "Download";
-    acts.appendChild(open); acts.appendChild(dl);
-    toast.appendChild(title); toast.appendChild(acts);
-    toast.classList.remove("hidden");
-    clearTimeout(toastTimer); toastTimer = setTimeout(function () { toast.classList.add("hidden"); }, 20000);
+  // Jobs wait in a line and are handled one at a time. A job is fetched whole,
+  // then either its print window opens by itself (desktop Chrome, Edge,
+  // Firefox) or a Print button waits for a click: phones and Safari refuse to
+  // print, or print the wrong thing, without one.
+  var userAgent = navigator.userAgent;
+  var isIOS = /iPhone|iPad|iPod/.test(userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  var canAutoPrint = !isIOS && !/Android/.test(userAgent) && navigator.pdfViewerEnabled !== false &&
+    !(/Safari/.test(userAgent) && !/Chrome|Chromium/.test(userAgent));
+  var printQueue = [], printJob = null, printFrame = null, printDialogAt = 0;
+  var printCard = document.createElement("div");
+  printCard.id = "prints"; printCard.className = "hidden";
+  printCard.setAttribute("role", "status");
+  var printStyle = document.createElement("style");
+  printStyle.textContent = "#prints{position:fixed;left:50%;bottom:76px;transform:translateX(-50%);z-index:26;display:flex;align-items:center;gap:8px;box-sizing:border-box;max-width:calc(100vw - 16px);background:#171c2e;border:1px solid #2a3149;border-radius:10px;padding:8px 8px 8px 14px;font-size:.9rem}" +
+    "#prints.hidden{display:none}#prints span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}" +
+    "#prints button{flex:0 0 auto;min-height:44px;min-width:44px;border:0;border-radius:8px;background:#2453d6;color:#fff;font-size:.95rem;padding:0 16px;cursor:pointer}" +
+    "#prints button.sec{background:#2a3149}";
+  document.head.appendChild(printStyle);
+  document.body.appendChild(printCard);
+
+  function printed(m) {
+    printQueue.push(m.error ? { error: m.error } : { name: m.name, size: m.size, url: "/files/dl/" + encodeURIComponent(m.name) + "?inline=1" });
+    nextPrint();
     if (!panel.classList.contains("hidden")) refresh();
+  }
+  function nextPrint() {
+    // A background tab may not open a print window: wait until it is looked at.
+    if (printJob || !printQueue.length || document.hidden) { showPrint(); return; }
+    printJob = printQueue.shift();
+    if (!printJob.error) loadPrint(printJob); else showPrint();
+  }
+  function loadPrint(job) {
+    job.error = ""; job.blob = null; showPrint();
+    fetch(job.url, { credentials: "same-origin" }).then(function (r) {
+      if (!r.ok) throw new Error(r.status);
+      return r.blob();
+    }).then(function (blob) {
+      if (printJob !== job) return;
+      if (blob.size !== job.size) throw new Error("short");
+      job.blob = new Blob([blob], { type: "application/pdf" });
+      if (autoPrint && canAutoPrint) openPrintWindow(job); else showPrint();
+    }).catch(function () {
+      if (printJob !== job) return;
+      job.error = "Couldn’t load the document"; showPrint();
+    });
+  }
+  // The frame is ready when its load event says the whole document is in; the
+  // bytes are already here, so nothing is left to wait for.
+  function openPrintWindow(job) {
+    if (printFrame) { URL.revokeObjectURL(printFrame.src); printFrame.remove(); }
+    var f = printFrame = document.createElement("iframe");
+    f.style.cssText = "position:fixed;left:-20px;top:-20px;width:10px;height:10px;opacity:0;border:0";
+    f.setAttribute("aria-hidden", "true"); f.tabIndex = -1;
+    f.onload = function () {
+      if (f !== printFrame) return;
+      // keys held while the print window opens would stay down on the host
+      send({ t: "rel" }); synced = false; held = 0;
+      try {
+        f.contentWindow.focus(); f.contentWindow.print();
+        printDialogAt = performance.now(); job.shown = true;
+        window.__printed = (window.__printed || 0) + 1;   // for tests
+      } catch (e) { job.blocked = true; }
+      showPrint();
+    };
+    f.src = URL.createObjectURL(job.blob);
+    document.body.appendChild(f);
+    showPrint();
+  }
+  // The print window covers the page, so the first click or key that reaches the
+  // page again means it has closed.
+  function printWindowClosed(e) {
+    if (!printDialogAt || performance.now() - printDialogAt < 1000 || printCard.contains(e.target)) return;
+    printDialogAt = 0;
+    if (document.activeElement === printFrame) canvas.focus();
+    donePrint();
+  }
+  ["pointerdown", "pointermove", "keydown"].forEach(function (t) { window.addEventListener(t, printWindowClosed, true); });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) nextPrint(); });
+  function donePrint() { printJob = null; printDialogAt = 0; nextPrint(); }
+  function pressPrint() {
+    var job = printJob;
+    if (job.error) { if (job.url) loadPrint(job); else donePrint(); return; }
+    if (canAutoPrint && !job.blocked) { openPrintWindow(job); return; }
+    // iPhone and iPad: the share sheet has Print in it.
+    if (isIOS && window.File && navigator.canShare) {
+      var file = new File([job.blob], job.name, { type: "application/pdf" });
+      if (navigator.canShare({ files: [file] })) { navigator.share({ files: [file] }).then(donePrint).catch(function () {}); return; }
+    }
+    window.open(job.url, "_blank", "noopener");
+    donePrint();
+  }
+  function showPrint() {
+    var job = printJob;
+    printCard.innerHTML = "";
+    printCard.classList.toggle("hidden", !job);
+    if (!job) return;
+    var text = document.createElement("span");
+    text.textContent = (job.error || (job.blob ? job.name : "Preparing…")) + (printQueue.length ? " · " + printQueue.length + " more" : "");
+    printCard.appendChild(text);
+    function button(label, cls, act) {
+      var b = document.createElement("button"); b.type = "button"; b.textContent = label; b.className = cls;
+      b.onclick = act; printCard.appendChild(b); return b;
+    }
+    if (job.error ? job.url : job.blob) button(job.error ? "Retry" : "Print", "", pressPrint);
+    button("✕", "sec", donePrint).setAttribute("aria-label", "Close");
   }
 
   // ---- preferences kept in this browser ----
@@ -1925,7 +1999,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function setPref(name, on) { try { localStorage.setItem("portal." + name, on ? "1" : "0"); } catch (e) {} }
   function showPrefs() {
     $("soundState").textContent = soundOn ? "On · click to mute" : "Off · click to turn on";
-    $("printState").textContent = autoPrint ? "Opens the print dialog right away" : "Shows a notice; you open the job yourself";
+    $("printState").textContent = autoPrint && canAutoPrint ? "Print window opens by itself" : "Shows a Print button";
     $("fitState").textContent = fitWindow ? "On · the session is the size of this window" : "Off · the session is scaled to fit";
     $("micState").textContent = micAllowed ? "Used when an app in the session asks" : "Off";
     $("camState").textContent = camAllowed ? "Used when an app in the session asks" : "Off";
