@@ -649,7 +649,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         },
         error: function () { vstop(b); }      // decode failed; the next crisp tile repaints
       });
-      d.dec.configure({ codec: VCODEC, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
+      d.dec.configure({ codec: VCODEC, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
     } catch (e) { d.dec = null; }
     decoders[b] = d;
   }
