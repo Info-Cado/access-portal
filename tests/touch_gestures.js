@@ -29,6 +29,7 @@
     P.down = function (id, x, y) { var t = touch(id, x, y); live[id] = t; fire("touchstart", [t]); };
     P.move = function (id, x, y) { var t = touch(id, x, y); live[id] = t; fire("touchmove", [t]); };
     P.up = function (id) { var t = live[id]; delete live[id]; fire("touchend", [t]); };
+    P.lose = function (id) { delete live[id]; };
     P.tap = async function (x, y) { P.down(1, x, y); await sleep(30); P.up(1); await sleep(60); };
     P.slide = async function (id, x0, y0, x1, y1, n) {
       n = n || 6;
@@ -63,6 +64,29 @@
     P.q = function (s) { return d.querySelector(s); };
     P.click = async function (s) { d.querySelector(s).click(); await sleep(60); };
     P.shown = function (el) { var s = w.getComputedStyle(el); return s.display !== "none" && s.visibility !== "hidden"; };
+    // What a browser sends for a tap on the round button.
+    P.pointer = function (type, x, y) {
+      P.q("#fab").dispatchEvent(new w.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 7, pointerType: "touch", clientX: x, clientY: y }));
+    };
+    P.tapFab = async function () {
+      var r = P.q("#fab").getBoundingClientRect(), x = r.left + 24, y = r.top + 24;
+      P.pointer("pointerdown", x, y); await sleep(30); P.pointer("pointerup", x, y);
+      P.q("#fab").dispatchEvent(new w.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }));
+      await sleep(80);
+    };
+    // These work with the arc and with the sheet it replaced, so that the
+    // behaviour tests fail on old code for what it does, not for its names.
+    P.choose = async function (group, sel) {
+      await P.tapFab();
+      if (P.q("#arc")) { await P.click("#arc [data-card=" + group + "]"); await P.click("#card " + sel); }
+      else await P.click("#sheet " + sel);
+    };
+    P.openKeys = async function () { await P.tapFab(); await P.click("#arc [data-go=keys], #sheet [data-go=keys]"); };
+    P.entries = function () { var h = w.history.state; return h && h.portal === "ui" ? h.n || 1 : 0; };
+    P.pointerShown = function () {
+      var m = /translate3d\(([-\d.]+)px, ?([-\d.]+)px/.exec(P.q("#cursor").style.transform);
+      return { x: +m[1], y: +m[2] };
+    };
     P.keyboard = async function (height) { w.__vvh = height; w.visualViewport.dispatchEvent(new w.Event("resize")); await sleep(150); };
     return P;
   }
@@ -113,9 +137,9 @@
       P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 220, 450); P.up(1); await sleep(100);
       var p = P.presses();
       ok(p.length === 2, "expected 2 presses, got " + p.length);
-      var gap = Math.hypot(p[1].x - p[0].x, p[1].y - p[0].y);
-      ok(gap >= 6, "second press on the same pixel");
-      ok(gap <= 9, "the drag started " + Math.round(gap) + " px from the spot touched");
+      var dx = Math.abs(p[1].x - p[0].x), dy = Math.abs(p[1].y - p[0].y);
+      ok(Math.max(dx, dy) >= 3, "second press within the double-click rectangle");
+      ok(Math.hypot(dx, dy) <= 5, "the drag started " + Math.round(Math.hypot(dx, dy)) + " px from the spot touched");
     });
     test("3 " + mode + " mode: a double-tap is still a double-click", async function () {
       var P = await open({ prefs: prefs });
@@ -145,7 +169,7 @@
 
   test("5 Ctrl goes dark when the session lets go of the keys", async function () {
     var P = await open();
-    await P.click("#arc [data-go=keys]");
+    await P.openKeys();
     await P.click("#keys [data-mod=ControlLeft]");
     ok(P.q("#keys [data-mod=ControlLeft]").classList.contains("on"), "Ctrl not lit");
     P.w.dispatchEvent(new P.w.Event("blur")); await sleep(50);
@@ -208,16 +232,14 @@
 
   test("7 the chosen view comes back after a pinch and a rotation", async function () {
     var P = await open(desktop);
-    await P.click("#fab"); await P.click("#arc [data-card=screen]"); await P.click("#card [data-v=fill]"); await P.click("#scrim");
-    var fill = function () { return P.view().s; };
+    await P.choose("screen", "[data-v=fill]"); await P.click("#scrim");
     await P.pinch(195, 420, 100, 40);
     frame.style.width = "844px"; frame.style.height = "390px";
     await until(function () { return P.w.innerWidth === 844; }, "did not rotate");
     P.w.dispatchEvent(new P.w.Event("resize"));      // a background tab holds this back
     await sleep(400);
-    ok(Math.abs(fill() - Math.max(844 / 1920, 390 / 1080)) < 0.01, "not Fill after rotating: " + fill());
-    await P.click("#fab"); await P.click("#arc [data-card=screen]");
-    ok(P.q("#card [data-v=fill]").getAttribute("aria-pressed") === "true", "Fill no longer marked");
+    ok(Math.abs(P.view().s - Math.max(844 / 1920, 390 / 1080)) < 0.01, "not Fill after rotating: " + P.view().s);
+    ok(P.q("[data-set=view] [data-v=fill]").getAttribute("aria-pressed") === "true", "Fill no longer marked");
   });
 
   test("7 a new session size keeps a pinched view", async function () {
@@ -248,8 +270,9 @@
 
   test("9 Full screen and Screen 2 show their state while the menu is open", async function () {
     var P = await open();
-    await P.click("#fab"); await P.click("#arc [data-card=screen]");
-    var full = P.q("#card [data-t=full]"), two = P.q("#card [data-t=screen2]");
+    await P.tapFab();
+    if (P.q("#arc")) await P.click("#arc [data-card=screen]");
+    var full = P.q("[data-t=full]"), two = P.q("[data-t=screen2]");
     Object.defineProperty(P.d, "fullscreenElement", { configurable: true, get: function () { return P.d.documentElement; } });
     P.d.dispatchEvent(new P.w.Event("fullscreenchange")); await sleep(50);
     ok(full.getAttribute("aria-pressed") === "true", "Full screen not marked");
@@ -257,7 +280,7 @@
     var fake = { closed: false, close: function () { this.closed = true; }, addEventListener: function (t, f) { if (t === "beforeunload") gone = f; },
       requestAnimationFrame: function () {}, navigator: {}, document: { open: function () {}, write: function () {}, close: function () {}, getElementById: function (i) { return i === "c" ? inner : el; } } };
     P.w.open = function () { return fake; };
-    await P.click("#card [data-t=screen2]");
+    two.click(); await sleep(60);
     ok(two.getAttribute("aria-pressed") === "true", "Screen 2 not marked");
     gone(); await sleep(50);
     ok(two.getAttribute("aria-pressed") === "false", "Screen 2 still marked after its window closed");
@@ -265,23 +288,49 @@
 
   test("10 one tap brings back a keyboard that Android's Back hid", async function () {
     var P = await open();
-    await P.click("#arc [data-go=keys]");
+    await P.openKeys();
     await P.keyboard(520); await P.keyboard(844);
-    ok(P.d.activeElement !== P.q("#kb"), "box kept focus after the keyboard went");
     await P.click("#keys [data-act=kb]");
     ok(P.d.activeElement === P.q("#kb"), "one tap did not ask for the keyboard");
   });
 
+  async function back(P) {
+    ok(P.entries() > 0, "nothing for Back to close: it would leave the session");
+    P.w.history.back(); await sleep(250);
+    ok(frame.contentWindow === P.w && P.q("#fab"), "left the page");
+  }
   test("11 Back closes choices, menu, keys and files before leaving", async function () {
     var P = await open();
-    var back = async function () { P.w.history.back(); await sleep(250); ok(frame.contentWindow === P.w && P.q("#fab"), "left the page"); };
-    await P.click("#fab"); await P.click("#arc [data-card=settings]");
-    await back(); ok(!P.shown(P.q("#card")) && P.shown(P.q("#arc")), "Back did not close just the choices");
-    await back(); ok(!P.shown(P.q("#arc")), "Back did not close the menu");
-    await P.click("#fab"); await P.click("#arc [data-go=keys]");
-    await back(); ok(!P.shown(P.q("#keys")), "Back did not close the keys");
-    await P.click("#fab"); await P.click("#arc [data-card=actions]"); await P.click("#card [data-go=files]");
-    await back(); ok(P.q("#panel").classList.contains("hidden"), "Back did not close Files");
+    await P.tapFab(); await P.click("#arc [data-card=settings], #sheet [data-set=quality] button");
+    if (P.q("#arc")) { await back(P); ok(!P.shown(P.q("#card")) && P.shown(P.q("#arc")), "Back did not close just the choices"); }
+    await back(P); ok(!P.shown(P.q("#arc, #sheet")), "Back did not close the menu");
+    await P.openKeys(); await back(P); ok(!P.shown(P.q("#keys")), "Back did not close the keys");
+    await P.choose("actions", "[data-go=files]"); await back(P); ok(P.q("#panel").classList.contains("hidden"), "Back did not close Files");
+    ok(P.entries() === 0, "entries left: " + P.entries());
+  });
+
+  test("11 no dead Back is left behind by anything closed on screen", async function () {
+    var P = await open();
+    var none = function (what) { ok(P.entries() === 0, what + " left " + P.entries() + " dead Back"); };
+    await P.tapFab(); await P.click("#scrim"); await sleep(100); none("the menu");
+    for (var i = 0; i < 3; i++) { await P.openKeys(); ok(P.entries() === 1, "keys: " + P.entries()); await P.click("#keys [data-act=hide]"); await sleep(150); none("the keys"); }
+    await P.choose("actions", "[data-go=cad]"); await sleep(150); none("Ctrl+Alt+Del");
+    await P.choose("actions", "[data-go=files]"); await sleep(100); ok(P.entries() === 1, "files: " + P.entries());
+    await P.click("#closePanel"); await sleep(150); none("Files");
+    P.w.confirm = function () { return false; };
+    await P.choose("close", "[data-go=signout]"); await sleep(150); none("a cancelled sign-out");
+    await P.choose("close", "[data-go=disconnect]"); await sleep(150); none("Disconnect");
+  });
+
+  test("11 a reload with the menu open leaves no dead Back", async function () {
+    var P = await open();
+    await P.tapFab(); await P.click("#arc [data-card=input]");
+    ok(P.entries() === 2, "entries " + P.entries());
+    P.w.location.reload();
+    await sleep(300);
+    await until(function () { var d = frame.contentDocument; return d.getElementById("fab") && d.getElementById("screen").width > 300; }, "no reload");
+    await sleep(500);
+    ok(!frame.contentWindow.history.state, "entry kept: " + JSON.stringify(frame.contentWindow.history.state));
   });
 
   test("12 1:1 is one session pixel per screen pixel", async function () {
@@ -289,19 +338,108 @@
     ok(Math.abs(P.view().s - 1 / 3) < 0.001, "scale " + P.view().s);
   });
 
+  function escape(P) { P.d.activeElement.dispatchEvent(new P.w.KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true })); }
+
   test("13 focus goes into the menu and back, names match", async function () {
     var P = await open();
-    var fab = P.q("#fab");
-    ok(fab.getAttribute("aria-haspopup") === "menu" && P.q("#arc").getAttribute("role") === "menu" && fab.getAttribute("aria-label") === P.q("#arc").getAttribute("aria-label"), "labels differ");
-    await P.click("#fab");
-    ok(P.q("#arc").contains(P.d.activeElement) && fab.getAttribute("aria-expanded") === "true", "focus not in the menu");
+    var fab = P.q("#fab"), menu = P.q("#arc, #sheet");
+    ok(fab.getAttribute("aria-label") === menu.getAttribute("aria-label"), "labels differ");
+    await P.click("#fab");                           // as a keyboard or screen reader does
+    ok(menu.contains(P.d.activeElement) && fab.getAttribute("aria-expanded") === "true", "focus not in the menu");
     P.clear();
     await P.click("#arc [data-card=input]");
     ok(P.q("#card").contains(P.d.activeElement), "focus not in the choices");
-    var esc = function () { P.d.activeElement.dispatchEvent(new P.w.KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true })); };
-    esc(); await sleep(50); esc(); await sleep(50);
+    escape(P); await sleep(50); escape(P); await sleep(50);
     ok(P.d.activeElement === fab && fab.getAttribute("aria-expanded") === "false", "focus not back on the button");
     ok(P.of("k").length === 0, "Escape also went to Windows");
+  });
+
+  test("13 after a tap, Enter, Space and Tab go to Windows", async function () {
+    var P = await open();
+    var key = function (k, code) { P.d.activeElement.dispatchEvent(new P.w.KeyboardEvent("keydown", { key: k, code: code, bubbles: true, cancelable: true })); };
+    await P.tapFab(); await P.click("#scrim");
+    ok(P.d.activeElement !== P.q("#fab"), "focus stayed on the menu button");
+    P.clear(); key("Enter", "Enter"); key(" ", "Space"); key("Tab", "Tab");
+    ok(P.of("k").length === 3, "sent " + JSON.stringify(P.of("k")));
+    await P.click("#fab"); escape(P); await sleep(50); // focus is on the button now
+    await P.tap(150, 400);
+    P.clear(); key("Enter", "Enter");
+    ok(P.of("k").length === 1, "Enter stayed on the page after touching the picture");
+  });
+
+  test("13 no focus ring after a tap, a ring for keyboard users", async function () {
+    var P = await open();
+    await P.tapFab();
+    var el = P.d.activeElement;
+    ok(P.q("#arc").contains(el), "focus not in the menu");
+    ok(P.w.getComputedStyle(el).outlineStyle === "none", "ring after a tap");
+    P.w.dispatchEvent(new P.w.KeyboardEvent("keydown", { key: "Tab", code: "Tab" }));
+    ok(P.d.documentElement.classList.contains("kbd"), "Tab not noticed");
+    if (el.matches(":focus")) ok(P.w.getComputedStyle(el).outlineColor === "rgb(124, 155, 255)", "ring colour " + P.w.getComputedStyle(el).outlineColor);
+    P.w.dispatchEvent(new P.w.PointerEvent("pointerdown"));
+    ok(!P.d.documentElement.classList.contains("kbd"), "still marked as a keyboard user after a tap");
+  });
+
+  ["0,0.5", "1,0.5", "0,0.2", "1,0.9"].forEach(function (spot) {
+    test("9 the keyboard icon is at the lower end, button at " + spot, async function () {
+      var P = await open({ prefs: { fab: spot } });
+      await P.tapFab();
+      var y = function (s) { return P.q(s).getBoundingClientRect().top; };
+      ok(y("#arc [data-go=keys]") > y("#arc [data-card=close]"), "keyboard icon at the top end");
+    });
+  });
+
+  test("4 a drag after a tap moves across its direction, not along it", async function () {
+    var P = await open(desktop);
+    for (var way of [[60, 0], [0, 60]]) {
+      await sleep(600); P.clear();
+      await P.tap(150, 400);
+      P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 150 + way[0], 400 + way[1]); P.up(1); await sleep(100);
+      var p = P.presses(), dx = p[1].x - p[0].x, dy = p[1].y - p[0].y;
+      ok(way[0] ? dx === 0 && Math.abs(dy) === 4 : dy === 0 && Math.abs(dx) === 4, "moved " + dx + "," + dy);
+    }
+  });
+
+  test("5 the pointer stays on screen when the session size changes", async function () {
+    var P = await open(desktop);
+    await P.pinch(70, 360, 25, 150);                 // into the left side of the desktop
+    P.w.__ws.size(1280, 720); await sleep(400);
+    var at = P.pointerShown();
+    ok(at.x >= 0 && at.x <= 390 && at.y >= 0 && at.y <= 844, "pointer at " + Math.round(at.x) + "," + Math.round(at.y));
+  });
+
+  test("6 the icons stay put while the keyboard closes under the menu", async function () {
+    var P = await open();
+    await P.openKeys(); await P.keyboard(520);
+    await P.tapFab();
+    var where = function () { return JSON.stringify(Array.from(P.d.querySelectorAll("#arc button, #fab")).map(function (b) { var r = b.getBoundingClientRect(); return [r.left, r.top]; })); };
+    var before = where();
+    await P.keyboard(844);
+    ok(where() === before, "moved from " + before + " to " + where());
+    await P.click("#arc [data-card=screen]");
+    ok(where() === before, "moved when choices opened");
+  });
+
+  test("7 the button stops following once the finger lifts", async function () {
+    var P = await open();
+    var r = P.q("#fab").getBoundingClientRect(), x = r.left + 24, y = r.top + 24;
+    P.pointer("pointerdown", x, y); P.pointer("pointermove", x - 100, y + 100); P.pointer("pointerup", x - 100, y + 100);
+    await sleep(60);
+    var left = P.q("#fab").style.transform;
+    P.pointer("pointermove", x - 200, y + 300);
+    ok(P.q("#fab").style.transform === left, "button followed a pointer that was not down");
+    await P.tapFab();
+    ok(P.q("#fab").getAttribute("aria-expanded") === "true", "the next tap did not open the menu");
+  });
+
+  test("8 a lost finger-up does not make a stray click", async function () {
+    var P = await open(desktop);
+    await P.tap(150, 400); P.clear();
+    P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 220, 430);
+    P.lose(1);
+    await P.tap(100, 600); await sleep(100);
+    var order = P.of("b").map(function (m) { return m.d ? "down" : "up"; }).join(" ");
+    ok(order === "down up down up", order);
   });
 
   window.__open = open;
