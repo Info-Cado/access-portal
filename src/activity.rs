@@ -49,6 +49,22 @@ pub async fn log(pool: &SqlitePool, user_id: Option<i64>, username: &str, kind: 
     }
 }
 
+/// [`crate::host::prepare_sign_in`], with what it did written down. `false`:
+/// the account must not be signed in (that is written down too).
+pub async fn prepare_sign_in(pool: &SqlitePool, user_id: Option<i64>, username: &str, account: &str, address: &str) -> bool {
+    let (done, ready) = match crate::host::prepare_sign_in(account).await {
+        Ok(done) => (done, true),
+        Err(e) => {
+            tracing::warn!("preparing the sign-in of {account}: {e:#}");
+            (vec![format!("The restriction of {account} could not be secured, so it was not signed in. {e:#}")], false)
+        }
+    };
+    for detail in done {
+        log(pool, user_id, username, "restriction", &detail, address).await;
+    }
+    ready
+}
+
 /// An administrator's action on a user (or on the portal, without one).
 pub async fn admin(pool: &SqlitePool, user: Option<&crate::models::User>, detail: &str) {
     log(pool, user.map(|u| u.id), user.map(|u| u.username.as_str()).unwrap_or(""), "admin", detail, "this computer").await;

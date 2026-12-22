@@ -578,7 +578,7 @@ async fn rdp_socket(
         Ok(target) => target,
         Err(status) => return Ok(status.into_response()),
     };
-    if !program_can_start(&state, &user, &headers).await {
+    if !program_can_start(&state, &user, &headers).await || !account_is_ready(&state, &user, &headers).await {
         return Ok(upgrade.on_upgrade(move |mut socket| async move {
             use axum::extract::ws::Message;
             let why = "Your program can't be opened right now. Tell your administrator.";
@@ -597,6 +597,38 @@ async fn rdp_socket(
         let listed = presence.enter(connection.clone());
         run_logged(target, listed, connection, health, Box::new(transport::WsTransport(socket))).await;
     }))
+}
+
+/// Whether the user's Windows account may be signed in: what it could have left
+/// behind to get out of its restriction is taken away first.
+async fn account_is_ready(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
+    let address = client_address(headers);
+    crate::activity::prepare_sign_in(&state.pool, Some(user.id), &user.username, &user.win_username, &address).await
+}
+
+/// Watch the sign-in: a restricted account for which Windows made a session
+/// that is not restricted (a temporary profile) is signed out again.
+async fn watch_sign_in(account: String, actor: Option<Actor>) {
+    for _ in 0..60 {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let (restricted, note) = host::signed_in_restricted(&account).await;
+        if let (Some(a), Some(note)) = (&actor, &note) {
+            a.log("restriction", note).await;
+        }
+        if restricted == Some(false) {
+            let name = account.clone();
+            let out = tokio::task::spawn_blocking(move || host::end_at_once_blocking(&name)).await.unwrap_or(0);
+            tracing::warn!("signed {account} out: Windows did not give it its restricted settings ({out} session(s))");
+            if let Some(a) = &actor {
+                a.log(
+                    "restriction",
+                    &format!("Signed {account} out of Windows: the sign-in did not have the account's restricted settings"),
+                )
+                .await;
+            }
+            return;
+        }
+    }
 }
 
 /// Whether the user's Windows account can open its program. A refusal is noted
@@ -662,6 +694,7 @@ async fn run_logged(
         a.log("session_start", &format!("Opened {} on {} ({})", connection.app, connection.device, connection.link)).await;
     }
     let started = db::now();
+    tokio::spawn(watch_sign_in(target.username.clone(), actor.clone()));
     let (reason, failure) = rdp::run(target, io).await;
     if let Some(why) = &failure {
         health.session_failed(why);
@@ -711,7 +744,7 @@ async fn rtc_offer(
         Ok(target) => target,
         Err(status) => return Ok(status.into_response()),
     };
-    if !program_can_start(&state, &user, &headers).await {
+    if !program_can_start(&state, &user, &headers).await || !account_is_ready(&state, &user, &headers).await {
         // The page falls back to the WebSocket, which says why.
         return Ok(StatusCode::FORBIDDEN.into_response());
     }

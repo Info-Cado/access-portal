@@ -147,8 +147,18 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         .context("updating the database")?;
 
     // Restricted accounts of an earlier version move to the current launcher.
-    let accounts = db::list_users(&pool).await?.into_iter().map(|u| u.win_username).collect();
-    tokio::spawn(host::update_launcher(accounts));
+    let users = db::list_users(&pool).await?;
+    let accounts = users.iter().map(|u| u.win_username.clone()).collect();
+    let activity_log = pool.clone();
+    tokio::spawn(async move {
+        for (name, why) in host::update_launcher(accounts).await {
+            let detail = format!("Could not protect the restriction of {name}; it works as before. {why}");
+            activity::log(&activity_log, None, &name, "restriction", &detail, "this computer").await;
+        }
+        for user in users {
+            activity::prepare_sign_in(&activity_log, Some(user.id), &user.username, &user.win_username, "this computer").await;
+        }
+    });
 
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);

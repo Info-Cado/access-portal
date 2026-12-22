@@ -2,8 +2,10 @@
 //! program the portal chose for the account, closes it safely when the portal
 //! asks, and signs the session out when the program has closed.
 //!
-//! What to start is in the account's HKCU\Software\AccessPortal (Program, Args,
-//! WorkDir, Profile). Built by ../build.rs into the portal, which puts it in
+//! What to start is in the account's HKCU\Software\Policies\AccessPortal
+//! (Program, Args, WorkDir, Profile), which the account can read but not change;
+//! accounts set up by an earlier portal have it in HKCU\Software\AccessPortal.
+//! Built by ../build.rs into the portal, which puts it in
 //! %ProgramFiles%\AccessPortal\Shell (users may run it, only administrators may
 //! change it). Standard library only: the few Windows calls are declared here.
 //!
@@ -59,17 +61,33 @@ fn wide(s: &str) -> Vec<u16> {
 
 const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
 
+const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
+const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
+
+/// Whether the settings are the portal's protected ones: it marks that with a
+/// value the account cannot change (see `SEAL` in `src/host.rs`). An earlier
+/// version of the portal writes another or removes it when it changes the
+/// account, and then its settings count, as they did before.
+fn sealed() -> bool {
+    number(POLICIES, "DisableRegistryTools") == Some(2)
+}
+
 /// Whether the portal still restricts this account (its mark is a number; text
 /// counts too).
 fn restricted() -> bool {
+    sealed() || number(r"Software\AccessPortal", "Restricted") == Some(1) || setting("Restricted").as_deref() == Some("1")
+}
+
+/// A number value of this account's settings.
+fn number(key: &str, name: &str) -> Option<u32> {
     const RRF_RT_REG_DWORD: u32 = 0x10;
-    let (key, name) = (wide(r"Software\AccessPortal"), wide("Restricted"));
+    let (key, name) = (wide(key), wide(name));
     let (mut number, mut size) = (0u32, 4u32);
     let data: *mut u32 = &mut number;
     let found = unsafe {
         RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), data.cast(), &mut size)
     };
-    (found == 0 && number == 1) || setting("Restricted").as_deref() == Some("1")
+    (found == 0).then_some(number)
 }
 
 /// An account that is not restricted any more but still starts here (an older
@@ -78,7 +96,7 @@ fn restricted() -> bool {
 /// no Shell of its own left, Explorer comes up as the desktop, not as a window.
 fn open_desktop() {
     note("this account is not restricted: starting the desktop");
-    let (key, name) = (wide(r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon"), wide("Shell"));
+    let (key, name) = (wide(WINLOGON), wide("Shell"));
     unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
     if let Err(e) = Command::new(windows_dir().join("explorer.exe")).spawn() {
         note(&format!("could not start the desktop: {e}"));
@@ -86,10 +104,16 @@ fn open_desktop() {
     }
 }
 
-/// A text value of HKCU\Software\AccessPortal.
+/// A setting of the launcher: from the protected place when the portal set that.
 fn setting(name: &str) -> Option<String> {
+    let key = if sealed() { r"Software\Policies\AccessPortal" } else { r"Software\AccessPortal" };
+    text(key, name)
+}
+
+/// A text value of this account's settings.
+fn text(key: &str, name: &str) -> Option<String> {
     const RRF_RT_REG_SZ: u32 = 0x2;
-    let (key, name) = (wide(r"Software\AccessPortal"), wide(name));
+    let (key, name) = (wide(key), wide(name));
     let mut size = 0u32;
     let get = |data: *mut c_void, size: &mut u32| unsafe {
         RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), data, size)
@@ -221,9 +245,26 @@ fn run_closer(closer: &Path, process: u32, profile: &str) {
     }
 }
 
+/// An earlier version of the portal has restricted this account again, with its
+/// script launcher: that one runs, so that this version's portal sees it too.
+fn hand_over() -> bool {
+    let theirs = !sealed() && text(WINLOGON, "Shell").is_some_and(|s| s.to_lowercase().contains("app-shell.vbs"));
+    let script = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| r"C:\ProgramData".into());
+    let script = script.join("AccessPortal-Shell").join("app-shell.vbs");
+    if !theirs || !script.is_file() {
+        return false;
+    }
+    note("an earlier portal set this account up: starting its launcher");
+    let status = Command::new(windows_dir().join(r"System32\wscript.exe")).arg("//B").arg(script).status();
+    status.map_err(|e| note(&format!("could not start it: {e}"))).is_ok()
+}
+
 fn main() {
     // The portal's check that this program can be started.
     if std::env::args_os().nth(1).is_some_and(|a| a == "--self-check") {
+        return;
+    }
+    if hand_over() {
         return;
     }
     let program = setting("Program").filter(|p| !p.is_empty());

@@ -395,13 +395,20 @@ const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Profil
 
 /// Whether Windows has a profile entry for this SID (it signed in, or one was made).
 pub fn has_profile(sid: &str) -> bool {
-    matches!(Key::open(reg::HKEY_LOCAL_MACHINE, &format!(r"{PROFILE_LIST}\{sid}"), false), Ok(Some(_)))
+    profile_entry(sid).is_some()
+}
+
+/// The account's profile entry. After a sign-in with a temporary profile the
+/// real one is under `<SID>.bak`, which Windows goes back to by itself.
+fn profile_entry(sid: &str) -> Option<Key> {
+    [format!(r"{PROFILE_LIST}\{sid}.bak"), format!(r"{PROFILE_LIST}\{sid}")]
+        .iter()
+        .find_map(|path| Key::open(reg::HKEY_LOCAL_MACHINE, path, false).ok()?)
 }
 
 /// The account's profile folder (C:\Users\name), from its profile entry.
 pub fn profile_path(sid: &str) -> Option<PathBuf> {
-    let key = Key::open(reg::HKEY_LOCAL_MACHINE, &format!(r"{PROFILE_LIST}\{sid}"), false).ok()??;
-    let raw = key.get_string("ProfileImagePath")?;
+    let raw = profile_entry(sid)?.get_string("ProfileImagePath")?;
     Some(PathBuf::from(expand_env(&raw)))
 }
 
@@ -801,6 +808,11 @@ pub fn sessions() -> Vec<Session> {
 }
 
 /// Sign a session out; with `wait`, return once it has ended.
+/// Take whoever is looking at a session off it; the session itself stays.
+pub fn disconnect(id: u32) {
+    unsafe { windows_sys::Win32::System::RemoteDesktop::WTSDisconnectSession(null_mut(), id, 1) };
+}
+
 pub fn log_off(id: u32, wait: bool) -> bool {
     unsafe { windows_sys::Win32::System::RemoteDesktop::WTSLogoffSession(null_mut(), id, i32::from(wait)) != 0 }
 }
@@ -985,6 +997,214 @@ pub fn protect(path: &Path) -> Result<()> {
         bail!("Could not set the permissions of {} (error {rc}).", path.display());
     }
     Ok(())
+}
+
+/// Move `name` in `folder` out of the way, whatever it is (a file, a folder or
+/// a link), to a free name in the same folder; nothing is deleted or written
+/// over. `None` when there is nothing there. It is renamed through a handle on
+/// the object itself, so a link is moved, never what it points at, and putting
+/// something else there meanwhile changes nothing about what is moved.
+pub fn move_aside(folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const REPARSE: u32 = 0x400;
+    let from = folder.join(name);
+    // Whatever permissions the account has put on it.
+    let _rights = BackupRestore::begin()?;
+    let meta = std::fs::symlink_metadata(folder).with_context(|| format!("looking at {}", folder.display()))?;
+    if !meta.is_dir() || meta.file_attributes() & REPARSE != 0 {
+        bail!("{} is not an ordinary folder.", folder.display());
+    }
+    let cannot = || format!("{} cannot be moved away", from.display());
+    let item = match std::fs::OpenOptions::new()
+        .access_mode(fs::DELETE)
+        .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+        .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&from)
+    {
+        Ok(item) => item,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(cannot),
+    };
+    for n in 1..1000 {
+        let to = folder.join(format!("{name}.removed-{n}"));
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        let path = wide_path(&to);
+        let bytes = (path.len() - 1) * 2;
+        let size = std::mem::size_of::<fs::FILE_RENAME_INFO>() + bytes;
+        // u64s, so that the structure is aligned.
+        let mut buffer = vec![0u64; size / 8 + 1];
+        let info = buffer.as_mut_ptr().cast::<fs::FILE_RENAME_INFO>();
+        // Zeroed: no replacing, no root folder.
+        unsafe {
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(path.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), path.len());
+        }
+        let ok = unsafe { fs::SetFileInformationByHandle(item.as_raw_handle(), fs::FileRenameInfo, info.cast(), size as u32) };
+        if ok != 0 {
+            drop(item);
+            // Something put there again meanwhile would be used by the sign-in.
+            return match std::fs::symlink_metadata(&from) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(to)),
+                _ => Err(anyhow::anyhow!("{} was put there again.", from.display())),
+            };
+        }
+        let error = unsafe { GetLastError() };
+        if std::fs::symlink_metadata(&to).is_err() {
+            bail!("{} ({}).", cannot(), error_text(error));
+        }
+    }
+    bail!("{}: no free name.", cannot())
+}
+
+/// Windows gives an account a temporary profile, with none of its settings,
+/// when it cannot load the real one; the account can bring that about by taking
+/// SYSTEM's rights off its own settings files. Put the rights of one object back
+/// (and take "read only" off a file). The object itself is changed, never what
+/// a link points at, and nothing inside a folder. Whether anything was wrong.
+pub fn repair_access(path: &Path, sid: &str) -> Result<bool> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const REPARSE: u32 = 0x400;
+    const READONLY: u32 = 0x1;
+    let _rights = BackupRestore::begin()?;
+    let cannot = || format!("putting the rights of {} back", path.display());
+    let item = match std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | WRITE_DAC | fs::FILE_READ_ATTRIBUTES | fs::FILE_WRITE_ATTRIBUTES)
+        .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+        .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+    {
+        Ok(item) => item,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e).with_context(cannot),
+    };
+    let meta = item.metadata().with_context(cannot)?;
+    if meta.file_attributes() & REPARSE != 0 {
+        return Ok(false);
+    }
+    let handle = item.as_raw_handle();
+    let mut changed = false;
+    if !meta.is_dir() && meta.file_attributes() & READONLY != 0 {
+        // Zeroed times are left as they are.
+        let mut basic: fs::FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        basic.FileAttributes = (meta.file_attributes() & !READONLY) | fs::FILE_ATTRIBUTE_ARCHIVE;
+        let size = std::mem::size_of_val(&basic) as u32;
+        if unsafe { fs::SetFileInformationByHandle(handle, fs::FileBasicInfo, std::ptr::addr_of!(basic).cast(), size) } == 0 {
+            bail!("{}: {}", cannot(), error_text(unsafe { GetLastError() }));
+        }
+        changed = true;
+    }
+    let what = sec::DACL_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    unsafe { sec::GetKernelObjectSecurity(handle, what, null_mut(), 0, &mut needed) };
+    // u64s, so that the descriptor is aligned.
+    let mut buffer = vec![0u64; needed as usize / 8 + 1];
+    if unsafe { sec::GetKernelObjectSecurity(handle, what, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+        bail!("{}: {}", cannot(), error_text(unsafe { GetLastError() }));
+    }
+    let mut text: *mut u16 = null_mut();
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
+        bail!("{}", cannot());
+    }
+    let before = unsafe { from_pwstr(text) };
+    unsafe { LocalFree(text.cast()) };
+    let Some(after) = crate::host::repaired_rights(&before, sid, "FA", meta.is_dir()) else { return Ok(changed) };
+    let after = wide(&after);
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(after.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        bail!("{}", cannot());
+    }
+    let ok = unsafe { sec::SetKernelObjectSecurity(handle, what, sd) };
+    let error = unsafe { GetLastError() };
+    unsafe { LocalFree(sd) };
+    if ok == 0 {
+        bail!("{}: {}", cannot(), error_text(error));
+    }
+    Ok(true)
+}
+
+/// The same for the top key of an account's settings (HKEY_USERS\`name`),
+/// whose rights the account can change too. Keys below take the list again.
+pub fn repair_key_access(root: reg::HKEY, name: &str, sid: &str) -> Result<bool> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo,
+        SDDL_REVISION_1, SE_REGISTRY_KEY,
+    };
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    let _rights = BackupRestore::begin()?;
+    let w = wide(name);
+    let mut key: reg::HKEY = null_mut();
+    // As a backup program: whatever the list says now.
+    let rc = unsafe {
+        reg::RegCreateKeyExW(root, w.as_ptr(), 0, null(), reg::REG_OPTION_BACKUP_RESTORE, READ_CONTROL | WRITE_DAC, null(), &mut key, null_mut())
+    };
+    if rc != 0 {
+        bail!("opening the settings of the account ({}).", error_text(rc));
+    }
+    let key = Key(key);
+    let what = sec::DACL_SECURITY_INFORMATION;
+    let mut needed = 0u32;
+    unsafe { reg::RegGetKeySecurity(key.0, what, null_mut(), &mut needed) };
+    let mut buffer = vec![0u64; needed as usize / 8 + 1];
+    let rc = unsafe { reg::RegGetKeySecurity(key.0, what, buffer.as_mut_ptr().cast(), &mut needed) };
+    if rc != 0 {
+        bail!("reading the rights of the account's settings ({}).", error_text(rc));
+    }
+    let mut text: *mut u16 = null_mut();
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
+        bail!("reading the rights of the account's settings.");
+    }
+    let before = unsafe { from_pwstr(text) };
+    unsafe { LocalFree(text.cast()) };
+    let Some(after) = crate::host::repaired_rights(&before, sid, "KA", true) else { return Ok(false) };
+    let after = wide(&after);
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(after.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        bail!("building the rights of the account's settings.");
+    }
+    let (mut present, mut defaulted) = (0, 0);
+    let mut dacl: *mut sec::ACL = null_mut();
+    unsafe { sec::GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) };
+    // SetSecurityInfo, not RegSetKeySecurity: the keys below follow.
+    let rc = unsafe { SetSecurityInfo(key.0 as HANDLE, SE_REGISTRY_KEY, what, null_mut(), null_mut(), dacl, null_mut()) };
+    unsafe { LocalFree(sd) };
+    if rc != 0 {
+        bail!("putting the rights of the account's settings back ({}).", error_text(rc));
+    }
+    Ok(true)
+}
+
+/// Repair the top key of a signed-out (or signed-in) account's settings.
+pub fn repair_settings_rights(sid: &str, profile_dir: &Path) -> Result<bool> {
+    if Key::open(HKEY_USERS, sid, false).map_or(true, |open| open.is_some()) {
+        return repair_key_access(HKEY_USERS, sid, sid);
+    }
+    let _rights = BackupRestore::begin()?;
+    let temp = format!("ap_{sid}");
+    let (t, f) = (wide(&temp), wide_path(&profile_dir.join("NTUSER.DAT")));
+    if Key::open(HKEY_USERS, &temp, false).map_or(false, |open| open.is_none()) {
+        let rc = unsafe { reg::RegLoadKeyW(HKEY_USERS, t.as_ptr(), f.as_ptr()) };
+        if rc != 0 {
+            bail!("Could not open the settings file {} ({}).", profile_dir.join("NTUSER.DAT").display(), error_text(rc));
+        }
+    }
+    let repaired = repair_key_access(HKEY_USERS, &temp, sid);
+    let rc = unsafe { reg::RegUnLoadKeyW(HKEY_USERS, t.as_ptr()) };
+    if rc != 0 {
+        bail!("Could not close the settings of the account again ({}).", error_text(rc));
+    }
+    repaired
 }
 
 /// A folder's own permission list, as far as the portal cares about it.

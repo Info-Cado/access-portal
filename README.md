@@ -294,6 +294,34 @@ leaves GitHub alone.
 user sees "Your program can't be opened right now", check the antivirus and
 allow that folder. Its files are installed again by the portal.
 
+**What a restricted user cannot change.** The settings that decide the
+restriction and the program are kept in the places of the user's own registry
+that Windows lets the user read but not write. Accounts restricted by an earlier
+version are protected the same way when the portal starts; if one cannot be, it
+works as before and **Activity** says so.
+
+A restricted user can still change other things that would undo this at the
+next sign-in, so before the portal signs one in (also when it starts, and when
+the account is saved) it takes them away and notes it in **Activity**:
+
+- an `NTUSER.MAN` in the profile folder, which would replace all the settings,
+  is moved to `NTUSER.MAN.removed-<n>`;
+- rights the user took off their own settings files (Windows would then sign
+  them in with an empty temporary profile and a full desktop) are put back;
+- a Windows logon script, a command-prompt `AutoRun` command and scheduled
+  tasks of the account, which start at sign-in without Explorer, are removed or
+  turned off. Windows' own tasks for the account stay, and so does a task with a
+  stored password, which only an administrator can set up.
+
+If that fails, the connection is refused. Should Windows still make a session
+without the restriction, the portal signs it out again. All of this happens for
+sign-ins through the portal only: **a direct Remote Desktop sign-in with the
+account's password is not covered**, so do not give that password to the user.
+
+This stops lasting changes only. Somebody who can start any program inside the
+session (from the restricted program's file dialogs, say) can start Explorer
+there too.
+
 **Going back to a version from before the native launcher** (`wscript.exe` +
 `app-shell.vbs`): first switch every account that needs a desktop to **Full
 desktop** while the new version is still installed. After installing the older
@@ -302,7 +330,9 @@ and only then use **Sign out of Windows** on them: the older app does not
 recognise sessions started by `access-portal-shell.exe` and would sign them out
 without closing the program safely. An account given **Full desktop** in the
 older version gets its desktop at its next sign-in. An account restricted there
-without a program still gets only a message and a sign-out.
+without a program still gets only a message and a sign-out. A restricted
+account keeps its program until it is saved again there; saving it gives the
+older version full control of it, with its own launcher.
 
 ## Where things live
 
