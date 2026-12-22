@@ -1354,8 +1354,12 @@ async fn session(
     tracing::debug!("session start: video_ok={video_ok}");
     // Graphics pipeline: frames Windows sent so far, acknowledged as the browser draws them.
     let gfx_lossless = gfx.as_ref().is_some_and(|g| g.lock().unwrap().lossless);
-    let mut unacked_gfx_ids: std::collections::VecDeque<u32> = Default::default();
+    let gfx_ack_mode = std::env::var("EGFX_ACK_MODE").unwrap_or_default();
+    let gfx_ack_suspend = gfx_ack_mode.eq_ignore_ascii_case("suspend");
+    let gfx_ack_immediate = gfx_ack_mode.eq_ignore_ascii_case("immediate");
+    let mut unacked_gfx_ids: std::collections::VecDeque<(u32, std::time::Instant)> = Default::default();
     let mut gfx_frames_drawn: u32 = 0;
+    let (mut gfx_wire_ms, mut gfx_decode_us, mut gfx_ack_wait_ms, mut gfx_ack_n) = (0.0f64, 0u64, 0.0f64, 0u32);
     // Diagnostics: when each frame's end reached the browser, and per-second counts.
     let mut gfx_sent_at: std::collections::HashMap<u32, std::time::Instant> = std::collections::HashMap::new();
     let (mut gfx_in, mut gfx_acked, mut gfx_ack_ms, mut gfx_bytes) = (0u32, 0u32, 0f64, 0usize);
@@ -1464,15 +1468,23 @@ async fn session(
                 let frozen = tiles.as_ref().is_some_and(|t| t.is_frozen());
                 let dirty = tiles.as_ref().is_some_and(|t| t.has_dirty());
                 let ack_limit = if lan { 2 } else if slow_wan { 1 } else { 2 };
-                let ready = (in_flight.is_empty() && !dirty && !frozen)
+                let ready = gfx_ack_suspend
+                    || gfx_ack_immediate
+                    || (in_flight.is_empty() && !dirty && !frozen)
                     || (!frozen && in_flight.len() < ack_limit);
                 if ready {
                     let channel_id = gfx.as_ref().and_then(|g| g.lock().unwrap().channel_id);
                     if let Some(channel_id) = channel_id {
                         let mut msgs = Vec::with_capacity(unacked_gfx_ids.len());
-                        while let Some(fid) = unacked_gfx_ids.pop_front() {
+                        while let Some((fid, end_at)) = unacked_gfx_ids.pop_front() {
                             gfx_frames_drawn = gfx_frames_drawn.wrapping_add(1);
-                            msgs.push(crate::gfx::frame_ack(fid, gfx_frames_drawn));
+                            gfx_ack_wait_ms += end_at.elapsed().as_secs_f64() * 1000.0;
+                            gfx_ack_n += 1;
+                            if gfx_ack_suspend {
+                                msgs.push(crate::gfx::frame_ack_suspend(fid, gfx_frames_drawn));
+                            } else {
+                                msgs.push(crate::gfx::frame_ack(fid, gfx_frames_drawn));
+                            }
                         }
                         if !msgs.is_empty() {
                             let encoded = ironrdp_dvc::encode_dvc_messages(
@@ -2478,6 +2490,8 @@ async fn session(
                     let now = std::time::Instant::now();
                     for frame in frames {
                         gfx_in += 1;
+                        gfx_wire_ms += f64::from(frame.wire_ms);
+                        gfx_decode_us += frame.decode_us;
                         if let Some((w, h)) = frame.resized {
                             if (w, h) != (fb_w, fb_h) {
                                 fb_w = w;
@@ -2513,7 +2527,10 @@ async fn session(
                                 v.mark_host_update(r);
                             }
                         }
-                        unacked_gfx_ids.push_back(frame.id);
+                        unacked_gfx_ids.push_back((frame.id, frame.end_at));
+                    }
+                    if gfx_ack_suspend || gfx_ack_immediate {
+                        flush_lossless_gfx_acks!();
                     }
                     // Each `LosslessFrame` ended at a real Windows `EndFrame`
                     // boundary: send immediately without strip-coalescing timers.
@@ -2526,15 +2543,21 @@ async fn session(
                 if gfx_report_at.elapsed() >= Duration::from_secs(1) {
                     let s = std::mem::take(&mut shared.lock().unwrap().stats);
                     if gfx_in > 0 {
+                        let f = f64::from(gfx_in);
+                        let ack_avg = if gfx_ack_n > 0 { gfx_ack_wait_ms / f64::from(gfx_ack_n) } else { 0.0 };
                         tracing::debug!(
-                            "graphics lossless: {gfx_in} frames from Windows, {} KB wire (planar:{} clear:{} w2s2:{} KB), {moves_in} mouse moves in",
+                            "graphics lossless: {gfx_in} frames from Windows, {} KB wire (planar:{} clear:{} w2s2:{} KB), start->end {:.1} ms avg, decode {:.1} ms avg, ack_wait {:.1} ms avg, {moves_in} mouse moves in",
                             s.raw_in_bytes / 1024,
                             s.planar_bytes / 1024,
                             s.clear_bytes / 1024,
                             s.w2s2_bytes / 1024,
+                            gfx_wire_ms / f,
+                            (gfx_decode_us as f64 / 1000.0) / f,
+                            ack_avg,
                         );
                     }
                     (gfx_in, gfx_acked, gfx_ack_ms, gfx_bytes, moves_in) = (0, 0, 0.0, 0, 0);
+                    (gfx_wire_ms, gfx_decode_us, gfx_ack_wait_ms, gfx_ack_n) = (0.0, 0, 0.0, 0);
                     gfx_report_at = std::time::Instant::now();
                 }
             } else {
