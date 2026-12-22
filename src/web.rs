@@ -597,22 +597,14 @@ async fn rdp_socket(
     }))
 }
 
-/// Whether the user's Windows account can open its program: true for accounts
-/// which don't start through the launcher, and for full desktops. A refusal is
-/// noted for the administrator.
+/// Whether the user's Windows account can open its program. A refusal is noted
+/// for the administrator.
 async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
     let account = &user.win_username;
-    let Err(e) = host::launcher_ready().await else { return true };
-    // The same program the account is set up with; an account that lost its
-    // program still starts through the launcher.
+    // The same program the account is set up with.
     let program = matches!(crate::api::account_launch(state, account).await, Ok(Some(_)));
-    if !program && !host::uses_launcher(account).await {
-        return true;
-    }
-    // A full desktop doesn't use the launcher.
-    if host::desktop_mode_cached(account).await.is_ok_and(|mode| mode != "app") {
-        return true;
-    }
+    let refused = launcher_refusal(program, host::launcher_ready, || host::desktop_mode_cached(account), host::can_install_launcher).await;
+    let Some(e) = refused else { return true };
     tracing::warn!("not connecting {account}: {e:#}");
     Actor::new(&state.pool, user, &client_address(headers))
         .log(
@@ -622,6 +614,34 @@ async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -
         )
         .await;
     false
+}
+
+/// Why a connection must be refused because of the launcher, if it must. An
+/// account without a program is let through before anything is checked or
+/// read: should it still start through the launcher, that says no program is
+/// set up and signs out, and without a launcher the screen stays black.
+async fn launcher_refusal<R, M>(
+    program: bool,
+    ready: impl FnOnce() -> R,
+    mode: impl FnOnce() -> M,
+    can_install: impl FnOnce() -> bool,
+) -> Option<anyhow::Error>
+where
+    R: std::future::Future<Output = anyhow::Result<()>>,
+    M: std::future::Future<Output = anyhow::Result<String>>,
+{
+    if !program {
+        return None;
+    }
+    let e = ready().await.err()?;
+    match mode().await {
+        // A full desktop doesn't use the launcher.
+        Ok(mode) if mode != "app" => None,
+        Ok(_) => Some(e),
+        // Unreadable without administrator rights. A portal which never
+        // installed this launcher has set no account up with it either.
+        Err(_) => can_install().then_some(e),
+    }
 }
 
 /// Run a session with its presence entry, and note its start and end in the
@@ -1087,4 +1107,55 @@ async fn files_download(
         .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
         .map_err(|e| anyhow::anyhow!("building download response: {e}"))?;
     Ok(response)
+}
+
+#[cfg(test)]
+mod program_tests {
+    use super::launcher_refusal;
+    use std::cell::Cell;
+
+    /// (refused, launcher checked, account read)
+    async fn connect(program: bool, ready: bool, mode: Option<&str>, can_install: bool) -> (bool, bool, bool) {
+        let (checked, read) = (Cell::new(false), Cell::new(false));
+        let refused = launcher_refusal(
+            program,
+            || async {
+                checked.set(true);
+                anyhow::ensure!(ready, "the launcher is blocked");
+                Ok(())
+            },
+            || async {
+                read.set(true);
+                mode.map(str::to_string).ok_or_else(|| anyhow::anyhow!("not an administrator"))
+            },
+            || can_install,
+        )
+        .await;
+        (refused.is_some(), checked.get(), read.get())
+    }
+
+    #[tokio::test]
+    async fn an_account_without_a_program_is_let_through_untouched() {
+        for ready in [true, false] {
+            for (mode, can_install) in [(Some("app"), true), (Some("full"), true), (None, false), (None, true)] {
+                assert_eq!(connect(false, ready, mode, can_install).await, (false, false, false), "{ready} {mode:?} {can_install}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_program_account_needs_a_launcher_that_starts() {
+        assert_eq!(connect(true, true, Some("app"), true).await, (false, true, false));
+        assert_eq!(connect(true, false, Some("app"), true).await, (true, true, true));
+        assert_eq!(connect(true, false, Some("full"), true).await, (false, true, true));
+        assert_eq!(connect(true, false, None, true).await, (true, true, true));
+    }
+
+    #[tokio::test]
+    async fn a_portal_that_is_not_administrator() {
+        // An installed launcher that works can be checked without the rights.
+        assert_eq!(connect(true, true, None, false).await, (false, true, false));
+        // None installed: nothing of ours to refuse for.
+        assert_eq!(connect(true, false, None, false).await, (false, true, true));
+    }
 }

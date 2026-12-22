@@ -506,17 +506,6 @@ mod imp {
         Ok(true)
     }
 
-    /// Whether a signed-in or signed-out account starts through a launcher.
-    pub fn uses_launcher(name: &str) -> Result<bool> {
-        let Some(user) = win::user_info(name)? else { return Ok(false) };
-        if !win::has_profile(&user.sid) {
-            return Ok(false);
-        }
-        let dir = win::profile_path(&user.sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
-        let Some(hive) = Hive::open(&user.sid, &dir)? else { bail!("Could not open the settings of {name}.") };
-        let shell = hive.root().open_sub(WINLOGON, false)?.and_then(|k| k.get_string("Shell")).unwrap_or_default();
-        Ok(our_shell(&shell))
-    }
     /// Whether a signed-in account has a program set.
     pub fn has_program(name: &str) -> Result<bool> {
         let Some(user) = win::user_info(name)? else { return Ok(false) };
@@ -591,28 +580,23 @@ mod imp {
         // Lean sessions, for accounts the portal manages (see `lean`).
         let managed = !is_admin && portal_sids()?.unwrap_or_default().iter().any(|s| s == sid);
 
-        // Checked before any setting is touched: with a program that isn't
-        // there (a typing slip, a network drive that is away), the account
-        // stays exactly as it was.
-        let program = check_launch(action, launch)?;
-
-        let profile_dir = if win::has_profile(sid) {
-            win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?
-        } else {
-            // Never signed in, so nothing has been set: Windows would give a full desktop.
-            if action != "app" {
-                return Ok("full".into());
-            }
-            let made = win::create_profile(sid, name)?;
-            win::profile_path(sid).unwrap_or(made)
-        };
-
+        // Never signed in, so nothing has been set: Windows would give a full desktop.
+        let signed_in_before = win::has_profile(sid);
+        if !signed_in_before && action != "app" {
+            return Ok("full".into());
+        }
         // The account's settings: already open if it is signed in, else its file.
-        let Some(hive) = Hive::open(sid, &profile_dir)? else {
-            bail!("Could not open the settings of {name}.");
+        let open = || {
+            let profile_dir = if signed_in_before {
+                win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?
+            } else {
+                let made = win::create_profile(sid, name)?;
+                win::profile_path(sid).unwrap_or(made)
+            };
+            Hive::open(sid, &profile_dir)?.ok_or_else(|| anyhow!("Could not open the settings of {name}."))
         };
+        let hive = change(action, launch, open, Hive::root)?;
         let root = hive.root();
-        apply(root, action, program.as_ref())?;
         if managed && (action == "app" || action == "full") {
             lean(root)?;
         }
@@ -639,6 +623,16 @@ mod imp {
             bail!("The launcher's folder name is too long for Windows: {}", launcher.display());
         }
         Ok(Some(program))
+    }
+
+    /// Check, then open the account's settings and change them. Nothing is
+    /// opened or touched for a program that isn't there (a typing slip, a
+    /// network drive that is away): the account stays exactly as it was.
+    fn change<S>(action: &str, launch: Option<&Launch>, open: impl FnOnce() -> Result<S>, root: fn(&S) -> &Key) -> Result<S> {
+        let program = check_launch(action, launch)?;
+        let settings = open()?;
+        apply(root(&settings), action, program.as_ref())?;
+        Ok(settings)
     }
 
     fn apply(root: &Key, action: &str, program: Option<&Program>) -> Result<()> {
@@ -901,17 +895,30 @@ mod imp {
         #[test]
         fn a_refused_program_leaves_the_account_as_it_was() {
             let account = Scratch::new("refused");
-            let root = &account.1;
-            restrict(root, Some(&program("charmap.exe"))).unwrap();
-            let before = (account.get(WINLOGON, "Shell"), account.get(MARKER, "Program"));
-            for bad in [r"C:\no\such\program.exe", r"C:\Windows", r"C:\Windows\win.ini"] {
-                let launch = Launch { program: bad.into(), ..Default::default() };
-                assert!(check_launch("app", Some(&launch)).is_err(), "{bad}");
-            }
             let windows = std::env::var("SystemRoot").unwrap();
-            let launch = Launch { program: format!(r"{windows}\System32\charmap.exe"), work_dir: Some(r"C:\no\such\folder".into()), ..Default::default() };
-            assert!(check_launch("app", Some(&launch)).is_err());
-            assert_eq!((account.get(WINLOGON, "Shell"), account.get(MARKER, "Program")), before);
+            let charmap = format!(r"{windows}\System32\charmap.exe");
+            let opened = std::cell::Cell::new(0);
+            let set_up = |program: &str, work_dir: Option<&str>| {
+                let launch = Launch { program: program.into(), work_dir: work_dir.map(str::to_owned), ..Default::default() };
+                let open = || {
+                    opened.set(opened.get() + 1);
+                    Ok(&account.1)
+                };
+                change("app", Some(&launch), open, |key| *key).map(|_| ())
+            };
+            let settings = || (account.get(WINLOGON, "Shell"), account.get(MARKER, "Program"), account.restricted());
+            let refused = [r"C:\no\such\program.exe", r"C:\Windows", r"C:\Windows\win.ini"];
+            // Never restricted: nothing is opened or written.
+            for bad in refused {
+                assert!(set_up(bad, None).is_err(), "{bad}");
+            }
+            assert!(set_up(&charmap, Some(r"C:\no\such\folder")).is_err());
+            assert_eq!((opened.get(), settings()), (0, (None, None, false)));
+            // Set up, then a slip: the old program stays.
+            set_up(&charmap, None).unwrap();
+            let before = settings();
+            assert!(set_up(refused[0], None).is_err());
+            assert_eq!((opened.get(), settings()), (1, before));
         }
 
         #[test]
@@ -1158,6 +1165,17 @@ fn old_shell_dir() -> std::path::PathBuf {
 #[cfg(windows)]
 const MOVED: &str = "accounts-moved";
 
+/// Whether this portal could have put the launcher there: it runs as an
+/// administrator, or the launcher is there.
+pub fn can_install_launcher() -> bool {
+    #[cfg(windows)]
+    {
+        crate::win::is_elevated() || shell_dir().join(LAUNCHER_EXE).exists()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 /// The argument with which the launcher does nothing and exits at once.
 #[cfg(windows)]
 const SELF_CHECK: &str = "--self-check";
@@ -1168,14 +1186,24 @@ const SELF_CHECK: &str = "--self-check";
 pub async fn launcher_ready() -> Result<()> {
     #[cfg(windows)]
     {
-        blocking(|| ready_in(&shell_dir(), LAUNCHER, install_launcher_files)).await?
+        blocking(|| {
+            // Whoever may change the folder above could swap the whole folder.
+            let dir = shell_dir();
+            ready_in(&dir, LAUNCHER, dir.parent(), install_launcher_files)
+        })
+        .await?
     }
     #[cfg(not(windows))]
     Ok(())
 }
 
 #[cfg(windows)]
-fn ready_in(dir: &std::path::Path, bytes: &[u8], reinstall: impl FnOnce() -> Result<()>) -> Result<()> {
+fn ready_in(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    above: Option<&std::path::Path>,
+    reinstall: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     use std::time::{Instant, SystemTime};
     type Good = (std::path::PathBuf, Instant, u64, SystemTime);
     static GOOD: std::sync::Mutex<Option<Good>> = std::sync::Mutex::new(None);
@@ -1187,6 +1215,7 @@ fn ready_in(dir: &std::path::Path, bytes: &[u8], reinstall: impl FnOnce() -> Res
         let admins_only = |path: &std::path::Path| crate::win::access(path).is_some_and(|a| a.admins_only);
         crate::win::access(&exe).is_some_and(|a| a.admins_only && a.users_run)
             && admins_only(dir)
+            && above.is_none_or(admins_only)
             && admins_only(&dir.join("app-close.ps1"))
             && admins_only(&dir.join("close"))
     };
@@ -1253,7 +1282,11 @@ fn self_check(exe: &std::path::Path) -> Result<()> {
 /// and run them but never change them.
 #[cfg(windows)]
 fn install_launcher_files() -> Result<()> {
-    install_into(&shell_dir(), LAUNCHER, crate::win::protect)
+    let dir = shell_dir();
+    let above = dir.parent().context("the launcher has no folder")?;
+    std::fs::create_dir_all(above).with_context(|| format!("creating {}", above.display()))?;
+    crate::win::protect(above)?;
+    install_into(&dir, LAUNCHER, crate::win::protect)
 }
 
 /// One installation at a time: accounts are set up in parallel, and two of them
@@ -1481,21 +1514,6 @@ pub fn kiosk_sessions_blocking() -> Vec<u32> {
     }
     #[cfg(not(windows))]
     Vec::new()
-}
-
-/// Whether an account's shell is a launcher. Unreadable settings count as yes.
-pub async fn uses_launcher(win_username: &str) -> bool {
-    #[cfg(windows)]
-    {
-        let _one_at_a_time = lock_account(win_username).await;
-        let name = win_username.to_string();
-        blocking(move || imp::uses_launcher(&name)).await.and_then(|r| r).unwrap_or(true)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = win_username;
-        false
-    }
 }
 
 /// Whether this signed-in account is set up with a program of its own (rather
@@ -2259,7 +2277,7 @@ mod ready_tests {
             installs.set(installs.get() + 1);
             install_into(&dir, LAUNCHER, crate::win::protect)
         };
-        let check = || ready_in(&dir, LAUNCHER, install);
+        let check = || ready_in(&dir, LAUNCHER, None, install);
         let timed = || {
             let start = Instant::now();
             check().unwrap();
@@ -2311,7 +2329,7 @@ mod ready_tests {
 
         // It stays broken: refused, after one try.
         std::fs::write(&exe, b"not a program").unwrap();
-        assert!(ready_in(&dir, LAUNCHER, || Ok(())).is_err());
+        assert!(ready_in(&dir, LAUNCHER, None, || Ok(())).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
