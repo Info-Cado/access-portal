@@ -461,7 +461,7 @@ The buttons at the top right of a session:
   red above or no reply); hover for frames per second, data rate and link type.
 - **Menu** — *Disconnect* (leave the apps running and come back later),
   *Sign out of Windows* (close the apps and end the Windows session),
-  *Sound*, *Printing* (print dialog straight away, or a notice), *Fit to
+  *Sound*, *Printing* (print window by itself, or a Print button), *Fit to
   window*, *Second screen*, *Quality*, *Microphone*, *Camera*, *Change
   password* and *Sign out of the portal*.
 
@@ -537,11 +537,28 @@ must be on); otherwise the administrator sets one.
   they are copied into your Files folder and downloaded.
 
 **Printing.** Every session has a printer called **Portal printer**. Print to it
-from any app and the job is saved as a PDF in the user's transfer folder
-(`Printed <date time>.pdf`) and opens straight in the browser's print dialog,
-to print on the user's own printer (turn that off in the menu to get a notice
-with **Open to print** and **Download** instead). The host needs Windows'
-built-in "Microsoft Print To PDF" driver, which Windows 11 has.
+from any app and the browser gets the document as a PDF:
+
+- **Chrome, Edge and Firefox on a computer:** the print window opens by itself
+  as soon as the document has arrived. Turn that off in the menu (*Printing*)
+  to get a **Print** button instead.
+- **Phones, tablets and Safari:** a **Print** button appears, because these
+  browsers only print after a tap. On iPhone and iPad it opens the share sheet
+  (choose *Print*); elsewhere it opens the PDF, to print from there.
+
+Several jobs wait in line and print one at a time. A job that is cancelled half
+way, or is larger than 200 MB, is not saved, and the browser says so. The web
+page cannot skip the browser's own print window.
+
+Each job is kept in the user's transfer folder, named after the document
+(`<document> <date time>.pdf`). The portal never deletes these files: a printed
+PDF may be the only copy the user keeps. Delete them from the `\\tsclient\P`
+drive when no longer needed.
+
+The usual paper sizes (A4, A5, Letter, Legal, A3…) come from Windows' built-in
+"Microsoft Print To PDF" driver; choose one in the app's page setup. Custom
+sizes such as 80 mm receipt rolls are not supported by that driver. If the
+driver is missing, *This computer* in the app repairs it.
 
 **Full screen** sends the Windows key, Alt+Tab and other shortcuts to the
 session (Chrome and Edge); hold Esc to leave. Ctrl+Alt+Del always stays on the
