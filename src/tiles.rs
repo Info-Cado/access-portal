@@ -27,6 +27,7 @@
 //!   fmt 2 = solid RGB fill: [w:u16][h:u16][r:u8][g:u8][b:u8]
 //!   fmt 3 = PNG stored into browser cache slot: [slot:u16][PNG bytes]
 //!   fmt 4 = draw from browser cache slot: [slot:u16]
+//!   fmt 5 = exact verified surface copy: [src_x:u16][src_y:u16][w:u16][h:u16]
 
 use std::collections::HashMap;
 
@@ -39,6 +40,7 @@ const FMT_JPEG: u8 = 1;
 const FMT_SOLID: u8 = 2;
 const FMT_PNG_STORE: u8 = 3;
 const FMT_CACHE_HIT: u8 = 4;
+const FMT_COPY: u8 = 5;
 /// Batch flag: this batch completes all pending dirty tiles for the current frame,
 /// so the browser presents the offscreen backing canvas whole (zero tearing).
 pub const BATCH_FLAG_PRESENT: u8 = 1;
@@ -121,6 +123,8 @@ pub struct Tiles {
     lossless_link: bool,
     /// Exact content-addressed cache of recently sent lossless PNG tiles.
     cache: TileCache,
+    /// True once at least one frame has been sent (shadow matches the browser).
+    initialized: bool,
 }
 
 /// One changed area of a tile, waiting to be packed.
@@ -153,6 +157,7 @@ impl Tiles {
             lan,
             lossless_link: false,
             cache: TileCache::new(TILE_CACHE_SLOTS),
+            initialized: false,
         }
     }
 
@@ -235,6 +240,19 @@ impl Tiles {
         out.extend_from_slice(&0u16.to_le_bytes());
         out.push(0); // flags (filled in once we know whether dirty tiles remain)
         let mut count: u16 = 0;
+
+        // Exact scroll / window-drag copy detection: when a large area moved
+        // verbatim from the previous frame, emit a 17-byte FMT_COPY before tile
+        // diffing so moved tiles cost 0 bytes and 0 PNG CPU. Every copied pixel
+        // is verified byte-for-byte equal before emitting.
+        if !refine && self.initialized && self.cursor == 0 {
+            if let Some(cp) = self.detect_copy(frame, stride, bpp, skip) {
+                self.apply_copy(cp, stride, bpp);
+                put_copy(&mut out, cp);
+                count += 1;
+            }
+        }
+
         // Local network: areas are collected first and packed together on
         // several cores. Their packed size is not known yet, so the budget is
         // checked against a rough guess.
@@ -343,12 +361,473 @@ impl Tiles {
         if count == 0 {
             return None;
         }
+        self.initialized = true;
         out[5..7].copy_from_slice(&count.to_le_bytes());
         // Present once no dirty tiles remain (so a multi-batch screen update
         // never tears strip-by-strip). Sharpening-only passes always present.
         let present = refine || !self.has_dirty();
+        if !self.has_dirty() {
+            self.cursor = 0;
+        }
         out[7] = if present { BATCH_FLAG_PRESENT } else { 0 };
         Some(out)
+    }
+
+    /// Detect one exact, byte-for-byte verified vertical scroll or 2D dragged
+    /// window moving from `self.shadow` into `frame`. Returns `None` unless the
+    /// copy saves a meaningful area (`>= 8192` px) with zero unverified pixels.
+    fn detect_copy(
+        &self,
+        frame: &[u8],
+        stride: usize,
+        bpp: usize,
+        skip: &[InclusiveRectangle],
+    ) -> Option<CopyRect> {
+        if self.width < 128 || self.height < 128 {
+            return None;
+        }
+        let rows = self.dirty.len() / self.cols;
+        let (mut min_tx, mut max_tx, mut min_ty, mut max_ty) = (self.cols, 0, rows, 0);
+        let mut dirty_tiles = 0usize;
+        for ty in 0..rows {
+            for tx in 0..self.cols {
+                if self.dirty[ty * self.cols + tx] && !self.force[ty * self.cols + tx] {
+                    dirty_tiles += 1;
+                    min_tx = min_tx.min(tx);
+                    max_tx = max_tx.max(tx);
+                    min_ty = min_ty.min(ty);
+                    max_ty = max_ty.max(ty);
+                }
+            }
+        }
+        if dirty_tiles < 2 {
+            return None;
+        }
+        let dx0 = min_tx * TILE;
+        let dy0 = min_ty * TILE;
+        let dx1 = ((max_tx + 1) * TILE).min(self.width);
+        let dy1 = ((max_ty + 1) * TILE).min(self.height);
+
+        // Phase 1: Vertical scroll (dx == 0, dy != 0) via row hashing on the
+        // middle horizontal strip of the dirty region.
+        if let Some(cp) = self.detect_vertical_scroll(frame, stride, bpp, dx0, dy0, dx1, dy1, skip) {
+            return Some(cp);
+        }
+        // Phase 2: 2D window drag (dx != 0) via 32-px high-contrast anchors.
+        self.detect_2d_drag(frame, stride, bpp, dx0, dy0, dx1, dy1, skip)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detect_vertical_scroll(
+        &self,
+        frame: &[u8],
+        stride: usize,
+        bpp: usize,
+        dx0: usize,
+        dy0: usize,
+        dx1: usize,
+        dy1: usize,
+        skip: &[InclusiveRectangle],
+    ) -> Option<CopyRect> {
+        let span_w = dx1.saturating_sub(dx0);
+        let span_h = dy1.saturating_sub(dy0);
+        if span_w < 128 || span_h < 96 {
+            return None;
+        }
+        let margin = (span_w / 6).min(128);
+        let px0 = dx0 + margin;
+        let px1 = (dx1 - margin).min(px0 + 512);
+        if px1 <= px0 + 64 {
+            return None;
+        }
+
+        let mut shadow_rows: HashMap<u64, i32> = HashMap::with_capacity(self.height);
+        for y in 0..self.height {
+            let row = &self.shadow[y * stride + px0 * bpp..y * stride + px1 * bpp];
+            if let Some(h) = hash_non_uniform_row(row, bpp) {
+                shadow_rows
+                    .entry(h)
+                    .and_modify(|v| *v = -1)
+                    .or_insert(y as i32);
+            }
+        }
+
+        let mut votes: HashMap<i32, usize> = HashMap::new();
+        for y in dy0..dy1 {
+            let row = &frame[y * stride + px0 * bpp..y * stride + px1 * bpp];
+            let Some(h) = hash_non_uniform_row(row, bpp) else { continue };
+            if let Some(&sy) = shadow_rows.get(&h) {
+                if sy >= 0 && sy as usize != y {
+                    *votes.entry(y as i32 - sy).or_insert(0) += 1;
+                }
+            }
+        }
+        let (&best_dy, &best_votes) = votes.iter().max_by_key(|(_, v)| *v)?;
+        if best_votes < 24 {
+            return None;
+        }
+
+        let y_min = best_dy.max(0) as usize;
+        let y_max = (self.height as i32 + best_dy.min(0)) as usize;
+        let (mut best_y0, mut best_y1) = (0usize, 0usize);
+        let mut cur_start: Option<usize> = None;
+        for y in y_min..y_max {
+            let sy = (y as i32 - best_dy) as usize;
+            let f_row = &frame[y * stride + px0 * bpp..y * stride + px1 * bpp];
+            let s_row = &self.shadow[sy * stride + px0 * bpp..sy * stride + px1 * bpp];
+            if f_row == s_row {
+                if cur_start.is_none() {
+                    cur_start = Some(y);
+                }
+            } else if let Some(st) = cur_start.take() {
+                if y - st > best_y1 - best_y0 {
+                    best_y0 = st;
+                    best_y1 = y;
+                }
+            }
+        }
+        if let Some(st) = cur_start {
+            if y_max - st > best_y1 - best_y0 {
+                best_y0 = st;
+                best_y1 = y_max;
+            }
+        }
+        if best_y1.saturating_sub(best_y0) < 64 {
+            return None;
+        }
+
+        let mut rx0 = px0;
+        while rx0 > 0 {
+            let step = rx0.min(16);
+            let nx = rx0 - step;
+            if self.rows_match(frame, stride, bpp, nx, best_y0, nx, (best_y0 as i32 - best_dy) as usize, step, best_y1 - best_y0) {
+                rx0 = nx;
+            } else {
+                while rx0 > 0 && self.rows_match(frame, stride, bpp, rx0 - 1, best_y0, rx0 - 1, (best_y0 as i32 - best_dy) as usize, 1, best_y1 - best_y0) {
+                    rx0 -= 1;
+                }
+                break;
+            }
+        }
+        let mut rx1 = px1;
+        while rx1 < self.width {
+            let step = (self.width - rx1).min(16);
+            if self.rows_match(frame, stride, bpp, rx1, best_y0, rx1, (best_y0 as i32 - best_dy) as usize, step, best_y1 - best_y0) {
+                rx1 += step;
+            } else {
+                while rx1 < self.width && self.rows_match(frame, stride, bpp, rx1, best_y0, rx1, (best_y0 as i32 - best_dy) as usize, 1, best_y1 - best_y0) {
+                    rx1 += 1;
+                }
+                break;
+            }
+        }
+
+        let cp = CopyRect {
+            dst_x: rx0,
+            dst_y: best_y0,
+            src_x: rx0,
+            src_y: (best_y0 as i32 - best_dy) as usize,
+            w: rx1 - rx0,
+            h: best_y1 - best_y0,
+        };
+        self.validate_copy(frame, stride, bpp, cp, skip)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn detect_2d_drag(
+        &self,
+        frame: &[u8],
+        stride: usize,
+        bpp: usize,
+        dx0: usize,
+        dy0: usize,
+        dx1: usize,
+        dy1: usize,
+        skip: &[InclusiveRectangle],
+    ) -> Option<CopyRect> {
+        const ANCHOR_W: usize = 32;
+        let span_w = dx1.saturating_sub(dx0);
+        let span_h = dy1.saturating_sub(dy0);
+        if span_w < ANCHOR_W + 32 || span_h < 64 {
+            return None;
+        }
+        let anchor_bytes = ANCHOR_W * bpp;
+        let mut votes: HashMap<(i32, i32), (usize, usize, usize)> = HashMap::new();
+        for s in 0..8 {
+            let y = dy0 + (span_h * (2 * s + 1)) / 16;
+            if y >= self.height {
+                continue;
+            }
+            let f_base = y * stride;
+            // Find the actual changed horizontal span on this row, then sample
+            // its interior so a newly uncovered edge strip does not mask the
+            // moved window body.
+            let mut cx0 = None;
+            let mut cx1 = 0usize;
+            let mut x = dx0;
+            while x + 8 <= dx1 {
+                let off = f_base + x * bpp;
+                if frame[off..off + 8 * bpp] != self.shadow[off..off + 8 * bpp] {
+                    if cx0.is_none() {
+                        cx0 = Some(x);
+                    }
+                    cx1 = x + 8;
+                }
+                x += 8;
+            }
+            let Some(cx0) = cx0 else { continue };
+            let cw = cx1.saturating_sub(cx0);
+            if cw < ANCHOR_W + 16 {
+                continue;
+            }
+            let probes = [
+                cx0 + (cw - ANCHOR_W) / 2,
+                cx0 + (cw - ANCHOR_W) / 4,
+                cx0 + 3 * (cw - ANCHOR_W) / 4,
+            ];
+            let found_ax = probes.into_iter().find(|&px| {
+                let seg = &frame[f_base + px * bpp..f_base + px * bpp + anchor_bytes];
+                let old = &self.shadow[f_base + px * bpp..f_base + px * bpp + anchor_bytes];
+                seg != old && hash_non_uniform_row(seg, bpp).is_some()
+            });
+            let Some(ax) = found_ax else { continue };
+            let target = &frame[f_base + ax * bpp..f_base + ax * bpp + anchor_bytes];
+            let first4 = &target[..4.min(bpp)];
+            let max_x_start = self.width.saturating_sub(ANCHOR_W);
+
+            // Search outward from (0, 0) so small drag deltas (±14..±48 px) hit
+            // immediately and repeating textures do not match a far-away copy.
+            let mut matched = None;
+            'search: for abs_dy in 0..=48i32 {
+                let dys: &[i32] = if abs_dy == 0 { &[0] } else { &[abs_dy, -abs_dy] };
+                for &dy in dys {
+                    let sy = y as i32 - dy;
+                    if sy < 0 || sy as usize >= self.height {
+                        continue;
+                    }
+                    let s_base = (sy as usize) * stride;
+                    for abs_dx in 0..=192i32 {
+                        let dxs: &[i32] = if abs_dx == 0 { &[0] } else { &[abs_dx, -abs_dx] };
+                        for &dx in dxs {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            let sx = ax as i32 - dx;
+                            if sx < 0 || sx as usize > max_x_start {
+                                continue;
+                            }
+                            let off = s_base + (sx as usize) * bpp;
+                            if &self.shadow[off..off + first4.len()] == first4
+                                && &self.shadow[off..off + anchor_bytes] == target
+                            {
+                                matched = Some((dx, dy));
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(delta) = matched {
+                votes
+                    .entry(delta)
+                    .and_modify(|e| e.0 += 1)
+                    .or_insert((1, ax, y));
+            }
+        }
+
+        let (&(dx, dy), &(cnt, seed_x, seed_y)) = votes.iter().max_by_key(|(_, v)| v.0)?;
+        if cnt < 2 && dx == 0 {
+            return None;
+        }
+
+        // Expand vertically first across the 32-px interior anchor strip so we
+        // get the exact dialog height without bleeding into flat background on
+        // a single row; then expand horizontally across the full height.
+        let min_x = dx.max(0) as usize;
+        let max_x = (self.width as i32 + dx.min(0)) as usize;
+        let min_y = dy.max(0) as usize;
+        let max_y = (self.height as i32 + dy.min(0)) as usize;
+        let mut ry0 = seed_y;
+        while ry0 > min_y {
+            let ny = ry0 - 1;
+            if self.rows_match(frame, stride, bpp, seed_x, ny, (seed_x as i32 - dx) as usize, (ny as i32 - dy) as usize, ANCHOR_W, 1) {
+                ry0 = ny;
+            } else {
+                break;
+            }
+        }
+        let mut ry1 = seed_y + 1;
+        while ry1 < max_y {
+            if self.rows_match(frame, stride, bpp, seed_x, ry1, (seed_x as i32 - dx) as usize, (ry1 as i32 - dy) as usize, ANCHOR_W, 1) {
+                ry1 += 1;
+            } else {
+                break;
+            }
+        }
+        let h = ry1 - ry0;
+        if h < 64 {
+            return None;
+        }
+        let src_y0 = (ry0 as i32 - dy) as usize;
+        let mut rx0 = seed_x;
+        while rx0 > min_x {
+            let step = (rx0 - min_x).min(16);
+            let nx = rx0 - step;
+            if self.rows_match(frame, stride, bpp, nx, ry0, (nx as i32 - dx) as usize, src_y0, step, h) {
+                rx0 = nx;
+            } else {
+                while rx0 > min_x && self.rows_match(frame, stride, bpp, rx0 - 1, ry0, ((rx0 - 1) as i32 - dx) as usize, src_y0, 1, h) {
+                    rx0 -= 1;
+                }
+                break;
+            }
+        }
+        let mut rx1 = seed_x + ANCHOR_W;
+        while rx1 < max_x {
+            let step = (max_x - rx1).min(16);
+            if self.rows_match(frame, stride, bpp, rx1, ry0, (rx1 as i32 - dx) as usize, src_y0, step, h) {
+                rx1 += step;
+            } else {
+                while rx1 < max_x && self.rows_match(frame, stride, bpp, rx1, ry0, (rx1 as i32 - dx) as usize, src_y0, 1, h) {
+                    rx1 += 1;
+                }
+                break;
+            }
+        }
+
+        let cp = CopyRect {
+            dst_x: rx0,
+            dst_y: ry0,
+            src_x: (rx0 as i32 - dx) as usize,
+            src_y: src_y0,
+            w: rx1 - rx0,
+            h,
+        };
+        self.validate_copy(frame, stride, bpp, cp, skip)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rows_match(
+        &self,
+        frame: &[u8],
+        stride: usize,
+        bpp: usize,
+        dst_x: usize,
+        dst_y: usize,
+        src_x: usize,
+        src_y: usize,
+        w: usize,
+        h: usize,
+    ) -> bool {
+        let row_bytes = w * bpp;
+        for r in 0..h {
+            let d_off = (dst_y + r) * stride + dst_x * bpp;
+            let s_off = (src_y + r) * stride + src_x * bpp;
+            if frame[d_off..d_off + row_bytes] != self.shadow[s_off..s_off + row_bytes] {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn validate_copy(
+        &self,
+        frame: &[u8],
+        stride: usize,
+        bpp: usize,
+        cp: CopyRect,
+        skip: &[InclusiveRectangle],
+    ) -> Option<CopyRect> {
+        if cp.w < 64 || cp.h < 64 || cp.w * cp.h < 8_192 || (cp.src_x == cp.dst_x && cp.src_y == cp.dst_y) {
+            return None;
+        }
+        if cp.src_x + cp.w > self.width
+            || cp.src_y + cp.h > self.height
+            || cp.dst_x + cp.w > self.width
+            || cp.dst_y + cp.h > self.height
+        {
+            return None;
+        }
+        let overlaps_skip = |x: usize, y: usize, w: usize, h: usize| {
+            skip.iter().any(|r| {
+                x <= usize::from(r.right)
+                    && x + w > usize::from(r.left)
+                    && y <= usize::from(r.bottom)
+                    && y + h > usize::from(r.top)
+            })
+        };
+        if overlaps_skip(cp.src_x, cp.src_y, cp.w, cp.h) || overlaps_skip(cp.dst_x, cp.dst_y, cp.w, cp.h) {
+            return None;
+        }
+        let stx0 = cp.src_x / TILE;
+        let stx1 = (cp.src_x + cp.w - 1) / TILE;
+        let sty0 = cp.src_y / TILE;
+        let sty1 = (cp.src_y + cp.h - 1) / TILE;
+        for ty in sty0..=sty1 {
+            for tx in stx0..=stx1 {
+                if self.force[ty * self.cols + tx] {
+                    return None;
+                }
+            }
+        }
+        let row_bytes = cp.w * bpp;
+        let mut changed_rows = 0usize;
+        let step = (cp.h / 32).max(1);
+        let mut sampled = 0usize;
+        for r in (0..cp.h).step_by(step) {
+            sampled += 1;
+            let off = (cp.dst_y + r) * stride + cp.dst_x * bpp;
+            if frame[off..off + row_bytes] != self.shadow[off..off + row_bytes] {
+                changed_rows += 1;
+            }
+        }
+        if changed_rows * 5 < sampled {
+            return None;
+        }
+        if !self.rows_match(frame, stride, bpp, cp.dst_x, cp.dst_y, cp.src_x, cp.src_y, cp.w, cp.h) {
+            return None;
+        }
+        Some(cp)
+    }
+
+    fn apply_copy(&mut self, cp: CopyRect, stride: usize, bpp: usize) {
+        let row_bytes = cp.w * bpp;
+        let stx0 = cp.src_x / TILE;
+        let stx1 = (cp.src_x + cp.w - 1) / TILE;
+        let sty0 = cp.src_y / TILE;
+        let sty1 = (cp.src_y + cp.h - 1) / TILE;
+        let mut src_lossy = false;
+        for ty in sty0..=sty1 {
+            for tx in stx0..=stx1 {
+                if self.lossy[ty * self.cols + tx] {
+                    src_lossy = true;
+                }
+            }
+        }
+        if cp.dst_y > cp.src_y {
+            for r in (0..cp.h).rev() {
+                let s = (cp.src_y + r) * stride + cp.src_x * bpp;
+                let d = (cp.dst_y + r) * stride + cp.dst_x * bpp;
+                self.shadow.copy_within(s..s + row_bytes, d);
+            }
+        } else {
+            for r in 0..cp.h {
+                let s = (cp.src_y + r) * stride + cp.src_x * bpp;
+                let d = (cp.dst_y + r) * stride + cp.dst_x * bpp;
+                self.shadow.copy_within(s..s + row_bytes, d);
+            }
+        }
+        if src_lossy {
+            let dtx0 = cp.dst_x / TILE;
+            let dtx1 = (cp.dst_x + cp.w - 1) / TILE;
+            let dty0 = cp.dst_y / TILE;
+            let dty1 = (cp.dst_y + cp.h - 1) / TILE;
+            for ty in dty0..=dty1 {
+                for tx in dtx0..=dtx1 {
+                    self.lossy[ty * self.cols + tx] = true;
+                }
+            }
+        }
     }
 
     /// Emit an encoded tile, storing larger lossless PNGs in the browser's tile
@@ -420,6 +899,45 @@ impl Tiles {
         }
         (top != usize::MAX).then_some((left, top, right, bottom))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyRect {
+    dst_x: usize,
+    dst_y: usize,
+    src_x: usize,
+    src_y: usize,
+    w: usize,
+    h: usize,
+}
+
+fn put_copy(out: &mut Vec<u8>, cp: CopyRect) {
+    let mut buf = [0u8; 8];
+    buf[0..2].copy_from_slice(&(cp.src_x as u16).to_le_bytes());
+    buf[2..4].copy_from_slice(&(cp.src_y as u16).to_le_bytes());
+    buf[4..6].copy_from_slice(&(cp.w as u16).to_le_bytes());
+    buf[6..8].copy_from_slice(&(cp.h as u16).to_le_bytes());
+    put_tile(out, cp.dst_x, cp.dst_y, FMT_COPY, &buf);
+}
+
+/// Fast 64-bit FNV-1a hash of a pixel row, returning `None` if every pixel in
+/// the slice has the exact same RGB colour (uniform/background rows).
+fn hash_non_uniform_row(row: &[u8], bpp: usize) -> Option<u64> {
+    if row.len() < bpp * 2 {
+        return None;
+    }
+    let first = &row[..3];
+    let mut uniform = true;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for px in row.chunks_exact(bpp) {
+        if &px[..3] != first {
+            uniform = false;
+        }
+        let v = u64::from(px[0]) | (u64::from(px[1]) << 8) | (u64::from(px[2]) << 16);
+        h ^= v;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (!uniform).then_some(h)
 }
 
 fn put_tile(out: &mut Vec<u8>, x: usize, y: usize, fmt: u8, data: &[u8]) {
@@ -757,6 +1275,18 @@ mod tests {
                         let (pw, ph, buf) = self.cache.get(&slot).expect("cache slot must exist").clone();
                         self.blit(x, y, pw, ph, &buf);
                     }
+                    FMT_COPY => {
+                        let sx = u16::from_le_bytes([data[0], data[1]]) as usize;
+                        let sy = u16::from_le_bytes([data[2], data[3]]) as usize;
+                        let pw = u16::from_le_bytes([data[4], data[5]]) as usize;
+                        let ph = u16::from_le_bytes([data[6], data[7]]) as usize;
+                        let mut tmp = vec![0u8; pw * ph * 3];
+                        for row in 0..ph {
+                            let s = ((sy + row) * self.w + sx) * 3;
+                            tmp[row * pw * 3..(row + 1) * pw * 3].copy_from_slice(&self.rgb[s..s + pw * 3]);
+                        }
+                        self.blit(x, y, pw, ph, &tmp);
+                    }
                     FMT_JPEG => {}
                     other => panic!("unexpected tile fmt {other}"),
                 }
@@ -1009,5 +1539,77 @@ mod tests {
         let (pw, ph, pdecoded) = decode_png_rgb(&photo_png);
         assert_eq!((pw, ph), (w, h));
         assert_eq!(pdecoded, photo_rgb);
+    }
+
+    #[test]
+    fn exact_copy_scroll_and_2d_drag_are_bit_exact_and_tiny() {
+        let (w, h) = (1024usize, 768usize);
+        let make_row = |row_id: usize| -> Vec<u8> {
+            let mut row = vec![0u8; w * 4];
+            let bg = if row_id % 2 == 0 { [255, 255, 255, 255] } else { [238, 242, 248, 255] };
+            for x in 0..w {
+                let ink = ((x / 3 + row_id * 13) ^ (row_id * 7 + x / 17)) % 19 == 0 && x > 20 && x < w - 20;
+                row[x * 4..x * 4 + 4].copy_from_slice(if ink { &[20, 24, 32, 255] } else { &bg });
+            }
+            row
+        };
+        let mut frame1 = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            frame1.extend_from_slice(&make_row(y));
+        }
+
+        let mut tiles = Tiles::new(w as u16, h as u16, frame1.len(), true);
+        let mut browser = VirtualBrowser::new(w, h);
+        tiles.mark(&whole(w as u16, h as u16));
+        let b1 = tiles.next_batch(&frame1, w * 4, 4, 1, 64 * 1024 * 1024, false, &[]).unwrap();
+        browser.apply_batch(&b1);
+        browser.assert_matches_rgba(&frame1);
+
+        // 1. Vertical scroll down by 200 rows inside [40..720]: 480 rows shift verbatim.
+        let mut frame2 = frame1.clone();
+        for y in 40..520 {
+            let src = (y + 200) * w * 4;
+            let dst = y * w * 4;
+            frame2[dst..dst + w * 4].copy_from_slice(&frame1[src..src + w * 4]);
+        }
+        for y in 520..720 {
+            let dst = y * w * 4;
+            frame2[dst..dst + w * 4].copy_from_slice(&make_row(y + 1000));
+        }
+        tiles.mark(&whole(w as u16, h as u16));
+        let b2 = tiles.next_batch(&frame2, w * 4, 4, 2, 64 * 1024 * 1024, false, &[]).unwrap();
+        let ops2 = tiles_of(&b2);
+        assert_eq!(ops2[0].2, FMT_COPY, "vertical scroll must emit FMT_COPY first");
+        browser.apply_batch(&b2);
+        browser.assert_matches_rgba(&frame2);
+
+        // 2. Horizontal 2D drag of a 320x220 patterned dialog box right by +24 px.
+        let mut frame3 = frame2.clone();
+        for y in 120..340 {
+            for x in 100..420 {
+                let p = (y * w + x) * 4;
+                let ink = (((x * 7 + y * 13) ^ (x / 5 + y * 3)) % 17) < 4;
+                frame3[p..p + 4].copy_from_slice(if ink { &[30, 80, 150, 255] } else { &[250, 252, 255, 255] });
+            }
+        }
+        tiles.mark(&whole(w as u16, h as u16));
+        let b3 = tiles.next_batch(&frame3, w * 4, 4, 3, 64 * 1024 * 1024, false, &[]).unwrap();
+        browser.apply_batch(&b3);
+        browser.assert_matches_rgba(&frame3);
+
+        let mut frame4 = frame2.clone();
+        for y in 120..340 {
+            for x in 124..444 {
+                let src = (y * w + (x - 24)) * 4;
+                let dst = (y * w + x) * 4;
+                frame4[dst..dst + 4].copy_from_slice(&frame3[src..src + 4]);
+            }
+        }
+        tiles.mark(&InclusiveRectangle { left: 100, top: 120, right: 444, bottom: 340 });
+        let b4 = tiles.next_batch(&frame4, w * 4, 4, 4, 64 * 1024 * 1024, false, &[]).unwrap();
+        let ops4 = tiles_of(&b4);
+        assert_eq!(ops4[0].2, FMT_COPY, "horizontal window drag must emit FMT_COPY first");
+        browser.apply_batch(&b4);
+        browser.assert_matches_rgba(&frame4);
     }
 }
