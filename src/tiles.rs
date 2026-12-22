@@ -438,6 +438,14 @@ impl Tiles {
         }
     }
 
+    /// Seed the 2D drag/scroll detector with a `(dx, dy)` hint from Windows'
+    /// EGFX `SurfaceToSurface` copy commands so exact `FMT_COPY` matches in O(1).
+    pub fn set_drag_hint(&mut self, hint: Option<(i32, i32)>) {
+        if let Some(delta) = hint {
+            self.last_drag_delta = Some(delta);
+        }
+    }
+
     /// Take and reset accumulated per-stage CPU timings.
     pub fn take_profile(&mut self) -> TileProfile {
         std::mem::take(&mut self.profile)
