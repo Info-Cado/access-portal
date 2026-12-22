@@ -380,7 +380,7 @@ bottom of the left menu:
     second folder (another drive, OneDrive…); **Back up now**; **Restore** puts
     one back and restarts the app (what was there is saved first). Users'
     files aren't included. Before an update changes the database, one more
-    copy is made (see *Going back after an update* below);
+    copy is made (see *Going back after an update* above);
   - *Updates* — the version and **Check now** (updates always install by themselves).
 
 ### Miracle's backup folder
