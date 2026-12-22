@@ -103,8 +103,8 @@ pub struct Target {
 
 /// What a session needs besides the connection itself.
 struct Extras {
-    /// Finished print jobs, saved in the user's folder.
-    printed: std::sync::mpsc::Receiver<crate::print::PrintedFile>,
+    /// Print jobs to tell the browser about.
+    prints: Option<crate::print::Connection>,
     /// Sound from the session.
     sound: std::sync::mpsc::Receiver<crate::sound::Block>,
     /// The user's microphone and camera.
@@ -557,7 +557,8 @@ impl CliprdrBackend for ClipBackend {
 #[cfg(windows)]
 fn drive_channel(
     dir: &std::path::Path,
-    printed: std::sync::mpsc::Sender<crate::print::PrintedFile>,
+    prints: &crate::print::Connection,
+    account: &str,
 ) -> anyhow::Result<ironrdp_rdpdr::Rdpdr> {
     use ironrdp_rdpdr::{RdpdrBackendFactory as _, RdpdrDrive};
     use ironrdp_rdpdr_native::{RedirectedDrive, WindowsRdpdrBackendFactory, FIRST_NAMED_DRIVE_DEVICE_ID};
@@ -569,14 +570,7 @@ fn drive_channel(
     let (backend, drives) = product.into_parts();
     let drives = drives.into_iter().map(RdpdrDrive::into_parts).collect();
     // Printing rides on the same channel: jobs land in the same folder as PDFs.
-    let backend = Box::new(crate::print::Backend::new(backend, dir.to_path_buf(), printed));
-    Ok(ironrdp_rdpdr::Rdpdr::new(backend, "access-portal".to_owned())
-        .with_drives(Some(drives))
-        .with_printer_driver(
-            crate::print::PRINTER_DEVICE_ID,
-            crate::print::PRINTER_NAME.to_owned(),
-            crate::print::PRINTER_DRIVER.to_owned(),
-        ))
+    Ok(crate::print::Backend::new(backend, prints, account).channel().with_drives(Some(drives)))
 }
 
 /// Encode queued messages of one static channel into a frame for the host.
@@ -681,12 +675,12 @@ fn config(target: &Target) -> Config {
 #[allow(clippy::type_complexity)]
 async fn connect(
     target: &Target,
+    #[cfg_attr(not(windows), allow(unused_variables))] prints: Option<&crate::print::Connection>,
 ) -> anyhow::Result<(
     ConnectionResult,
     TlsFramed,
     std::sync::mpsc::Receiver<ClipEvent>,
     Option<crate::gfx::SharedRef>,
-    std::sync::mpsc::Receiver<crate::print::PrintedFile>,
     std::sync::mpsc::Receiver<crate::sound::Block>,
     crate::devices::SharedRef,
 )> {
@@ -700,8 +694,6 @@ async fn connect(
 
     let mut framed = MovableTokioFramed::new(tcp);
     let (clip_tx, clip_rx) = std::sync::mpsc::channel();
-    #[allow(unused_variables)]
-    let (print_tx, print_rx) = std::sync::mpsc::channel();
     #[allow(unused_mut)]
     let (sound_tx, sound_rx) = std::sync::mpsc::channel();
     // Display control lets the session follow the browser window's size.
@@ -730,8 +722,8 @@ async fn connect(
         // only starts device redirection when it is there.
         .with_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(crate::sound::Backend::new(sound_tx, false))));
     #[cfg(windows)]
-    if let Some(dir) = &target.files_dir {
-        match drive_channel(dir, print_tx) {
+    if let (Some(dir), Some(prints)) = (&target.files_dir, prints) {
+        match drive_channel(dir, prints, &target.username) {
             Ok(rdpdr) => connector.attach_static_channel(rdpdr),
             Err(e) => tracing::warn!("file sharing disabled for {}: {e:#}", target.username),
         }
@@ -764,7 +756,7 @@ async fn connect(
     .map_err(|e| anyhow!("RDP sign-in failed: {e:#}"))?;
 
     let result = outcome.into_connected().map_err(|e| anyhow!("{e:#}"))?;
-    Ok((result, framed, clip_rx, gfx_shared, print_rx, sound_rx, devices))
+    Ok((result, framed, clip_rx, gfx_shared, sound_rx, devices))
 }
 
 /// Run one RDP session for one browser tab. Returns when either side closes,
@@ -778,10 +770,11 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
         target.video_ok = false;
     }
     tracing::debug!("session for {}: local network {}", target.username, target.lan);
-    let connected = connect(&target).await;
-    let connected = connected.map(|(result, framed, clip_rx, gfx, printed, sound, devices)| {
+    let prints = target.files_dir.as_deref().map(crate::print::Connection::new);
+    let connected = connect(&target, prints.as_ref()).await;
+    let connected = connected.map(|(result, framed, clip_rx, gfx, sound, devices)| {
         let extras = Extras {
-            printed,
+            prints,
             sound,
             devices,
             kick: target.kick.clone(),
@@ -1529,12 +1522,13 @@ async fn session(
             };
             send_json(io, msg).await?;
         }
-        // Print jobs finished since the last turn: offer them in the browser.
-        while let Ok(job) = extras.printed.try_recv() {
-            if let Some(actor) = &extras.actor {
+        // Print jobs finished since the last turn, and any left from before.
+        for offer in extras.prints.iter_mut().flat_map(|p| p.due()) {
+            let job = offer.entry;
+            if let Some(actor) = extras.actor.as_ref().filter(|_| offer.log) {
                 actor.spawn("print", format!("{} ({})", job.name, size_text(job.size as u64)));
             }
-            send_json(io, json!({"t": "print", "name": job.name, "size": job.size})).await?;
+            send_json(io, json!({"t": "print", "id": job.id, "name": job.name, "size": job.size, "error": job.error, "again": offer.again})).await?;
         }
         // Clipboard events queued while the last PDU was processed.
         while let Ok(event) = clip_rx.try_recv() {

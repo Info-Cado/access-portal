@@ -219,9 +219,10 @@
 
   test("6 the print card and the menu do not cover each other", async function () {
     var P = await open();
-    var card = P.d.createElement("div"); card.id = "prints"; card.textContent = "Print";
-    card.style.cssText = "position:fixed;left:50%;bottom:76px;z-index:26;width:300px;height:56px;margin-left:-150px";
-    P.d.body.appendChild(card);
+    P.w.__ws.onmessage({ data: JSON.stringify({ t: "print", id: "test", error: "Print job too large" }) });
+    var card = P.q("#prints > div");
+    ok(card && P.shown(card), "no print card");
+    ok(card.querySelector("button").getBoundingClientRect().height >= 44, "small button on the card");
     ok(card.getBoundingClientRect().top < 40, "card is not at the top on a phone");
     ok(card.getBoundingClientRect().bottom <= P.q("#fab").getBoundingClientRect().top, "card covers the menu button");
     await P.click("#fab");

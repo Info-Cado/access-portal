@@ -694,9 +694,26 @@ function Auto-Repair {
   finally { Exit-Repair }
 }
 
+# ---------------------------------------------------------------- PDF printer
+# The 'pdf' fix may have to switch the Windows feature off and on again. A run
+# can be stopped in between, so a marker makes the next check or fix finish it.
+$pdfFeature = 'Printing-PrintToPDFServices-Features'
+$pdfOff = Join-Path $env:ProgramData 'AccessPortal\pdf-printer-off'
+function Restore-PdfFeature {
+  $needs = (Enable-WindowsOptionalFeature -Online -FeatureName $pdfFeature -NoRestart -ErrorAction Stop).RestartNeeded
+  Remove-Item $pdfOff -Force -ErrorAction SilentlyContinue
+  $needs
+}
+# After a run that was stopped with the feature off. Under the repairs' lock:
+# while another one holds it, that one is at work and this can wait.
+function Resume-PdfRepair {
+  if (-not ((Test-Path $pdfOff) -and (Test-Admin) -and (Enter-Repair))) { return }
+  try { Restore-PdfFeature | Out-Null } finally { Exit-Repair }
+}
+
 # ---------------------------------------------------------------- fixes
 function Fix($id) {
-  if ($id -notin 'rdp', 'wrapper', 'wrapper-repair') { Fix-Now $id; return }
+  if ($id -notin 'rdp', 'wrapper', 'wrapper-repair', 'pdf') { Fix-Now $id; return }
   if (-not (Enter-Repair)) { throw 'A repair is already running. Try again in a few minutes.' }
   try { Fix-Now $id } finally { Exit-Repair }
 }
@@ -728,7 +745,28 @@ function Fix-Now($id) {
       }
     }
     'pdf' {
-      Enable-WindowsOptionalFeature -Online -FeatureName 'Printing-PrintToPDFServices-Features' -NoRestart -ErrorAction Stop | Out-Null
+      Set-Service Spooler -StartupType Automatic
+      Start-Service Spooler
+      $driver = 'Microsoft Print To PDF'
+      $restart = (Enable-WindowsOptionalFeature -Online -FeatureName $pdfFeature -NoRestart -ErrorAction Stop).RestartNeeded
+      # The feature can be on while the driver is gone (someone removed it).
+      if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+        try { Add-PrinterDriver -Name $driver -ErrorAction Stop }
+        catch {
+          # Switching the feature off removes its printer, and with it the
+          # owner's default printer if that was the one. Only do it when there
+          # is no printer to lose.
+          if (Get-Printer -Name $driver -ErrorAction SilentlyContinue) { throw "Restart Windows, then try again: $driver has no driver." }
+          New-Item -ItemType Directory -Force -Path (Split-Path $pdfOff) | Out-Null
+          Set-Content $pdfOff 'Access Portal switched this feature off to repair it.'
+          $off = (Disable-WindowsOptionalFeature -Online -FeatureName $pdfFeature -NoRestart -ErrorAction Stop).RestartNeeded
+          $on = Restore-PdfFeature
+          $restart = $restart -or $off -or $on
+        }
+      }
+      if ($restart -and -not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+        throw 'Restart Windows to finish installing Microsoft Print to PDF.'
+      }
     }
     'policies' {
       foreach ($w in $wanted) {
@@ -790,8 +828,8 @@ function Checks {
 
   $pdf = [bool](Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)
   $list += [ordered]@{ id = 'pdf'; label = 'Printing to the browser works'; ok = $pdf
-    detail = $(if ($pdf) { "Windows' PDF printer driver is installed." } else { "Windows' Microsoft Print to PDF feature is turned off." })
-    fix = 'Turn on Microsoft Print to PDF.'; restarts = $false }
+    detail = $(if ($pdf) { "Windows' PDF printer driver is installed." } else { "Windows' Microsoft Print to PDF driver is missing." })
+    fix = 'Install Microsoft Print to PDF.'; restarts = $false }
 
   # Windows Home's licence turns these off for Remote Desktop sessions, in
   # services RDP Wrapper doesn't touch; Pro and Enterprise allow them.
@@ -855,11 +893,13 @@ if ($env:AP_ACTION -eq 'info') {
 }
 
 if ($env:AP_ACTION -in 'auto', 'recover') {
+  if ($env:AP_ACTION -eq 'recover') { try { Resume-PdfRepair } catch {} }
   ConvertTo-Json -InputObject $(if ($env:AP_ACTION -eq 'auto') { Auto-Repair } else { Recover-Stopped }) -Compress
   return
 }
 
 $errors = @{}
+try { Resume-PdfRepair } catch { $errors['pdf'] = $_.Exception.Message }
 if ($env:AP_ACTION -eq 'fix') {
   if (-not (Test-Admin)) { $errors['admin'] = 'Access Portal is not running as administrator.' }
   else {
