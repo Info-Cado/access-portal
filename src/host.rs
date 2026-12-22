@@ -1186,7 +1186,10 @@ mod imp {
                 // The account can give its task rights that forbid turning it
                 // off; an administrator can still delete it.
                 Ok(_) if task.delete() => done.push(format!("Deleted the account's scheduled task {path}, which could not be turned off")),
-                Ok(_) => refused.push(format!("The scheduled task {path} of {name} could not be turned off or deleted.")),
+                Ok(_) => refused.push(format!(
+                    "The scheduled task {path} of {name} could not be turned off or deleted. Delete it in Task Scheduler, or give the \
+                     person a new Windows account."
+                )),
             }
         });
         if let Err(e) = looked {
