@@ -1199,6 +1199,14 @@ pub fn file_names(path: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
+/// Which file a path leads to (see [`file_id`]) and how many names it has.
+pub fn file_info(path: &Path) -> Result<((u32, u64), u32)> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let h = open_for_query(path, fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS, true)?;
+    let info = handle_info(&h, path)?;
+    Ok((id_of(&info), info.nNumberOfLinks))
+}
+
 /// A file or folder held open to change its permissions: whatever happens to
 /// its name meanwhile, the change reaches this one and nothing else.
 pub struct Held(OwnedHandle);
@@ -1225,6 +1233,39 @@ pub fn hold(path: &Path, id: (u32, u64)) -> Result<Option<Held>> {
 }
 
 impl Held {
+    /// The held file's permission list, as [`dacl_sddl`] gives it.
+    pub fn dacl_sddl(&self) -> Result<String> {
+        use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+        let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+        let rc = unsafe {
+            GetSecurityInfo(self.0 .0, SE_FILE_OBJECT, sec::DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd)
+        };
+        if rc != 0 {
+            bail!("reading permissions: {}", error_text(rc));
+        }
+        let text = sd_to_sddl(sd);
+        unsafe { LocalFree(sd) };
+        text
+    }
+
+    /// Store this list on the held file exactly as written: nothing is taken
+    /// from a parent folder, and nothing is passed to any other file.
+    pub fn store_dacl(&self, sddl: &str) -> Result<()> {
+        let sd = OwnedSd::parse(sddl)?;
+        // Keeps the note that the list was worked out from a parent.
+        let head = &sddl[..sddl.find('(').unwrap_or(sddl.len())];
+        if head.contains("AI") {
+            let bit = sec::SE_DACL_AUTO_INHERIT_REQ | sec::SE_DACL_AUTO_INHERITED;
+            if unsafe { sec::SetSecurityDescriptorControl(sd.0, bit, bit) } == 0 {
+                bail!("preparing permissions: {}", error_text(unsafe { GetLastError() }));
+            }
+        }
+        if unsafe { sec::SetKernelObjectSecurity(self.0 .0, sec::DACL_SECURITY_INFORMATION, sd.0) } == 0 {
+            bail!("Could not set permissions: {}", error_text(unsafe { GetLastError() }));
+        }
+        Ok(())
+    }
+
     /// Like [`set_dacl`], on the held file.
     pub fn set_dacl(&self, sddl: &str, protected: bool) -> Result<()> {
         use windows_sys::Win32::Security::Authorization::{SetSecurityInfo, SE_FILE_OBJECT};

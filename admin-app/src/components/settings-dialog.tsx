@@ -50,7 +50,7 @@ export function SettingsDialog({
   setup: SetupState
 }) {
   const current = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0]
-  const setupProblems = setup.checks?.filter((c) => !c.ok).length ?? 0
+  const setupProblems = setup.checks?.filter((c) => !c.ok && !c.warn).length ?? 0
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

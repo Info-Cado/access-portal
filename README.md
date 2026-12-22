@@ -395,16 +395,20 @@ with a Miracle app write backups but not open the finished ones
 
 - Administrators keep everything. **To restore**, an administrator opens Miracle
   on the computer and restores as usual; "Run as administrator" is not needed.
-- Accounts of this computer that are not restricted by the portal and have no
-  Miracle app keep what the folder gave everyone. (The portal only looks into
-  the settings of its own accounts to tell.) A new account gets it within
-  5 minutes.
+- **Unrestricted accounts** without a Miracle app keep what the folder gave
+  everyone. That means an account of this computer that the portal has recorded
+  as Full desktop, or has never restricted. A new account gets it within 5
+  minutes. The portal keeps this record by account in the registry
+  (`HKLM\SOFTWARE\AccessPortal\Accounts`, administrators only). It fills the
+  record once, at start; the check itself never opens an account's settings file.
+  A restriction set by hand, outside the portal, is seen only while that
+  account is signed in.
 - An account with a Miracle app follows the table above everywhere, also when
   used directly, and even if it could open backups before.
 - These lose access: restricted accounts without a Miracle app; work or Microsoft
   accounts that have never signed in here; service accounts without a profile;
-  people who reach the folder over a network share; and, until the next check,
-  an account whose desktop setting could not be read.
+  people who reach the folder over a network share; and an account whose
+  restriction could not be told.
 
 **How it behaves**
 
@@ -418,10 +422,21 @@ with a Miracle app write backups but not open the finished ones
   Removing Access Portal does not do this: remove the Miracle apps first.
 - The folder is left alone, with an error, if a Miracle account would still get
   in through a group. Links to other folders inside it are not followed. A file
-  that also has a name outside it (a hard link) has one set of permissions, so
-  it follows the folder under both names; the log names it. If
-  someone with the right resets permissions where the other name is, the backup
-  can be opened for up to 5 minutes.
+  inside that the portal is shut out of is passed over and named in the log.
+- A file with a second name (a hard link) has one set of permissions under all
+  its names.
+  - A **backup made in the folder** and linked outside stays closed. If someone
+    with the right resets permissions at the other name, it can be opened for up
+    to 5 minutes.
+  - **Any other file linked in** belongs to someone else. The portal keeps the
+    permissions it has, so the folder's never reach it, and shows the
+    administrator a warning. Such a file stays as readable as it was. This also
+    holds for backups that already had a second name when the folder was first
+    closed. While it is linked in, it does not follow later changes of its own
+    parent folder.
+  - A link made in the instant between the portal's look and Windows passing the
+    folder's permissions down (at a start or an admin change) is not held back.
+- The check every 5 minutes reads every file: about 8 seconds for 20,000.
 - Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
   deletes it. The portal removes one that was left behind, which would otherwise
   stop other users' backups.

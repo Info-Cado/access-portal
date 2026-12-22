@@ -330,6 +330,68 @@ pub async fn add_backup_child(pool: &SqlitePool, folder: &str, child: &Child) ->
     Ok(())
 }
 
+/// The files known to be backups made in `folder`, as (volume, file).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn backup_own(pool: &SqlitePool, folder: &str) -> Result<std::collections::HashSet<(i64, i64)>> {
+    Ok(sqlx::query_as::<_, (i64, i64)>("SELECT volume, file FROM backup_own WHERE folder = ?")
+        .bind(folder)
+        .fetch_all(pool)
+        .await?
+        .into_iter()
+        .collect())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn add_backup_own(pool: &SqlitePool, folder: &str, ids: &[(i64, i64)]) -> Result<()> {
+    let mut all = pool.begin().await?;
+    for (volume, file) in ids {
+        sqlx::query("INSERT OR IGNORE INTO backup_own (folder, volume, file) VALUES (?, ?, ?)")
+            .bind(folder)
+            .bind(volume)
+            .bind(file)
+            .execute(&mut *all)
+            .await?;
+    }
+    all.commit().await?;
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn backup_kept(pool: &SqlitePool, folder: &str) -> Result<Vec<Child>> {
+    Ok(sqlx::query_as::<_, Child>("SELECT path, original, volume, file FROM backup_kept WHERE folder = ?")
+        .bind(folder)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Every file of someone else linked into a backup folder, by path.
+pub async fn backup_kept_paths(pool: &SqlitePool) -> Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT path FROM backup_kept ORDER BY path").fetch_all(pool).await?)
+}
+
+/// Keeps the permissions stored first; the path follows the file.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn add_backup_kept(pool: &SqlitePool, folder: &str, child: &Child) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO backup_kept (folder, path, original, volume, file) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (volume, file) DO UPDATE SET folder = excluded.folder, path = excluded.path",
+    )
+    .bind(folder)
+    .bind(&child.path)
+    .bind(&child.original)
+    .bind(child.volume)
+    .bind(child.file)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn remove_backup_kept(pool: &SqlitePool, volume: i64, file: i64) -> Result<()> {
+    sqlx::query("DELETE FROM backup_kept WHERE volume = ? AND file = ?").bind(volume).bind(file).execute(pool).await?;
+    Ok(())
+}
+
 /// Keeps what was stored first: that is what the folder goes back to.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn add_backup_folder(pool: &SqlitePool, folder: &str, original: &str) -> Result<()> {
@@ -343,7 +405,9 @@ pub async fn add_backup_folder(pool: &SqlitePool, folder: &str, original: &str) 
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn remove_backup_folder(pool: &SqlitePool, folder: &str) -> Result<()> {
-    sqlx::query("DELETE FROM backup_children WHERE folder = ?").bind(folder).execute(pool).await?;
+    for table in ["backup_children", "backup_own", "backup_kept"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE folder = ?")).bind(folder).execute(pool).await?;
+    }
     sqlx::query("DELETE FROM backup_folders WHERE folder = ?").bind(folder).execute(pool).await?;
     Ok(())
 }
