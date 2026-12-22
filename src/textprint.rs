@@ -155,14 +155,11 @@ fn decode(data: &[u8]) -> Result<Option<Vec<u8>>, Converted> {
         });
         char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect::<String>()
     };
-    // Without a mark, UTF-16 shows itself by every other byte being zero.
-    let start = &data[..data.len().min(4096)];
-    let zeros = start.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
     let text: std::borrow::Cow<str> = if let Some(rest) = data.strip_prefix(b"\xff\xfe") {
         utf16(false, rest).into()
     } else if let Some(rest) = data.strip_prefix(b"\xfe\xff") {
         utf16(true, rest).into()
-    } else if start.len() >= 8 && zeros * 10 > start.len() / 2 * 6 && reads_as_utf16(data) {
+    } else if reads_as_utf16(data) {
         utf16(false, data).into()
     } else if let Some(rest) = data.strip_prefix(b"\xef\xbb\xbf") {
         String::from_utf8_lossy(rest)
@@ -194,12 +191,31 @@ fn decode(data: &[u8]) -> Result<Option<Vec<u8>>, Converted> {
     Ok(Some(out))
 }
 
-/// Zeros alone prove nothing: a logo's picture bytes are mostly zero too. So no
-/// printer codes anywhere, and the other half of the bytes plain text.
+/// UTF-16 without a mark. Its two-byte units are Latin letters, Indian ones or
+/// punctuation, and the spaces and line ends between have a zero byte, which DOS
+/// text never has. Zeros alone prove nothing (a logo's picture is mostly zeros),
+/// so no printer codes anywhere either.
 fn reads_as_utf16(data: &[u8]) -> bool {
-    let start = &data[..data.len().min(4096)];
-    let plain = start.iter().step_by(2).filter(|&&b| matches!(b, 0x20..=0x7e | b'\r' | b'\n' | b'\t' | 0x0c)).count();
-    !data.contains(&0x1b) && plain * 10 > start.len().div_ceil(2) * 8
+    let (mut units, mut known, mut plain) = (0, 0, 0);
+    let mut gujarati = std::collections::BTreeSet::new();
+    for pair in data[..data.len().min(4096)].chunks_exact(2) {
+        units += 1;
+        match (pair[1], pair[0]) {
+            (0, 0x20..=0x7e | 0xa0.. | b'\r' | b'\n' | b'\t' | 0x0c) => plain += 1,
+            (0x0a, low @ 0x81..) => {
+                gujarati.insert(low);
+            }
+            // Devanagari to Malayalam, other alphabets, signs and box lines.
+            (0x01..=0x06 | 0x09..=0x0d | 0x20..=0x25, _) => {}
+            _ => continue,
+        }
+        known += 1;
+    }
+    // Letters alone, with no space between: Gujarati's cannot be DOS lines.
+    let letters = gujarati.len() >= 3 && plain == 0 && known == units;
+    // Mostly zeros is UTF-16 too, whatever alphabet the rest is.
+    let mixed = known * 20 >= units * 19 && (plain * 20 >= units || letters);
+    units >= 4 && !data.contains(&0x1b) && (mixed || plain * 10 >= units * 6)
 }
 
 /// How many bytes follow an ESC command which carries a picture.
@@ -895,4 +911,24 @@ mod tests {
 
     #[global_allocator]
     static COUNTING: Counting = Counting;
+
+    #[test]
+    fn utf16_without_a_mark_is_never_printed_as_signs() {
+        let wide = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        let mixed: String = (0..30).map(|i| format!("Item {i:02} \u{aae}\u{abe}\u{ab2} \u{ab8}\u{abe}\u{aae}\u{abe}\u{aa8} Qty 2 Rs. 1,250.00\r\n")).collect();
+        for text in [
+            mixed.as_str(),
+            "\u{a97}\u{ac1}\u{a9c}\u{ab0}\u{abe}\u{aa4}\u{ac0} \u{aac}\u{abf}\u{ab2}\r\n\u{aae}\u{abe}\u{ab2} \u{ab8}\u{abe}\u{aae}\u{abe}\u{aa8}\r\n",
+            "\u{a97}\u{ac1}\u{a9c}\u{ab0}\u{abe}\u{aa4}",
+            "\u{939}\u{93f}\u{928}\u{94d}\u{926}\u{940} \u{92c}\u{93f}\u{932}\r\nTotal 100\r\n",
+            "\u{915}\u{941}\u{932} \u{930}\u{93e}\u{936}\u{93f} \u{20b9}100\r\n",
+        ] {
+            assert_eq!(to_pdf(&wide(text)), Converted::Script, "{text}");
+        }
+        assert!(matches!(to_pdf(&wide("Total \u{20b9}100 \u{2018}paid\u{2019}\r\n")), Converted::Pdf(_)));
+        // DOS text that only looks like pairs stays DOS text.
+        for dos in [&b"1\t2\t3\t4\t5\t6\t7\t8\t9\r\n"[..], b"\r\n\r\n\r\n\r\nTotal\r\n", &b"\xb3\n".repeat(20), &b"\xc4".repeat(40)] {
+            assert!(matches!(to_pdf(dos), Converted::Pdf(_) | Converted::Empty), "{dos:?}");
+        }
+    }
 }

@@ -272,7 +272,7 @@ impl Account {
             std::thread::sleep(Duration::from_secs(1));
         }
         let Some(printer) = printer else {
-            return tracing::warn!("the paper size of {}'s printer was not set", self.name);
+            return tracing::warn!("the paper size of {}'s printer was not set: no printer yet, or two sessions have one", self.name);
         };
         // Each try starts PowerShell in the user's session: three, then leave it.
         for _ in 0..3 {
@@ -440,11 +440,10 @@ fn prepare(data: &[u8]) -> Result<Option<(String, Option<Vec<u8>>)>, &'static st
             Some(document) => format!("{document} {stamp}"),
             None => format!("Printed {stamp}"),
         };
-        // Fitting takes a few times the document's size; without that room
-        // it is saved as it came.
+        // Without room for the work the document is saved as it came.
         let mut work = Share::default();
-        let fitted = (data.len() <= fit::MAX_BYTES && work.grow(data.len() * 4)).then(|| fit::inside_border(data));
-        return Ok(Some((stem, fitted.flatten())));
+        let fitted = fit::inside_border(data, &mut |bytes| work.grow(bytes));
+        return Ok(Some((stem, fitted)));
     }
     // PostScript and XPS are not what this driver writes, nor text.
     if data.starts_with(b"%!") || data.starts_with(b"PK\x03\x04") {
@@ -470,6 +469,8 @@ pub struct Backend {
     jobs: HashMap<u32, Job>,
     next_file_id: u32,
     work: std::sync::mpsc::Sender<Work>,
+    /// Waited for only by the tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     worker: Option<std::thread::JoinHandle<()>>,
     account: Account,
     /// Cleared when the connection ends.
