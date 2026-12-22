@@ -75,6 +75,7 @@ struct Block {
     seq: u32,
     gen: u8,
     encoder: Option<Encoder>,
+    rgb: Vec<u8>,
 }
 
 impl Block {
@@ -166,6 +167,7 @@ impl Video {
                     seq: 0,
                     gen: 0,
                     encoder: None,
+                    rgb: Vec::new(),
                 });
             }
         }
@@ -261,12 +263,10 @@ impl Video {
             .map_or(BITRATE_BPS, |r| ((r * 8.0 * 0.65) as u32).clamp(MIN_BITRATE_BPS, BITRATE_BPS));
         let mut events = Vec::new();
 
-        // Count how many blocks are expected to advance in this snapshot so that
-        // if OpenH264's rate controller skips one block out of a multi-block
-        // group, the browser still decodes the remaining P-frames (keeping the
-        // H.264 reference chain intact) but discards the incomplete group
-        // instead of presenting a half-group tear.
+        // First pass: handle promotions, stops, and gather blocks that need an
+        // H.264 encode on this snapshot so multi-block video encodes in parallel.
         let mut expected_blocks = 0usize;
+        let mut encode_list: Vec<(usize, bool)> = Vec::new();
         for (i, b) in self.blocks.iter_mut().enumerate() {
             let block = i as u8;
             if !b.video {
@@ -289,18 +289,7 @@ impl Video {
                                 w: b.w as u16,
                                 h: b.h as u16,
                             });
-                            if let Some(data) = encode_block(b, data, stride, bpp) {
-                                events.push(VideoEvent::Packet {
-                                    block,
-                                    gen,
-                                    keyframe: true,
-                                    seq: 0,
-                                    group_id: 0,
-                                    group_count: 1,
-                                    data,
-                                });
-                                b.seq = 1;
-                            }
+                            encode_list.push((i, true));
                         }
                         None => {
                             b.change_times.clear();
@@ -310,28 +299,82 @@ impl Video {
             } else if b.last_dirty_at.is_none_or(|t| now.saturating_duration_since(t) >= STOP_IDLE) {
                 b.encoder = None;
                 b.video = false;
+                b.rgb.clear();
+                b.rgb.shrink_to_fit();
                 b.change_times.clear();
                 b.recent_tile_bytes = 0;
                 events.push(VideoEvent::Stop { block, rect: b.rect() });
             } else if b.dirty {
                 expected_blocks += 1;
-                // Encode a frame only when the block actually changed, so a video
-                // block that briefly stops moving sends nothing.
-                if let Some(data) = encode_block(b, data, stride, bpp) {
+                encode_list.push((i, false));
+            }
+            b.dirty = false;
+        }
+        // Encode active blocks: parallel across blocks when >= 2 blocks update
+        // together so a 4-block motion scene does not stall the session thread.
+        if encode_list.len() <= 1 {
+            for &(idx, keyframe) in &encode_list {
+                let b = &mut self.blocks[idx];
+                if let Some(pkt) = encode_block(b, data, stride, bpp) {
                     let seq = b.seq;
                     b.seq = b.seq.wrapping_add(1);
                     events.push(VideoEvent::Packet {
-                        block,
+                        block: idx as u8,
                         gen: b.gen,
-                        keyframe: false,
+                        keyframe,
                         seq,
                         group_id: 0,
                         group_count: 1,
-                        data,
+                        data: pkt,
                     });
                 }
             }
-            b.dirty = false;
+        } else {
+            // Convert RGBA -> YUV in parallel across CPU cores, then run each
+            // block's OpenH264 encoder (also in parallel if Send).
+            let mut results: Vec<Option<(u8, u8, bool, u32, Vec<u8>)>> = vec![None; encode_list.len()];
+            let mut active_refs: Vec<(usize, bool, &mut Block)> = Vec::with_capacity(encode_list.len());
+            let mut list_iter = encode_list.iter().copied().peekable();
+            for (idx, b) in self.blocks.iter_mut().enumerate() {
+                if let Some(&(target, keyframe)) = list_iter.peek() {
+                    if target == idx {
+                        list_iter.next();
+                        active_refs.push((idx, keyframe, b));
+                    }
+                }
+            }
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(active_refs.len());
+                for (slot, (idx, keyframe, b)) in active_refs.into_iter().enumerate() {
+                    handles.push((
+                        slot,
+                        s.spawn(move || {
+                            encode_block(b, data, stride, bpp).map(|pkt| {
+                                let seq = b.seq;
+                                b.seq = b.seq.wrapping_add(1);
+                                (idx as u8, b.gen, keyframe, seq, pkt)
+                            })
+                        }),
+                    ));
+                }
+                for (slot, h) in handles {
+                    if let Ok(res) = h.join() {
+                        results[slot] = res;
+                    }
+                }
+            });
+            for item in results.into_iter().flatten() {
+                let (block, gen, keyframe, seq, pkt) = item;
+                events.push(VideoEvent::Packet {
+                    block,
+                    gen,
+                    keyframe,
+                    seq,
+                    group_id: 0,
+                    group_count: 1,
+                    data: pkt,
+                });
+            }
         }
         let pkt_count = events.iter().filter(|e| matches!(e, VideoEvent::Packet { .. })).count();
         let group_expected = expected_blocks.max(pkt_count);
@@ -365,14 +408,18 @@ fn make_encoder(bitrate_bps: u32) -> Option<Encoder> {
 
 /// Copy a block's pixels out of the RGBA framebuffer and encode one H.264 frame.
 fn encode_block(b: &mut Block, frame: &[u8], stride: usize, bpp: usize) -> Option<Vec<u8>> {
-    let mut rgb = Vec::with_capacity(b.w * b.h * 3);
+    let need = b.w * b.h * 3;
+    b.rgb.clear();
+    if b.rgb.capacity() < need {
+        b.rgb.reserve(need - b.rgb.capacity());
+    }
     for row in 0..b.h {
         let start = (b.y + row) * stride + b.x * bpp;
         for px in frame[start..start + b.w * bpp].chunks_exact(bpp) {
-            rgb.extend_from_slice(&px[..3]);
+            b.rgb.extend_from_slice(&px[..3]);
         }
     }
-    let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&rgb, (b.w, b.h)));
+    let yuv = YUVBuffer::from_rgb_source(RgbSliceU8::new(&b.rgb, (b.w, b.h)));
     let encoder = b.encoder.as_mut()?;
     let bitstream = encoder.encode(&yuv).ok()?;
     let out = bitstream.to_vec();
