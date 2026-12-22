@@ -93,9 +93,9 @@ pub async fn copy_before_update(pool: &sqlx::SqlitePool, data_dir: &Path, migrat
         .await
         .context("the update was not applied, because no copy of the data could be made first. Free some disk space and start again, or install the previous version: the data has not been changed")?;
     tracing::info!("copied the data to backups\\{name} before updating the database");
-    // One per state of the database: a start that fails again and again must
-    // not fill the disk.
-    for older in list(data_dir).iter().filter(|b| b.name.ends_with(&kind) && b.name != name) {
+    // Per state of the database, the first copy (from the update) and the newest stay: repeated starts must not fill the disk.
+    let same: Vec<Backup> = list(data_dir).into_iter().filter(|b| b.name.ends_with(&kind)).collect();
+    for older in same.iter().take(same.len().saturating_sub(1)).skip(1) {
         if let Err(e) = std::fs::remove_dir_all(dir(data_dir).join(&older.name)) {
             tracing::warn!("removing the older copy {}: {e}", older.name);
         }
@@ -109,16 +109,18 @@ async fn make_with(pool: &sqlx::SqlitePool, data_dir: &Path, settings: &Settings
 
 async fn make_named(pool: &sqlx::SqlitePool, data_dir: &Path, settings: &Settings, prune_old: bool, kind: &str) -> Result<String> {
     // Named after the time to the second; two in one second wait for the next.
+    // Making the folder claims the name, so only its maker ever removes it.
+    tokio::fs::create_dir_all(dir(data_dir)).await?;
     let (name, target) = loop {
         let t = crate::clock::now();
         let name = format!("{:04}-{:02}-{:02}-{:02}{:02}{:02}{kind}", t.year, t.month, t.day, t.hour, t.minute, t.second);
         let target = dir(data_dir).join(&name);
-        if !target.exists() {
-            break (name, target);
+        match tokio::fs::create_dir(&target).await {
+            Ok(()) => break (name, target),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
+            Err(e) => return Err(e.into()),
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     };
-    tokio::fs::create_dir_all(&target).await?;
     if let Err(e) = write_into(pool, data_dir, &target).await {
         // Half a backup must not look like one.
         let _ = tokio::fs::remove_dir_all(&target).await;
@@ -165,7 +167,8 @@ fn copy_folder(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep the newest `keep` backups in `folder`.
+/// Keep the newest `keep` backups in `folder`, and besides them the newest
+/// copy from before an update: it is the way back to the older version.
 fn prune(folder: &Path, keep: u32) -> Result<()> {
     let mut names: Vec<String> = match std::fs::read_dir(folder) {
         Ok(entries) => entries
@@ -176,6 +179,9 @@ fn prune(folder: &Path, keep: u32) -> Result<()> {
         Err(_) => return Ok(()),
     };
     names.sort();
+    if let Some(i) = names.iter().rposition(|n| n.contains(BEFORE_UPDATE)) {
+        names.remove(i);
+    }
     let extra = names.len().saturating_sub(keep.max(1) as usize);
     for name in &names[..extra] {
         // A file written a moment ago can be held briefly (by antivirus, say).
@@ -227,8 +233,14 @@ pub fn request_restore(data_dir: &Path, name: &str) -> Result<()> {
 pub fn restore_if_requested(data_dir: &Path) -> Result<()> {
     let marker = data_dir.join(RESTORE_MARKER);
     let Ok(name) = std::fs::read_to_string(&marker) else { return Ok(()) };
+    let result = restore(data_dir, name.trim());
+    // Removed only now: a restore cut off half-way is done again at the next
+    // start, and one that failed is not tried for ever.
     let _ = std::fs::remove_file(&marker);
-    let name = name.trim();
+    result
+}
+
+fn restore(data_dir: &Path, name: &str) -> Result<()> {
     let from = dir(data_dir).join(name);
     if !valid_name(name) || !from.join("portal.db").exists() {
         bail!("the backup to restore ({name}) is missing");
@@ -242,11 +254,22 @@ pub fn restore_if_requested(data_dir: &Path) -> Result<()> {
         if live.exists() {
             std::fs::copy(&live, data_dir.join(format!("{file}.before-restore")))?;
         }
-        std::fs::copy(&source, &live).with_context(|| format!("restoring {file}"))?;
-    }
-    // The old database's write-ahead files belong to the replaced copy.
-    for suffix in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(data_dir.join(format!("portal.db{suffix}")));
+        // Copied beside it first, then put in its place in one step.
+        let new = data_dir.join(format!("{file}.restoring"));
+        std::fs::copy(&source, &new).with_context(|| format!("restoring {file}"))?;
+        if file == "portal.db" {
+            // The old database's journal (or write-ahead files) would be played
+            // into the restored one: they go before it is in place.
+            for suffix in ["-journal", "-wal", "-shm"] {
+                match std::fs::remove_file(data_dir.join(format!("portal.db{suffix}"))) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e).with_context(|| format!("removing portal.db{suffix}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        std::fs::rename(&new, &live).with_context(|| format!("restoring {file}"))?;
     }
     tracing::warn!("restored backup {name}");
     Ok(())
@@ -298,11 +321,16 @@ mod tests {
         std::fs::remove_file(dir(&data)).unwrap();
 
         copy_before_update(&pool, &data, &migrator(2)).await.unwrap();
-        // Started again after a failed update: still one copy.
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        copy_before_update(&pool, &data, &migrator(2)).await.unwrap();
+        let first = list(&data)[0].name.clone();
+        // Started again and again after a failed update: the first and the
+        // newest copy stay.
+        for _ in 0..2 {
+            tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+            copy_before_update(&pool, &data, &migrator(2)).await.unwrap();
+        }
         let copies = list(&data);
-        assert_eq!(copies.len(), 1);
+        assert_eq!(copies.len(), 2);
+        assert_eq!(copies[1].name, first);
         assert!(copies[0].name.ends_with("-before-update-1"), "{}", copies[0].name);
         let copy = dir(&data).join(&copies[0].name);
         assert_eq!(std::fs::read_to_string(copy.join("portal.env")).unwrap(), "SECRET=1");
@@ -313,6 +341,97 @@ mod tests {
         let a: String = sqlx::query_scalar("SELECT a FROM t").fetch_one(&old).await.unwrap();
         assert_eq!(a, "kept");
         old.close().await;
+        pool.close().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let data = std::env::temp_dir().join(format!("ap-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        data
+    }
+
+    async fn open(db: &Path) -> sqlx::SqlitePool {
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(db).create_if_missing(true);
+        sqlx::SqlitePool::connect_with(options).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn backups_made_at_the_same_time_all_stay() {
+        let data = scratch("same-second");
+        let pool = open(&data.join("portal.db")).await;
+        sqlx::query("CREATE TABLE t (a TEXT)").execute(&pool).await.unwrap();
+        let settings = Settings::default();
+        let make = || make(&pool, &data, &settings);
+        let (a, b, c) = tokio::join!(make(), make(), make());
+        let names = [a.unwrap(), b.unwrap(), c.unwrap()];
+        for name in &names {
+            assert!(dir(&data).join(name).join("portal.db").exists(), "{name}");
+        }
+        assert_eq!(list(&data).len(), 3);
+        pool.close().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn the_newest_copy_from_before_an_update_is_not_pruned() {
+        // Also the second folder: it is pruned by the same function.
+        let folder = scratch("prune");
+        let names = [
+            "2026-11-01-000000-before-update-6",
+            "2026-11-02-000000",
+            "2026-11-03-000000-before-update-7",
+            "2026-11-04-000000",
+            "2026-11-05-000000",
+            "2026-11-06-000000",
+        ];
+        for name in names {
+            std::fs::create_dir(folder.join(name)).unwrap();
+        }
+        prune(&folder, 2).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, [names[2], names[4], names[5]]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restore_does_not_get_the_old_journal() {
+        let data = scratch("restore-journal");
+        let live = data.join("portal.db");
+        let pool = open(&live).await;
+        let mut one = pool.acquire().await.unwrap();
+        for sql in [
+            "PRAGMA cache_size = 1",
+            "CREATE TABLE t (a TEXT)",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) INSERT INTO t SELECT printf('%.1000c', 'x') FROM n",
+        ] {
+            sqlx::query(sql).execute(&mut *one).await.unwrap();
+        }
+        let name = make(&pool, &data, &Settings::default()).await.unwrap();
+        // A write cut off half-way: the files as they are in the middle of it.
+        for sql in ["BEGIN", "UPDATE t SET a = printf('%.1000c', 'y')"] {
+            sqlx::query(sql).execute(&mut *one).await.unwrap();
+        }
+        let journal = data.join("portal.db-journal");
+        let cut = (std::fs::read(&live).unwrap(), std::fs::read(&journal).unwrap());
+        drop(one);
+        pool.close().await;
+        std::fs::write(&live, cut.0).unwrap();
+        std::fs::write(&journal, cut.1).unwrap();
+
+        request_restore(&data, &name).unwrap();
+        restore_if_requested(&data).unwrap();
+        assert!(!journal.exists());
+        assert!(!data.join(RESTORE_MARKER).exists());
+        assert!(!data.join("portal.db.restoring").exists());
+        assert_eq!(std::fs::read(&live).unwrap(), std::fs::read(dir(&data).join(&name).join("portal.db")).unwrap());
+        let pool = open(&live).await;
+        let check: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&pool).await.unwrap();
+        assert_eq!(check, "ok");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM t WHERE a LIKE 'x%'").fetch_one(&pool).await.unwrap();
+        assert_eq!(kept, 200);
         pool.close().await;
         std::fs::remove_dir_all(data).unwrap();
     }
