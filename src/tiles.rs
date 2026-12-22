@@ -36,6 +36,7 @@ use std::time::Instant;
 
 use ironrdp_pdu::geometry::InclusiveRectangle;
 #[cfg(test)]
+#[allow(unused_imports)]
 use sha2::{Digest as _, Sha256};
 
 const TILE: usize = 256;
