@@ -1473,18 +1473,27 @@ fn changed_box_buf(
         }
         top = top.min(y);
         bottom = y + 1;
-        let first = new
-            .chunks_exact(bpp)
-            .zip(old.chunks_exact(bpp))
-            .position(|(a, b)| a != b)
-            .unwrap_or(0);
-        let last = new
-            .chunks_exact(bpp)
-            .zip(old.chunks_exact(bpp))
-            .rposition(|(a, b)| a != b)
-            .unwrap_or(x1 - x0 - 1);
-        left = left.min(x0 + first);
-        right = right.max(x0 + last + 1);
+        if left > x0 {
+            let limit = (left - x0).min(x1 - x0) * bpp;
+            if let Some(first) = new[..limit]
+                .chunks_exact(bpp)
+                .zip(old[..limit].chunks_exact(bpp))
+                .position(|(a, b)| a != b)
+            {
+                left = x0 + first;
+            }
+        }
+        if right < x1 {
+            let skip_px = right.saturating_sub(x0);
+            let skip_b = skip_px * bpp;
+            if let Some(last) = new[skip_b..]
+                .chunks_exact(bpp)
+                .zip(old[skip_b..].chunks_exact(bpp))
+                .rposition(|(a, b)| a != b)
+            {
+                right = x0 + skip_px + last + 1;
+            }
+        }
     }
     (top != usize::MAX).then_some((left, top, right, bottom))
 }
