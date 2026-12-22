@@ -23,7 +23,7 @@ use anyhow::{anyhow, bail, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
-    ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorExt as _,
+    BitmapConfig, ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorExt as _,
     ConnectorResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp_cliprdr::backend::CliprdrBackend;
@@ -40,7 +40,9 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
-use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::capability_sets::{
+    BitmapCodecs, Codec, CodecProperty, MajorPlatformType, RailSupportLevel,
+};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::surface_commands::{FrameAction, SurfaceCommand};
@@ -143,8 +145,8 @@ const REFINE_AFTER: Duration = Duration::from_millis(150);
 /// (capped at `STRIP_MAX_HOLD` from the first strip) and flushes immediately
 /// whenever a scanline wrap (`min_top < prev_top`) signals a new frame or the
 /// bottom of the screen is reached. Small typing rects flush at once (0 ms).
-const STRIP_QUIET: Duration = Duration::from_millis(6);
-const STRIP_MAX_HOLD: Duration = Duration::from_millis(14);
+const STRIP_QUIET: Duration = Duration::from_millis(8);
+const STRIP_MAX_HOLD: Duration = Duration::from_millis(30);
 /// Local network: measured link speeds (bytes a second, including the
 /// browser's unpacking) at which photo areas go lossless straight away, and
 /// below which they go back to JPEG first. Wired gigabit is well above the
@@ -629,7 +631,19 @@ fn config(target: &Target) -> Config {
         keyboard_layout: 0,
         connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
-        bitmap: None,
+        bitmap: if target.egfx {
+            None
+        } else {
+            // Advertise SurfaceCommands + FrameAcknowledge with GUID_IGNORE so
+            // Windows sends exact uncompressed CODEC_ID_NONE surface bits (or
+            // legacy bitmaps) bracketed by real FrameMarker Begin/End frames,
+            // eliminating strip-boundary tearing without lossy RemoteFX.
+            Some(BitmapConfig {
+                lossy_compression: false,
+                color_depth: 32,
+                codecs: BitmapCodecs(vec![Codec { id: 0, property: CodecProperty::Ignore }]),
+            })
+        },
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         // A black-screen single-program session is done with the account's shell
@@ -2014,12 +2028,16 @@ async fn session(
                 // BEFORE `stage.process` writes the new frame's top band into `image`.
                 if let Some((min_top, _)) = fp_tops {
                     if strip_burst_start.is_some() && min_top < strip_last_top {
-                        strip_deadline = None;
-                        strip_burst_start = None;
-                        strip_wait = None;
                         strip_last_top = 0;
-                        if flush_due && !in_frame {
+                        if flush_due && !in_frame && sendable!() {
+                            strip_deadline = None;
+                            strip_burst_start = None;
+                            strip_wait = None;
                             send_pending!();
+                        } else {
+                            // Link/browser busy: keep strip hold active so an Ack
+                            // cannot flush the upcoming frame mid-sweep.
+                            strip_burst_start = Some(std::time::Instant::now());
                         }
                     }
                 }
@@ -2144,6 +2162,10 @@ async fn session(
                     frame_started_at = std::time::Instant::now();
                 }
                 in_frame = true;
+                strip_deadline = None;
+                strip_burst_start = None;
+                strip_wait = None;
+                strip_last_top = 0;
             }
             if frame_end {
                 in_frame = false;
