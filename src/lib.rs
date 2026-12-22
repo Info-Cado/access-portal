@@ -143,8 +143,17 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         .await
         .context("updating the database")?;
 
+    // Restricted accounts of an earlier version move to the current launcher.
+    let accounts = db::list_users(&pool).await?.into_iter().map(|u| u.win_username).collect();
+    tokio::spawn(host::update_launcher(accounts));
+
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);
+
+    // A Windows update can leave Remote Desktop listening to nobody. Tried again
+    // later: the network may not be up yet, or somebody may be connected.
+    #[cfg(windows)]
+    tokio::spawn(repair_remote_desktop(pool.clone()));
 
     // Administrators keep everyday access to the apps' data folders.
     match db::list_apps(&pool).await {
@@ -245,6 +254,32 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
     })
 }
 
+/// Repair Remote Desktop's settings if it listens to nobody after the portal
+/// started, and finish a repair that was cut off.
+#[cfg(windows)]
+async fn repair_remote_desktop(pool: sqlx::SqlitePool) {
+    let mut noted = String::new();
+    for minutes in [1, 10, 60] {
+        tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+        if api::rdp_listening().await && !host::repair_unfinished() {
+            return;
+        }
+        let done = match tokio::task::spawn_blocking(host::auto_repair_blocking).await {
+            Ok(Ok(done)) => done,
+            Ok(Err(e)) => host::AutoRepair { result: "failed".into(), detail: format!("The repair of Remote Desktop did not finish. {e:#}") },
+            Err(e) => {
+                tracing::warn!("the repair of Remote Desktop: {e}");
+                continue;
+            }
+        };
+        // Only what the admin should know, and the same thing once.
+        if matches!(done.result.as_str(), "repaired" | "failed") && done.detail != noted {
+            activity::admin(&pool, None, &done.detail).await;
+            noted = done.detail;
+        }
+    }
+}
+
 /// Black-screen sessions already asked to close (logged once, asked every check).
 static ASKED_TO_CLOSE: std::sync::Mutex<std::collections::BTreeSet<u32>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
@@ -286,6 +321,15 @@ async fn sign_out_disconnected(state: &AppState) {
                     "this computer",
                 )
                 .await;
+            }
+            continue;
+        }
+        let who = s.user.clone();
+        if tokio::task::spawn_blocking(move || host::has_program_blocking(&who)).await.unwrap_or(true) {
+            // A program account without its launcher: the program may still be
+            // open, so it is left for an administrator to decide.
+            if ASKED_TO_CLOSE.lock().unwrap().insert(s.id) {
+                tracing::warn!("{} is disconnected with no launcher running; not signing it out", s.user);
             }
             continue;
         }

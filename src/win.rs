@@ -846,6 +846,103 @@ pub fn has_empty_dacl(path: &Path) -> Option<bool> {
     Some(empty)
 }
 
+/// Who may change and who may run a file or folder.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Access {
+    /// Owned by Administrators or SYSTEM, and nobody else may write to it,
+    /// delete it or change its permissions.
+    pub admins_only: bool,
+    /// Ordinary users may read and run it, and no entry denies anything.
+    pub users_run: bool,
+}
+
+/// Read [`Access`]; `None` when the permissions can't be read.
+pub fn access(path: &Path) -> Option<Access> {
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    const ADMINS: [&str; 2] = ["S-1-5-32-544", "S-1-5-18"];
+    const USERS: &str = "S-1-5-32-545";
+    // Write data, append, write attributes (both kinds), delete child, delete,
+    // change permissions, take ownership, generic write and all.
+    const WRITES: u32 = 0x2 | 0x4 | 0x10 | 0x40 | 0x100 | 0x1_0000 | 0x4_0000 | 0x8_0000 | 0x4000_0000 | 0x1000_0000;
+    const READ_AND_RUN: u32 = 0x1 | 0x20;
+    let w = wide_path(path);
+    let mut owner: sec::PSID = null_mut();
+    let mut dacl: *mut sec::ACL = null_mut();
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
+    let rc = unsafe { GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, what, &mut owner, null_mut(), &mut dacl, null_mut(), &mut sd) };
+    if rc != 0 {
+        return None;
+    }
+    let owned = unsafe { sid_to_string(owner) }.is_some_and(|o| ADMINS.contains(&o.as_str()));
+    // No list at all means everyone may do everything.
+    let mut admins_only = owned && !dacl.is_null();
+    let (mut users_run, mut denied) = (false, false);
+    let count = if dacl.is_null() { 0 } else { unsafe { (*dacl).AceCount } };
+    for i in 0..u32::from(count) {
+        let mut ace: *mut c_void = null_mut();
+        if unsafe { sec::GetAce(dacl, i, &mut ace) } == 0 || ace.is_null() {
+            unsafe { LocalFree(sd) };
+            return None;
+        }
+        let header = unsafe { &*(ace as *const sec::ACE_HEADER) };
+        // An entry only for what is created inside does not apply here.
+        if header.AceFlags & sec::INHERIT_ONLY_ACE as u8 != 0 {
+            continue;
+        }
+        match header.AceType {
+            0 => {
+                let allowed = unsafe { &*(ace as *const sec::ACCESS_ALLOWED_ACE) };
+                let sid = unsafe { sid_to_string(std::ptr::addr_of!(allowed.SidStart) as sec::PSID) }.unwrap_or_default();
+                if allowed.Mask & WRITES != 0 && !ADMINS.contains(&sid.as_str()) {
+                    admins_only = false;
+                }
+                users_run |= sid == USERS && allowed.Mask & READ_AND_RUN == READ_AND_RUN;
+            }
+            1 => denied = true,
+            // A kind of entry the portal never sets: not trusted.
+            _ => admins_only = false,
+        }
+    }
+    unsafe { LocalFree(sd) };
+    Some(Access { admins_only, users_run: users_run && !denied })
+}
+
+/// Make Administrators the owner of a file or folder and replace its whole
+/// permission list with a protected one: Administrators and SYSTEM full
+/// control, Users read and run, nothing else and nothing inherited.
+pub fn protect(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    // What is created inside a folder gets the same list.
+    let flags = if path.is_dir() { "OICI" } else { "" };
+    let sddl = wide(&format!("O:BAD:P(A;{flags};FA;;;BA)(A;{flags};FA;;;SY)(A;{flags};0x1200a9;;;BU)"));
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        bail!("Could not build the permissions for {}.", path.display());
+    }
+    let mut owner: sec::PSID = null_mut();
+    let mut dacl: *mut sec::ACL = null_mut();
+    let (mut present, mut defaulted) = (0, 0);
+    let read = unsafe {
+        sec::GetSecurityDescriptorOwner(sd, &mut owner, &mut defaulted) != 0
+            && sec::GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) != 0
+    };
+    let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION | sec::PROTECTED_DACL_SECURITY_INFORMATION;
+    let rc = if read {
+        let w = wide_path(path);
+        unsafe { SetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, what, owner, null_mut(), dacl, null()) }
+    } else {
+        1
+    };
+    unsafe { LocalFree(sd) };
+    if rc != 0 {
+        bail!("Could not set the permissions of {} (error {rc}).", path.display());
+    }
+    Ok(())
+}
+
 /// A folder's own permission list, as far as the portal cares about it.
 pub struct FolderAccess {
     /// It no longer takes permissions from its parent folder.
