@@ -1177,7 +1177,9 @@ mod imp {
         let (mut done, mut refused, mut problems, mut unopened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let looked = crate::tasks::visit(&candidates, &mut unopened, |task| {
             let path = task.path.clone();
-            match task.xml() {
+            // A task that cannot be opened is read from its file.
+            let xml = task.xml().unwrap_or_else(|| win::read_as_backup(&files.join(path.trim_start_matches('\\'))));
+            match xml {
                 Ok(xml) if !super::sign_in_task(&xml, them, machine) => {}
                 Err(e) => problems.push(format!("Could not read the scheduled task {path}: {e:#}")),
                 Ok(_) if task.turn_off() => done.push(format!("Turned off the account's scheduled task {path}")),

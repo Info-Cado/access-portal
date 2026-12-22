@@ -650,7 +650,8 @@ async fn watch_sign_in(
                 "restriction",
                 &format!(
                     "Signed {account} out of Windows: the sign-in did not have the account's restricted settings. If it happens \
-                     again, open {account} in the portal and switch Full desktop on and then off."
+                     again, open {account} in the portal and switch Full desktop on and then off. If that does not help, \
+                     give the person a new Windows account."
                 ),
             )
             .await;

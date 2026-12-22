@@ -1222,6 +1222,20 @@ pub fn security_of(path: &Path) -> Result<Option<(String, bool)>> {
     Ok(Some((sddl_of(&item).with_context(cannot)?, read_only)))
 }
 
+/// The text of a file, read the way a backup program reads. Task files are
+/// UTF-16.
+pub fn read_as_backup(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let _rights = BackupRestore::begin()?;
+    let cannot = || format!("reading {}", path.display());
+    let mut bytes = Vec::new();
+    open_rights(path, 0x1).with_context(cannot)?.take(1 << 20).read_to_end(&mut bytes).with_context(cannot)?;
+    Ok(match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some(wide) => String::from_utf16_lossy(&wide.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        None => String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
 /// Where an open object really is.
 fn handle_path(item: &std::fs::File) -> Result<String> {
     use std::os::windows::io::AsRawHandle;
