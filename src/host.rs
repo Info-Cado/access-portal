@@ -487,7 +487,11 @@ mod imp {
         let Some(hive) = Hive::open(&user.sid, &dir)? else {
             bail!("Could not open the settings of {name}.");
         };
-        move_shell(hive.root())
+        let moved = move_shell(hive.root())?;
+        if moved {
+            record(&user.sid, "app")?;
+        }
+        Ok(moved)
     }
 
     fn move_shell(root: &Key) -> Result<bool> {
@@ -580,9 +584,17 @@ mod imp {
         // Lean sessions, for accounts the portal manages (see `lean`).
         let managed = !is_admin && portal_sids()?.unwrap_or_default().iter().any(|s| s == sid);
 
+        // Written down before the change: half done still counts as restricted.
+        if action == "app" {
+            record(sid, "app")?;
+        }
+
         // Never signed in, so nothing has been set: Windows would give a full desktop.
         let signed_in_before = win::has_profile(sid);
         if !signed_in_before && action != "app" {
+            if super::may_record(recorded(sid)?.as_deref(), "full", action) {
+                record(sid, "full")?;
+            }
             return Ok("full".into());
         }
         // The account's settings: already open if it is signed in, else its file.
@@ -601,14 +613,77 @@ mod imp {
             lean(root)?;
         }
 
-        let restricted = root
+        let mode = if says_restricted(root)? { "app" } else { "full" };
+        drop(hive);
+        if super::may_record(recorded(sid)?.as_deref(), mode, action) {
+            record(sid, mode)?;
+        }
+        Ok(mode.into())
+    }
+
+    fn says_restricted(root: &Key) -> Result<bool> {
+        let marked = root
             .open_sub(MARKER, false)?
             .is_some_and(|k| k.get_dword("Restricted") == Some(1) || k.get_string("Restricted").as_deref() == Some("1"));
         let shell = root.open_sub(WINLOGON, false)?.and_then(|k| k.get_string("Shell")).unwrap_or_default();
         // Accounts restricted by older versions have the old shell but no marker.
-        let mode = if restricted || like(&shell, OLD_SHELL) { "app" } else { "full" };
-        drop(hive);
-        Ok(mode.into())
+        Ok(marked || like(&shell, OLD_SHELL))
+    }
+
+    /// The portal's own note of each account's mode, by SID. Only
+    /// administrators can write there.
+    const RECORD: &str = r"SOFTWARE\AccessPortal\Accounts";
+    /// Set once every account that was here has been written down.
+    const FILLED: &str = "filled";
+
+    fn record(sid: &str, mode: &str) -> Result<()> {
+        Key::create(win::HKEY_LOCAL_MACHINE, RECORD)?.set_string(sid, mode)
+    }
+
+    fn recorded(value: &str) -> Result<Option<String>> {
+        Ok(Key::open(win::HKEY_LOCAL_MACHINE, RECORD, false)?.and_then(|k| k.get_string(value)))
+    }
+
+    /// The account's own setting, only when it is already open (it is signed
+    /// in): its settings file is never loaded for this.
+    fn live(sid: &str) -> Result<Option<bool>> {
+        let users = windows_sys::Win32::System::Registry::HKEY_USERS;
+        match Key::open(users, sid, false)? {
+            Some(root) => says_restricted(&root).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn is_restricted(sid: &str) -> bool {
+        let answer = || -> Result<bool> {
+            let filled = recorded(FILLED)?.is_some();
+            Ok(super::shut_out(filled, recorded(sid)?.as_deref(), live(sid)?))
+        };
+        answer().unwrap_or_else(|e| {
+            tracing::warn!("can't tell whether {sid} is restricted, so it is taken to be: {e:#}");
+            true
+        })
+    }
+
+    pub fn filled() -> Result<bool> {
+        Ok(recorded(FILLED)?.is_some())
+    }
+
+    pub fn set_filled() -> Result<()> {
+        record(FILLED, "1")
+    }
+
+    /// Write down one account that was here before there was a record.
+    pub fn fill(name: &str) -> Result<()> {
+        let Some(user) = win::user_info(name)? else { return Ok(()) };
+        if recorded(&user.sid)?.is_some() || admin_sids()?.contains(&user.sid) || !win::has_profile(&user.sid) {
+            return Ok(());
+        }
+        if let Err(e) = mode("read", name, None, None) {
+            record(&user.sid, "unknown")?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// The program to set up, checked: it and the launcher are there.
@@ -1150,6 +1225,75 @@ fn shell_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| r"C:\Program Files".into())
         .join("AccessPortal")
         .join("Shell")
+}
+
+/// Whether what was just seen may be written down. A restriction on record is
+/// only lifted by an administrator giving the full desktop: an account that
+/// merely reads as full may have removed its own mark.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn may_record(recorded: Option<&str>, seen: &str, action: &str) -> bool {
+    !(seen == "full" && action != "full" && recorded == Some("app"))
+}
+
+/// Runs `one` for every account, also after one failed. True when none did, so
+/// the record is complete.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn every_account<F: std::future::Future<Output = Result<()>>>(names: Vec<String>, mut one: impl FnMut(String) -> F) -> bool {
+    let mut all = true;
+    for name in names {
+        if let Err(e) = one(name.clone()).await {
+            all = false;
+            tracing::warn!("noting whether {name} is restricted: {e:#}");
+        }
+    }
+    all
+}
+
+/// Whether an account is to be treated as restricted to one program, from the
+/// portal's record of it and, when it is signed in, its own setting. Until
+/// the record is complete, an account it lacks cannot be told, so it counts.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn shut_out(filled: bool, record: Option<&str>, live: Option<bool>) -> bool {
+    if live == Some(true) {
+        return true;
+    }
+    match record {
+        Some(mode) => mode != "full",
+        None => !filled && live.is_none(),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_restricted(sid: &str) -> bool {
+    imp::is_restricted(sid)
+}
+
+/// Run once, at start: write down the accounts restricted (or not) before the
+/// portal kept a record. This is the one time their settings are opened for it.
+pub async fn fill_account_record() {
+    #[cfg(windows)]
+    {
+        if !crate::win::is_elevated() || imp::filled().unwrap_or(false) {
+            return;
+        }
+        let names = match blocking(crate::win::user_names).await.and_then(|r| r) {
+            Ok(names) => names,
+            Err(e) => return tracing::warn!("noting which accounts are restricted: {e:#}"),
+        };
+        let complete = every_account(names, |name| async move {
+            let _one_at_a_time = lock_account(&name).await;
+            blocking(move || imp::fill(&name)).await.and_then(|r| r)
+        })
+        .await;
+        // Not complete: an account without a record goes on counting as
+        // restricted, and the next start tries those again.
+        if !complete {
+            return;
+        }
+        if let Err(e) = imp::set_filled() {
+            tracing::warn!("noting which accounts are restricted: {e:#}");
+        }
+    }
 }
 
 /// Where earlier versions put their launcher. Sessions still running one watch
@@ -1843,7 +1987,7 @@ fn folder_acl_blocking(user: &str, dir: &str, action: &str) -> anyhow::Result<St
 /// The administrator accounts that keep full use of every locked data folder:
 /// the members of BUILTIN\Administrators and the account the portal runs as.
 #[cfg(windows)]
-fn admin_accounts() -> Vec<String> {
+pub(crate) fn admin_accounts() -> Vec<String> {
     let mut sids: Vec<String> = match crate::win::administrators() {
         Ok(members) => members.into_iter().map(|(sid, _)| sid).collect(),
         Err(e) => {
@@ -2497,5 +2641,53 @@ mod tests {
     #[test]
     fn setup_script_auto() {
         setup_script("auto");
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{every_account, may_record, shut_out};
+
+    #[test]
+    fn only_an_administrator_lifts_a_restriction() {
+        assert!(!may_record(Some("app"), "full", "read"));
+        assert!(may_record(Some("app"), "full", "full"));
+        assert!(may_record(Some("unknown"), "full", "read"));
+        assert!(may_record(Some("full"), "app", "read"));
+        assert!(may_record(None, "full", "read"));
+    }
+
+    #[tokio::test]
+    async fn the_record_is_complete_only_when_no_account_failed() {
+        let names = || vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut seen = Vec::new();
+        let complete = every_account(names(), |name| {
+            seen.push(name.clone());
+            async move {
+                anyhow::ensure!(name != "b", "no such luck");
+                Ok(())
+            }
+        })
+        .await;
+        assert!(!complete);
+        assert_eq!(seen, names(), "the others are still handled");
+        assert!(every_account(names(), |_| async { Ok(()) }).await);
+    }
+
+    #[test]
+    fn who_counts_as_restricted() {
+        // Recorded as restricted: whatever else says.
+        assert!(shut_out(true, Some("app"), None));
+        assert!(shut_out(true, Some("app"), Some(false)));
+        // Recorded as not known, or signed in and restricted.
+        assert!(shut_out(true, Some("unknown"), None));
+        assert!(shut_out(true, Some("full"), Some(true)));
+        assert!(shut_out(true, None, Some(true)));
+        // A full desktop, and an account the portal never touched.
+        assert!(!shut_out(true, Some("full"), None));
+        assert!(!shut_out(true, None, None));
+        // No complete record yet: an account it lacks cannot be told.
+        assert!(shut_out(false, None, None));
+        assert!(!shut_out(false, None, Some(false)));
     }
 }

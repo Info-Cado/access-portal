@@ -305,6 +305,7 @@ async fn allowed_app(state: &AppState, user: &User, key: &str) -> Result<Result<
             program: None,
             work_dir: None,
             profile: None,
+            backup_dir: None,
             created_at: 0,
         }));
     }

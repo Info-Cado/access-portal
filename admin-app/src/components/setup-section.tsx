@@ -18,6 +18,8 @@ export type SetupCheck = {
   fix: string
   /** Fixing restarts Remote Desktop (everyone connected is disconnected). */
   restarts: boolean
+  /** Something the administrator should know; there is nothing to set up. */
+  warn?: boolean
   error?: string
 }
 
@@ -102,7 +104,7 @@ export function ComputerSection({ setup }: { setup: SetupState }) {
   const busyIds = busy?.split(",").map(checkOf) ?? []
   const stepOn = checks?.find((c) => busyIds.includes(c.id))?.id
 
-  const problems = checks?.filter((c) => !c.ok).length ?? 0
+  const problems = checks?.filter((c) => !c.ok && !c.warn).length ?? 0
   const summary =
     checks === null ? (checking ? "Checking…" : "") : problems === 0 ? "Ready for portal sessions" : `${problems} to fix`
 
