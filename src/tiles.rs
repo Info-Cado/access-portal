@@ -72,7 +72,7 @@ const MAX_THREADS: usize = 8;
 /// collision; accidental collision risk across 192 slots is < 1e-34).
 type TileKey = [u64; 2];
 
-/// Per-stage CPU time (microseconds) accumulated by `Tiles` for diagnostics.
+/// Per-stage CPU and wait time (microseconds) accumulated by `Tiles` for diagnostics.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TileProfile {
     pub copy_us: u64,
@@ -80,6 +80,9 @@ pub struct TileProfile {
     pub pal_us: u64,
     pub hash_us: u64,
     pub enc_us: u64,
+    pub pool_q_us: u64,
+    pub pool_wait_us: u64,
+    pub pack_wall_us: u64,
     pub batches: u64,
 }
 
@@ -207,6 +210,8 @@ struct PackBatch {
     cache: Arc<HashMap<TileKey, u16>>,
     next: AtomicUsize,
     remaining: AtomicUsize,
+    enqueued_at: Instant,
+    worker_q_us: std::sync::atomic::AtomicU64,
     results: Mutex<Vec<Option<PackResult>>>,
     done_lock: Mutex<()>,
     done: Condvar,
@@ -249,7 +254,7 @@ fn global_pack_pool(cores: usize) -> &'static GlobalPackPool {
                         q = s.wake.wait(q).unwrap();
                     }
                 };
-                run_pack_worker(&batch);
+                run_pack_worker(&batch, true);
             });
         }
         GlobalPackPool { inner }
@@ -265,7 +270,7 @@ impl GlobalPackPool {
         comp: png::Compression,
         keys: [u64; 2],
         cache: Arc<HashMap<TileKey, u16>>,
-    ) -> (Vec<JobMeta>, Vec<Option<PackResult>>) {
+    ) -> (Vec<JobMeta>, Vec<Option<PackResult>>, u64, u64) {
         let n = jobs.len();
         let metas: Vec<JobMeta> = jobs
             .iter()
@@ -279,6 +284,7 @@ impl GlobalPackPool {
                 full_tile: j.full_tile,
             })
             .collect();
+        let enqueued_at = Instant::now();
         let batch = Arc::new(PackBatch {
             jobs,
             allow_lossy,
@@ -288,29 +294,48 @@ impl GlobalPackPool {
             cache,
             next: AtomicUsize::new(0),
             remaining: AtomicUsize::new(n),
+            enqueued_at,
+            worker_q_us: std::sync::atomic::AtomicU64::new(u64::MAX),
             results: Mutex::new((0..n).map(|_| None).collect()),
             done_lock: Mutex::new(()),
             done: Condvar::new(),
         });
+        let q_lock_t0 = Instant::now();
         {
             let mut q = self.inner.queue.lock().unwrap();
             q.push_back(Arc::clone(&batch));
             self.inner.wake.notify_all();
         }
+        let q_lock_us = q_lock_t0.elapsed().as_micros() as u64;
         // Calling thread participates in work-stealing too.
-        run_pack_worker(&batch);
+        run_pack_worker(&batch, false);
+        let wait_t0 = Instant::now();
         {
             let mut guard = batch.done_lock.lock().unwrap();
             while batch.remaining.load(Ordering::Acquire) > 0 {
                 guard = batch.done.wait(guard).unwrap();
             }
         }
+        let pool_wait_us = q_lock_us + wait_t0.elapsed().as_micros() as u64;
+        let worker_q_us = match batch.worker_q_us.load(Ordering::Relaxed) {
+            u64::MAX => 0,
+            v => v,
+        };
         let results = std::mem::take(&mut *batch.results.lock().unwrap());
-        (metas, results)
+        (metas, results, worker_q_us, pool_wait_us)
     }
 }
 
-fn run_pack_worker(batch: &PackBatch) {
+fn run_pack_worker(batch: &PackBatch, is_pool_worker: bool) {
+    if is_pool_worker && batch.worker_q_us.load(Ordering::Relaxed) == u64::MAX {
+        let elapsed = batch.enqueued_at.elapsed().as_micros() as u64;
+        let _ = batch.worker_q_us.compare_exchange(
+            u64::MAX,
+            elapsed,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
     loop {
         let i = batch.next.fetch_add(1, Ordering::Relaxed);
         if i >= batch.jobs.len() {
@@ -614,6 +639,7 @@ impl Tiles {
         if frame.len() != self.shadow.len() || bpp < 3 {
             return None;
         }
+        let t_batch = Instant::now();
         let mut out = Vec::with_capacity(4096);
         out.push(2);
         out.extend_from_slice(&seq.to_le_bytes());
@@ -831,6 +857,7 @@ impl Tiles {
             }
         }
         self.profile.batches += 1;
+        self.profile.pack_wall_us += t_batch.elapsed().as_micros() as u64;
 
         let sweep_remaining = self.sweep_active && self.sweep_mask.iter().any(|m| *m);
         let sweep_finished = self.sweep_active && !sweep_remaining;
@@ -1484,7 +1511,11 @@ impl Tiles {
             return (metas, res);
         }
         let cache = self.cache.snapshot();
-        global_pack_pool(cores).run(jobs, allow_lossy, slow_jpeg, comp, keys, cache)
+        let (metas, res, pool_q_us, pool_wait_us) =
+            global_pack_pool(cores).run(jobs, allow_lossy, slow_jpeg, comp, keys, cache);
+        self.profile.pool_q_us += pool_q_us;
+        self.profile.pool_wait_us += pool_wait_us;
+        (metas, res)
     }
 
     /// Remember whether the browser now has an exact tile or a JPEG to refine.

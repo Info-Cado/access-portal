@@ -584,7 +584,34 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // Offscreen backing canvas for the tile + motion-hybrid paths: multi-batch
   // frames are assembled off screen and presented whole, so the visible canvas
   // never tears strip-by-strip.
-  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tilePresented = false, tileArrival = 0;
+  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tileRepairAt = 0, tileRepairTimer = null, lastTileSeq = 0, tilePresented = false, tileArrival = 0;
+  function clearTileRepairTimer() {
+    if (tileRepairTimer !== null) { clearTimeout(tileRepairTimer); tileRepairTimer = null; }
+  }
+  function requestTileRepair(seq) {
+    lastTileSeq = seq;
+    var nowMs = performance.now();
+    if (!tileRepairSent || nowMs - tileRepairAt >= 1000) {
+      tileRepairSent = true;
+      tileRepairAt = nowMs;
+      send({ t: "ack", n: seq, bad: 1 });
+    } else {
+      send({ t: "ack", n: seq });
+    }
+    clearTileRepairTimer();
+    function onRepairTimer() {
+      tileRepairTimer = null;
+      if (tileDamaged && (typeof link === "undefined" || (link && !closed))) {
+        tileRepairSent = true;
+        tileRepairAt = performance.now();
+        send({ t: "ack", n: lastTileSeq, bad: 1 });
+        if (tileDamaged) {
+          tileRepairTimer = setTimeout(onRepairTimer, 1200);
+        }
+      }
+    }
+    tileRepairTimer = setTimeout(onRepairTimer, 1200);
+  }
   function clearTileCache() {
     for (var k in tileCache) { if (tileCache[k] && tileCache[k].close) tileCache[k].close(); }
     tileCache = {};
@@ -1085,7 +1112,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       clearPendingVframes();
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
-        sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
+        sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tileRepairAt = 0; clearTileRepairTimer(); tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
     } else if (m.t === "cur") {
       applyCursor(m);
     } else if (m.t === "clip") {
@@ -1183,7 +1210,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     }).then(function (bitmaps) {
       var decodedAt = performance.now();
       lat.decodeMs += decodedAt - arrived; lat.batches++;
-      if (repair) { clearTileCache(); tileDamaged = false; tileRepairSent = false; }
+      if (repair) { clearTileCache(); tileDamaged = false; tileRepairSent = false; tileRepairAt = 0; clearTileRepairTimer(); }
       var surf = tileSurface(), bad = false;
       jobs.forEach(function (j, i) {
         if (j.fmt === 5) {
@@ -1252,8 +1279,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       });
       if (bad) {
         clearTileCache();
-        if (!tileRepairSent) { tileRepairSent = true; send({ t: "ack", n: seq, bad: 1 }); }
-        else send({ t: "ack", n: seq });
+        requestTileRepair(seq);
         return;
       }
       if (present && !tileDamaged) {
@@ -1263,11 +1289,14 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         painted();
         if (!gotFrame) { gotFrame = true; overlay.classList.add("hidden"); canvas.focus(); }
       }
-      send({ t: "ack", n: seq });
+      if (tileDamaged) {
+        requestTileRepair(seq);
+      } else {
+        send({ t: "ack", n: seq });
+      }
     }).catch(function () {
       tileDamaged = true; clearTileCache();
-      if (!tileRepairSent) { tileRepairSent = true; send({ t: "ack", n: seq, bad: 1 }); }
-      else send({ t: "ack", n: seq });
+      requestTileRepair(seq);
     });
   }
 
@@ -1289,7 +1318,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     $("actions").innerHTML = "";
     overlay.classList.remove("hidden");
     gotFrame = false;
-    tileDamaged = false; tileRepairSent = false; tilePresented = false;
+    tileDamaged = false; tileRepairSent = false; tileRepairAt = 0; clearTileRepairTimer(); tilePresented = false;
     clearTileCache();
     cursorCache = {};
     Object.keys(decoders).forEach(function (b) { vstop(+b); });

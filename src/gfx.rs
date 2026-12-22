@@ -67,7 +67,7 @@ pub struct LosslessFrame {
     pub copy_hint: Option<(i32, i32)>,
 }
 
-/// Byte counters per EGFX codec stream, logged once a second for measurement.
+/// Byte and timing counters per EGFX codec stream, logged once a second for measurement.
 #[derive(Default, Clone, Copy, Debug)]
 pub struct StreamStats {
     pub avc420_bytes: usize,
@@ -78,6 +78,7 @@ pub struct StreamStats {
     pub planar_bytes: usize,
     pub clear_bytes: usize,
     pub w2s2_bytes: usize,
+    pub decode_us: u64,
 }
 
 struct SurfaceBuf {
@@ -642,6 +643,10 @@ pub struct Shared {
     pub frames: Vec<LosslessFrame>,
     /// Set when a lossless update failed to decode so the session requests a host redraw.
     pub needs_refresh: bool,
+    /// Set if Windows delivered a lossy codec (`Avc420`, `Avc444`, `RemoteFx`, or
+    /// `WireToSurface2`) while running in exact lossless mode, so the session can
+    /// reconnect once and then fall back to `main`'s path.
+    pub saw_lossy_codec: Option<&'static str>,
     /// Per-stream byte breakdown since the last diagnostic report.
     pub stats: StreamStats,
 }
@@ -754,7 +759,9 @@ impl Channel {
             Codec1Type::Avc420 => {
                 if self.lossless {
                     tracing::warn!("lossless graphics pipeline: unexpected Avc420 update ignored");
-                    self.shared.lock().unwrap().needs_refresh = true;
+                    let mut sh = self.shared.lock().unwrap();
+                    sh.needs_refresh = true;
+                    sh.saw_lossy_codec.get_or_insert("Avc420");
                     return Ok(());
                 }
                 let mut cursor = ReadCursor::new(&pdu.bitmap_data);
@@ -765,7 +772,9 @@ impl Channel {
             Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
                 if self.lossless {
                     tracing::warn!("lossless graphics pipeline: unexpected Avc444 update ignored");
-                    self.shared.lock().unwrap().needs_refresh = true;
+                    let mut sh = self.shared.lock().unwrap();
+                    sh.needs_refresh = true;
+                    sh.saw_lossy_codec.get_or_insert("Avc444");
                     return Ok(());
                 }
                 let mut cursor = ReadCursor::new(&pdu.bitmap_data);
@@ -853,6 +862,7 @@ impl Channel {
                 if failed {
                     sh.needs_refresh = true;
                 }
+                sh.saw_lossy_codec.get_or_insert("RemoteFx");
                 sh.stats.pixels_bytes += wire_len;
                 sh.compositor.apply_rgba32_subrect(surface, dest, img.data(), usize::from(w), 0, 0);
             }
@@ -891,6 +901,7 @@ impl Channel {
         };
         let mut st = self.shared.lock().unwrap();
         st.stats.w2s2_bytes += wire_len;
+        st.saw_lossy_codec.get_or_insert("WireToSurface2");
         for tile in tiles {
             let tile_left = tile.x_idx.saturating_mul(TILE_DIM);
             let tile_top = tile.y_idx.saturating_mul(TILE_DIM);
@@ -1125,6 +1136,7 @@ impl DvcProcessor for Channel {
     }
 
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        let t0 = std::time::Instant::now();
         self.buffer.clear();
         self.decompressor.decompress(payload, &mut self.buffer).map_err(|e| decode_err!(e))?;
         self.shared.lock().unwrap().stats.raw_in_bytes += payload.len();
@@ -1140,6 +1152,7 @@ impl DvcProcessor for Channel {
         for pdu in pdus {
             self.handle(pdu)?;
         }
+        self.shared.lock().unwrap().stats.decode_us += t0.elapsed().as_micros() as u64;
         // Frame acknowledgements are sent by the session loop for backpressure.
         Ok(Vec::new())
     }

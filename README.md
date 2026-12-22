@@ -46,41 +46,46 @@ host with the stored Windows credentials, decodes the screen, and streams what
 changed to the browser; mouse and keyboard travel back the same way. The page is
 `src/session.html`.
 
-### The screen: lossless graphics pipeline + tiles (`src/gfx.rs`, `src/tiles.rs`, `src/video.rs`)
+### The screen: per-connection mode (`src/gfx.rs`, `src/tiles.rs`, `src/video.rs`)
 
-By default (`EGFX=off`, `EGFX_LOSSLESS=on`), both local-network and internet
-sessions use Windows' graphics pipeline (MS-RDPEGFX) with H.264 disabled and
-RemoteFX Adaptive Graphics set to Lossless (`ImageQuality = 1`). Windows sends
-bit-exact `Planar` updates plus copy, fill and cache commands bracketed by real
-`StartFrame` / `EndFrame` boundaries. The portal composites each frame in memory
-(`LosslessCompositor`) and hands whole frames to the tile encoder, with
-`FrameAcknowledge` backpressure so Windows paces itself to the browser link.
+By default (`EGFX=auto`, `EGFX_LOSSLESS=on`), the portal picks the graphics path
+per connection based on the Windows account's mode:
 
-- **Policy rule:** On start (`tune_remote_desktop` in `src/host.rs`), the portal
-  records `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1` first and only
-  then sets `ImageQuality = 1` if absent. It never overwrites an existing
-  administrator or Group Policy value. Setting `EGFX_LOSSLESS=off` in
-  `portal.env` removes `ImageQuality` only if the portal set it, and falls back
-  to classic bitmaps with strip coalescing. Before removing the portal from a
-  host, set `EGFX_LOSSLESS=off` in `portal.env` and start the portal once so it
-  removes its `ImageQuality = 1` value cleanly.
-- **When settings take effect:** `ImageQuality = 1` applies to new RDP sessions
-  once set (sessions already open keep their old setup until their user signs
-  out), and the 60 fps frame rate (`DWMFRAMEINTERVAL`) applies after a reboot.
+- **Restricted (one-program) accounts — exact mode:** Use Windows' graphics
+  pipeline (MS-RDPEGFX) with H.264 disabled and temporary `ImageQuality = 1`
+  (Lossless RemoteFX Adaptive Graphics) while the session connects. Windows
+  sends bit-exact `Planar` updates plus copy, fill and cache commands bracketed
+  by real `StartFrame` / `EndFrame` boundaries. The portal composites each frame
+  in memory (`LosslessCompositor`) and hands whole frames to the tile encoder,
+  with `FrameAcknowledge` backpressure. If Windows still sends lossy codecs, the
+  portal reconnects once and then falls back to `main`'s path.
+- **Full desktop accounts — Windows H.264:** Use Windows' AVC444 H.264 graphics
+  pipeline directly over the internet (no openh264), and classic lossless
+  bitmaps on the local network. Switching Full desktop on or off for an account
+  takes effect on the next connection.
+- **Temporary `ImageQuality = 1` gate & crash recovery:** `ImageQuality` is NOT
+  kept set permanently. Before an exact connection starts, the portal records
+  `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1` first, sets
+  `ImageQuality = 1` if absent, and removes both as soon as Windows confirms
+  graphics capabilities (or on connect failure/timeout). Concurrent exact starts
+  share the gate; a Full desktop H.264 start waits until `ImageQuality` is gone.
+  An existing administrator or Group Policy `ImageQuality` value is never
+  overwritten or deleted. On portal startup, any leftover portal-managed
+  `ImageQuality = 1` from an unclean exit is removed automatically. Setting
+  `EGFX_LOSSLESS=off` disables exact mode for all accounts.
 - **Host graphics & sign-in defaults:** On start (`tune_remote_desktop` in
-  `src/host.rs`), the app also configures Windows for GPU session rendering,
-  H.264 encoding (used when `EGFX=on`), and 60 frames a second. It also turns
-  off Windows' "Don't display last signed-in" setting, so after a restart the
-  sign-in screen shows the last account that signed in instead of an empty
-  "Other user" box asking for a name (no automatic sign-in, and no account,
-  password or Remote Desktop change).
+  `src/host.rs`), the app configures Windows for GPU session rendering, H.264
+  encoding, and 60 frames a second (`DWMFRAMEINTERVAL`, applies after a reboot).
+  It also turns off Windows' "Don't display last signed-in" setting, so after a
+  restart the sign-in screen shows the last account that signed in instead of an
+  empty "Other user" box asking for a name (no automatic sign-in, and no
+  account, password or Remote Desktop change).
 - **Session responsiveness:** The session loop serves the browser before the
   host, so input and acknowledgements never queue behind screen data. An idle
   screen sends nothing.
-- **Optional GPU H.264 passthrough (`EGFX=on`):** Forwards Windows' AVC444 H.264
-  stream directly to WebCodecs instead of using tiles (useful if smooth
-  full-screen photo/video motion matters more than exact ClearType text).
-  Browsers that cannot decode H.264 (`?vd=2` is not sent) stay on tiles.
+- **Manual overrides:** `EGFX=on` forces Windows H.264 for all accounts;
+  `EGFX=off` disables Windows H.264 passthrough (tiles only). Browsers that
+  cannot decode H.264 High profile (`?vd=2` is not sent) stay on tiles.
 
 ### Local network mode
 

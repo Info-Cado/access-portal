@@ -80,6 +80,14 @@ pub struct Target {
     pub files_dir: Option<std::path::PathBuf>,
     /// Ask Windows for its graphics pipeline (H.264 from the host).
     pub egfx: bool,
+    /// Ask Windows for its lossless graphics pipeline (`ImageQuality = 1` + Planar)
+    /// when connecting to the local host.
+    pub egfx_lossless: bool,
+    /// True when the Windows account is in Full desktop mode (uses `main`'s H.264
+    /// path over the internet and never runs openh264).
+    pub full_desktop: bool,
+    /// True when the browser advertised H.264 High profile (`?vd=2`).
+    pub vd_high: bool,
     /// Signalled when an administrator disconnects this session.
     pub kick: Option<std::sync::Arc<crate::presence::Kick>>,
     /// Messages for the browser from the app (an administrator's message, ...).
@@ -601,23 +609,35 @@ fn is_local_rdp_host(host: &str) -> bool {
     matches!(host.trim().to_ascii_lowercase().as_str(), "127.0.0.1" | "localhost" | "::1")
 }
 
-/// Use MS-RDPEGFX with H.264 disabled (`AVC_DISABLED`) feeding `Tiles` whenever
-/// the local Windows host has `ImageQuality = 1` (Lossless RemoteFX Adaptive
-/// Graphics) active, giving bit-exact Planar frames with real StartFrame/EndFrame
-/// boundaries and FrameAcknowledge flow control. Falls back cleanly to classic
-/// legacy bitmaps whenever the policy is absent or `EGFX_LOSSLESS=off`.
-fn use_egfx_lossless(target: &Target) -> bool {
-    if target.egfx {
+/// Maximum time a connection waits at the per-connection `ImageQuality` gate
+/// behind an opposite-mode startup.
+const GATE_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
+/// Maximum time a connection may hold the `ImageQuality` gate while waiting for
+/// RDP sign-in + graphics `CapabilitiesConfirm`, so a hanging start cannot stall
+/// other users.
+const GATE_HOLD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why [`session`] returned to [`run`].
+enum SessionEnd {
+    /// Normal end (user closed tab, signed out, host terminated, idle/hours).
+    Closed(String),
+    /// Exact lossless mode received a lossy codec (`Avc420`, `Avc444`,
+    /// `RemoteFx`, or `WireToSurface2`), requesting a reconnect or fallback.
+    LossyCodec(&'static str),
+}
+
+/// Use MS-RDPEGFX with H.264 disabled (`AVC_DISABLED`) feeding `Tiles` when
+/// requested for a restricted local-host account and permitted by `EGFX_LOSSLESS`.
+fn want_egfx_lossless(target: &Target) -> bool {
+    if target.egfx || !target.egfx_lossless || !is_local_rdp_host(&target.host) {
         return false;
     }
     if let Ok(v) = std::env::var("EGFX_LOSSLESS") {
-        match v.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" | "no" => return false,
-            "1" | "on" | "true" | "yes" => return true,
-            _ => {}
+        if matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no") {
+            return false;
         }
     }
-    is_local_rdp_host(&target.host) && crate::host::egfx_lossless_policy_enabled()
+    cfg!(windows) && crate::host::egfx_lossless_policy_enabled()
 }
 
 fn config(target: &Target, egfx_lossless: bool) -> Config {
@@ -781,54 +801,156 @@ async fn connect(
 /// (could not be opened or broke) rather than ended normally.
 pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Option<String>) {
     if target.lan {
-        // No H.264 at all: Windows sends its plain lossless bitmaps and the
-        // portal passes each screen change on in one piece.
+        // No H.264 at all on the local network: restricted accounts still use
+        // exact lossless frames (zero tearing), while Full desktop accounts use
+        // classic lossless bitmaps just like `main`.
         target.egfx = false;
         target.video_ok = false;
     }
-    let egfx_lossless = use_egfx_lossless(&target);
-    tracing::debug!(
-        "session for {}: local network {}, egfx_lossless {}",
-        target.username,
-        target.lan,
-        egfx_lossless
-    );
-    let prints = target.files_dir.as_deref().map(crate::print::Connection::new);
-    let connected = connect(&target, egfx_lossless, prints.as_ref()).await;
-    let connected = connected.map(|(result, framed, clip_rx, gfx, sound, devices)| {
-        let extras = Extras {
-            prints,
-            sound,
-            devices,
-            kick: target.kick.clone(),
-            notices: target.notices.take(),
-            win_username: target.username.clone(),
-            idle: target.idle,
-            rules: target.rules.take(),
-            actor: target.actor.clone(),
-            clip_dir: target.clip_dir.clone(),
-            files_dir: target.files_dir.clone(),
-        };
-        (result, framed, clip_rx, gfx, extras)
-    });
-    let outcome = match connected {
-        Ok((result, framed, clip_rx, gfx, extras)) => {
-            let initial_scale = snap_scale_factor(target.scale.unwrap_or(100));
-            session(
-                result,
-                framed,
-                clip_rx,
-                target.resizable,
-                initial_scale,
-                target.video_ok && !target.egfx,
-                target.lan,
-                gfx,
-                extras,
-                io.as_mut(),
-            )
-            .await
+    if target.full_desktop {
+        // Full desktop accounts never run openh264 (matching `main`).
+        target.video_ok = false;
+    }
+
+    let mut want_exact = want_egfx_lossless(&target);
+    let mut exact_retries = 0u8;
+    let outcome: anyhow::Result<String> = loop {
+        let mut egfx_lossless = false;
+        let mut start_guard: Option<crate::host::ImageQualityGuard> = None;
+
+        if want_exact {
+            let gate = crate::host::image_quality_gate();
+            match gate.enter_exact(GATE_WAIT_TIMEOUT).await {
+                Some(guard) => {
+                    tracing::debug!(
+                        "mode gate (exact) for {}: waited {:.1} ms (max {:.1} ms), enabled={}",
+                        target.username,
+                        guard.waited.as_secs_f64() * 1000.0,
+                        gate.max_wait_ms(),
+                        guard.exact_enabled
+                    );
+                    if guard.exact_enabled {
+                        egfx_lossless = true;
+                        start_guard = Some(guard);
+                    } else {
+                        tracing::warn!(
+                            "exact mode unavailable for {} (administrator ImageQuality or rights); falling back to main path",
+                            target.username
+                        );
+                        drop(guard);
+                        want_exact = false;
+                        if !target.lan && target.vd_high {
+                            target.egfx = true;
+                        }
+                    }
+                }
+                None => {
+                    tracing::warn!(
+                        "mode gate (exact) timed out for {} after {} s; falling back to main path",
+                        target.username,
+                        GATE_WAIT_TIMEOUT.as_secs()
+                    );
+                    want_exact = false;
+                    if !target.lan && target.vd_high {
+                        target.egfx = true;
+                    }
+                }
+            }
+        } else if target.egfx && cfg!(windows) && is_local_rdp_host(&target.host) {
+            // Wait until any concurrent exact start has finished and deleted ImageQuality=1.
+            let gate = crate::host::image_quality_gate();
+            match gate.enter_h264(GATE_WAIT_TIMEOUT).await {
+                Some(guard) => {
+                    tracing::debug!(
+                        "mode gate (h264) for {}: waited {:.1} ms (max {:.1} ms)",
+                        target.username,
+                        guard.waited.as_secs_f64() * 1000.0,
+                        gate.max_wait_ms()
+                    );
+                    start_guard = Some(guard);
+                }
+                None => {
+                    tracing::warn!(
+                        "mode gate (h264) timed out for {} after {} s; connecting anyway",
+                        target.username,
+                        GATE_WAIT_TIMEOUT.as_secs()
+                    );
+                }
+            }
         }
-        Err(e) => Err(e),
+
+        tracing::debug!(
+            "session for {}: local network {}, full_desktop {}, egfx {}, egfx_lossless {}",
+            target.username,
+            target.lan,
+            target.full_desktop,
+            target.egfx,
+            egfx_lossless
+        );
+        let prints = target.files_dir.as_deref().map(crate::print::Connection::new);
+        let connected = connect(&target, egfx_lossless, prints.as_ref()).await;
+        let connected = connected.map(|(result, framed, clip_rx, gfx, sound, devices)| {
+            let extras = Extras {
+                prints,
+                sound,
+                devices,
+                kick: target.kick.clone(),
+                notices: target.notices.take(),
+                win_username: target.username.clone(),
+                idle: target.idle,
+                rules: target.rules.clone(),
+                actor: target.actor.clone(),
+                clip_dir: target.clip_dir.clone(),
+                files_dir: target.files_dir.clone(),
+            };
+            (result, framed, clip_rx, gfx, extras)
+        });
+        let step = match connected {
+            Ok((result, framed, clip_rx, gfx, extras)) => {
+                let initial_scale = snap_scale_factor(target.scale.unwrap_or(100));
+                session(
+                    result,
+                    framed,
+                    clip_rx,
+                    target.resizable,
+                    initial_scale,
+                    target.video_ok && !target.egfx,
+                    target.lan,
+                    gfx,
+                    start_guard,
+                    extras,
+                    io.as_mut(),
+                )
+                .await
+            }
+            Err(e) => {
+                drop(start_guard);
+                Err(e)
+            }
+        };
+        match step {
+            Ok(SessionEnd::Closed(reason)) => break Ok(reason),
+            Ok(SessionEnd::LossyCodec(codec)) => {
+                if exact_retries == 0 {
+                    exact_retries += 1;
+                    tracing::warn!(
+                        "exact mode for {} received lossy codec {codec}; reconnecting once",
+                        target.username
+                    );
+                    continue;
+                }
+                tracing::warn!(
+                    "exact mode for {} still received lossy codec {codec} after retry; falling back to main path",
+                    target.username
+                );
+                want_exact = false;
+                if !target.lan && target.vd_high {
+                    target.egfx = true;
+                }
+                continue;
+            }
+            Err(e) => break Err(e),
+        }
     };
     let mut failure = None;
     let message = match outcome {
@@ -1287,9 +1409,11 @@ async fn session(
     video_ok: bool,
     lan: bool,
     gfx: Option<crate::gfx::SharedRef>,
+    mut start_guard: Option<crate::host::ImageQualityGuard>,
     mut extras: Extras,
     io: &mut dyn Transport,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<SessionEnd> {
+    let start_guard_deadline = std::time::Instant::now() + GATE_HOLD_TIMEOUT;
     let mut current_scale = initial_scale;
     // If a resize arrives before Display Control capabilities are received from
     // Windows, remember it and apply it as soon as the channel is ready.
@@ -1404,6 +1528,7 @@ async fn session(
     // queued on the wire ahead of + including this batch), the link speed
     // measured from them, and when the host last drew something.
     let mut in_flight: std::collections::VecDeque<(u32, std::time::Instant, usize, usize)> = Default::default();
+    let mut stall_wd = StallWatchdog::default();
     let mut link = LinkMeter::default();
     let mut wan_rtt_s: Option<f64> = None;
     let mut last_update = std::time::Instant::now();
@@ -1602,6 +1727,7 @@ async fn session(
                     portal_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                 }
                 io.send_binary(batch).await?;
+                tstat.send_us += send_t0.elapsed().as_micros() as u64;
                 sent_batch = true;
             }
             // More to send (budget reached, or tiles to sharpen) and room for it:
@@ -1806,10 +1932,26 @@ async fn session(
             }
         }
 
+        // Release the per-connection ImageQuality gate as soon as Windows
+        // confirms graphics capabilities (or the bounded hold deadline passes).
+        if start_guard.is_some() {
+            let confirmed = gfx.as_ref().is_some_and(|g| g.lock().unwrap().active);
+            if confirmed || std::time::Instant::now() >= start_guard_deadline {
+                if !confirmed {
+                    tracing::warn!(
+                        "mode gate hold timed out for {} after {} s before CapabilitiesConfirm; releasing",
+                        extras.win_username,
+                        GATE_HOLD_TIMEOUT.as_secs()
+                    );
+                }
+                start_guard = None;
+            }
+        }
+
         let (from_fastpath, fp_begin, fp_end, fp_tops, outputs) = tokio::select! {
             biased;
             reason = &mut kicked => {
-                return Ok(reason);
+                return Ok(SessionEnd::Closed(reason));
             }
             // A message from the app for this browser.
             note = async {
@@ -1851,9 +1993,52 @@ async fn session(
                     Incoming::Closed => {
                         // Tab closed: drop the connection. Windows keeps the session
                         // (and the app) running, disconnected, for the next sign-in.
-                        return Ok("browser closed".to_owned());
+                        return Ok(SessionEnd::Closed("browser closed".to_owned()));
                     }
                 };
+                // If the browser had stalled (e.g. a 15 s main-thread freeze)
+                // and just spoke again, recover immediately so the picture
+                // updates within < 2 s.
+                if let Some(ref m) = msg {
+                    if !matches!(m, ClientMsg::Ack { .. } | ClientMsg::SignOut) {
+                        let now = std::time::Instant::now();
+                        let inflight_blocked = !sendable!() && !in_flight.is_empty();
+                        if let Some(act) = stall_wd.check(
+                            now,
+                            in_flight.front().map(|x| x.1),
+                            inflight_blocked,
+                            !unacked_gfx_ids.is_empty(),
+                            last_update,
+                            true,
+                        ) {
+                            tracing::warn!(
+                                "session for {}: stalled in_flight ({} pending) when browser resumed; forcing full repair",
+                                extras.win_username,
+                                in_flight.len()
+                            );
+                            if act.clear_in_flight {
+                                in_flight.clear();
+                                acked_seq = sent_seq;
+                            }
+                            if act.reset_cache_and_repaint {
+                                if let Some(t) = tiles.as_mut() {
+                                    t.reset_cache_and_repaint();
+                                }
+                            }
+                            if act.flush_gfx_acks {
+                                force_flush_lossless_gfx_acks!();
+                            }
+                            if act.request_host_redraw && fb_w > 0 && fb_h > 0 {
+                                if let Ok(pkts) = stage.request_full_redraw(fb_w, fb_h, true, true) {
+                                    for pkt in pkts {
+                                        framed.write_all(&pkt).await.context("writing redraw request to host")?;
+                                    }
+                                }
+                            }
+                            flush_due = true;
+                        }
+                    }
+                }
                 let events = match msg {
                     None => continue,
                     Some(ClientMsg::SignOut) => {
@@ -1868,11 +2053,13 @@ async fn session(
                             other => other,
                         };
                         if outcome == crate::host::SafeClose::Busy {
-                            return Ok("Your app still has a window with unsaved work open, so it was left running. \
-                                       Sign in again, save and close that window, then sign out."
-                                .to_owned());
+                            return Ok(SessionEnd::Closed(
+                                "Your app still has a window with unsaved work open, so it was left running. \
+                                 Sign in again, save and close that window, then sign out."
+                                    .to_owned(),
+                            ));
                         }
-                        return Ok("You signed out of Windows. Your apps were closed.".to_owned());
+                        return Ok(SessionEnd::Closed("You signed out of Windows. Your apps were closed.".to_owned()));
                     }
                     Some(ClientMsg::FrameAck { id }) => {
                         if let Some(t) = gfx_sent_at.remove(&id) {
@@ -1965,9 +2152,15 @@ async fn session(
                         }
                         if n <= sent_seq && n > acked_seq {
                             acked_seq = n;
+                            stall_wd.note_progress();
+                        } else if in_flight.is_empty() {
+                            stall_wd.note_progress();
                         }
                         if bad != 0 {
                             tracing::warn!("browser reported tile decode/cache error on batch {n}; resetting cache and repainting");
+                            // Make sure a stale in_flight window cannot block the repair batch.
+                            in_flight.clear();
+                            acked_seq = sent_seq;
                             if let Some(t) = tiles.as_mut() {
                                 t.reset_cache_and_repaint();
                             }
@@ -2192,9 +2385,13 @@ async fn session(
                         }
                     }
                 }
+                let t_proc = std::time::Instant::now();
                 let out = stage
                     .process(&mut image, action, &payload, received_at)
                     .map_err(|e| anyhow!("RDP protocol error: {e:#}"))?;
+                if !gfx_lossless {
+                    tstat.win_dec_us += t_proc.elapsed().as_micros() as u64;
+                }
                 (is_fp, b, e, fp_tops, out)
             }
             // Reached only when neither the host nor the browser has anything
@@ -2228,6 +2425,7 @@ async fn session(
             _ = tokio::time::sleep_until(next_tick) => {
                 let active = in_frame
                     || strip_deadline.is_some()
+                    || !in_flight.is_empty()
                     || !unacked_gfx_ids.is_empty()
                     || tiles.as_ref().is_some_and(|t| t.has_dirty() || t.needs_present() || t.has_lossy())
                     || video.as_ref().is_some_and(Video::has_active)
@@ -2237,6 +2435,45 @@ async fn session(
                     + Duration::from_millis(if active { 50 } else { 500 });
                 if in_frame && frame_started_at.elapsed() >= Duration::from_millis(80) {
                     in_frame = false;
+                }
+                if !in_flight.is_empty() {
+                    let now = std::time::Instant::now();
+                    let inflight_blocked = !sendable!();
+                    if let Some(act) = stall_wd.check(
+                        now,
+                        in_flight.front().map(|x| x.1),
+                        inflight_blocked,
+                        !unacked_gfx_ids.is_empty(),
+                        last_update,
+                        false,
+                    ) {
+                        tracing::warn!(
+                            "session for {}: in_flight stalled past {} ms ({} pending); forcing full repair",
+                            extras.win_username,
+                            STALL_AFTER.as_millis(),
+                            in_flight.len()
+                        );
+                        if act.clear_in_flight {
+                            in_flight.clear();
+                            acked_seq = sent_seq;
+                        }
+                        if act.reset_cache_and_repaint {
+                            if let Some(t) = tiles.as_mut() {
+                                t.reset_cache_and_repaint();
+                            }
+                        }
+                        if act.flush_gfx_acks {
+                            force_flush_lossless_gfx_acks!();
+                        }
+                        if act.request_host_redraw && fb_w > 0 && fb_h > 0 {
+                            if let Ok(pkts) = stage.request_full_redraw(fb_w, fb_h, true, true) {
+                                for pkt in pkts {
+                                    framed.write_all(&pkt).await.context("writing redraw request to host")?;
+                                }
+                            }
+                        }
+                        flush_due = true;
+                    }
                 }
                 if !in_frame
                     && strip_deadline.is_none()
@@ -2254,10 +2491,10 @@ async fn session(
                 if let Some(limit) = extras.idle {
                     let quiet = last_input.elapsed();
                     if quiet >= limit {
-                        return Ok(format!(
+                        return Ok(SessionEnd::Closed(format!(
                             "Disconnected after {} without activity. Your apps are still running.",
                             crate::activity::duration(limit.as_secs() as i64)
-                        ));
+                        )));
                     }
                     let warn_at = limit.saturating_sub(Duration::from_secs(60));
                     if !idle_warned && quiet >= warn_at {
@@ -2279,7 +2516,9 @@ async fn session(
                     };
                     if let Some(rules) = rules {
                         if let Err(why) = rules.check_time(crate::clock::now()) {
-                            return Ok(format!("Your time is up. {why} Your apps are still running."));
+                            return Ok(SessionEnd::Closed(format!(
+                                "Your time is up. {why} Your apps are still running."
+                            )));
                         }
                     }
                     // Release clipboard locks the host no longer needs.
@@ -2463,7 +2702,7 @@ async fn session(
                         }
                     }
                 }
-                ActiveStageOutput::Terminate(reason) => return Ok(reason.description()),
+                ActiveStageOutput::Terminate(reason) => return Ok(SessionEnd::Closed(reason.description())),
                 _ => {}
             }
         }
@@ -2485,22 +2724,39 @@ async fn session(
         }
 
         if tstat.since.elapsed() >= Duration::from_secs(1) {
-            if tstat.batches > 0 {
+            if tstat.batches > 0 || tstat.updates > 0 || tstat.acks > 0 {
                 let p = tiles.as_mut().map(Tiles::take_profile).unwrap_or_default();
+                let mode = if gfx_lossless { "exact" } else { "tiles" };
+                let win_dec_ms = if gfx_lossless {
+                    gfx.as_ref().map_or(0.0, |g| g.lock().unwrap().stats.decode_us as f64 / 1000.0)
+                } else {
+                    tstat.win_dec_us as f64 / 1000.0
+                };
                 tracing::debug!(
-                    "tiles: {} updates ({} KB) from Windows, {} batches ({} KB) sent, browser ack {:.1} ms avg {:.1} max, link {:.0} Mbit/s, prof copy={:.1}ms diff={:.1}ms pal={:.1}ms hash={:.1}ms enc={:.1}ms",
+                    "session stage [user={} mode={} lan={}]: win_in={}/s ({:.1}ms dec, {} KB), pool_wait={:.1}ms (q={:.1}ms), pack={:.1}ms (copy={:.1} diff={:.1} pal={:.1} hash={:.1} enc={:.1}), send={:.1}ms ({} batches, {} KB), ack={:.1}ms avg {:.1}ms max ({}/s, inflight={}, unacked_gfx={}, link={:.0} Mbit/s)",
+                    extras.win_username,
+                    mode,
+                    lan,
                     tstat.updates,
+                    win_dec_ms,
                     tstat.bytes_in / 1024,
-                    tstat.batches,
-                    tstat.bytes_out / 1024,
-                    if tstat.acks > 0 { tstat.ack_ms / tstat.acks as f32 } else { 0.0 },
-                    tstat.ack_max,
-                    link.rate.unwrap_or(0.0) * 8.0 / 1e6,
+                    p.pool_wait_us as f64 / 1000.0,
+                    p.pool_q_us as f64 / 1000.0,
+                    p.pack_wall_us as f64 / 1000.0,
                     p.copy_us as f64 / 1000.0,
                     p.diff_us as f64 / 1000.0,
                     p.pal_us as f64 / 1000.0,
                     p.hash_us as f64 / 1000.0,
                     p.enc_us as f64 / 1000.0,
+                    tstat.send_us as f64 / 1000.0,
+                    tstat.batches,
+                    tstat.bytes_out / 1024,
+                    if tstat.acks > 0 { tstat.ack_ms / tstat.acks as f32 } else { 0.0 },
+                    tstat.ack_max,
+                    tstat.acks,
+                    in_flight.len(),
+                    unacked_gfx_ids.len(),
+                    link.rate.unwrap_or(0.0) * 8.0 / 1e6,
                 );
             }
             tstat = TileStats::default();
@@ -2510,17 +2766,22 @@ async fn session(
         // pass Windows' H.264 ops straight through to the browser.
         if let Some(shared) = &gfx {
             if gfx_lossless {
-                let (frames, frame_dims, send_refresh, had_error) = {
+                let (frames, frame_dims, send_refresh, had_error, lossy_codec) = {
                     let mut sh = shared.lock().unwrap();
                     let frames = std::mem::take(&mut sh.frames);
                     let dims = sh.compositor.frame_slice().map(|(d, _, w, h)| (w, h, d.len()));
                     let now = std::time::Instant::now();
                     let had_error = sh.needs_refresh;
+                    let lossy_codec = sh.saw_lossy_codec.take();
                     // Check the backoff timer BEFORE taking `needs_refresh` so a
                     // failure within the cooldown stays pending until the next tick.
                     let send_refresh = fb_w > 0 && fb_h > 0 && gfx_refresh.try_take(&mut sh.needs_refresh, now);
-                    (frames, dims, send_refresh, had_error)
+                    (frames, dims, send_refresh, had_error, lossy_codec)
                 };
+                if let Some(codec) = lossy_codec {
+                    drop(start_guard);
+                    return Ok(SessionEnd::LossyCodec(codec));
+                }
                 if send_refresh {
                     match stage.request_full_redraw(fb_w, fb_h, true, true) {
                         Ok(pkts) => {
@@ -2783,6 +3044,8 @@ struct TileStats {
     acks: u32,
     ack_ms: f32,
     ack_max: f32,
+    send_us: u64,
+    win_dec_us: u64,
 }
 
 impl Default for TileStats {
@@ -2796,7 +3059,99 @@ impl Default for TileStats {
             acks: 0,
             ack_ms: 0.0,
             ack_max: 0.0,
+            send_us: 0,
+            win_dec_us: 0,
         }
+    }
+}
+
+/// Threshold after which an unacknowledged `in_flight` batch is treated as
+/// stalled so the session self-recovers within 2 s after a browser freeze or
+/// missed ack.
+const STALL_AFTER: Duration = Duration::from_millis(1800);
+const STALL_COOLDOWN_INIT: Duration = Duration::from_millis(2000);
+const STALL_COOLDOWN_MAX: Duration = Duration::from_millis(8000);
+
+#[derive(Debug, PartialEq, Eq)]
+struct RecoveryAction {
+    clear_in_flight: bool,
+    reset_cache_and_repaint: bool,
+    flush_gfx_acks: bool,
+    request_host_redraw: bool,
+}
+
+/// Watchdog ensuring a session can never stay frozen on an old picture after a
+/// 15 s browser main-thread freeze, missed ack, or held `FrameAcknowledge`.
+#[derive(Debug)]
+struct StallWatchdog {
+    last_recover: Option<std::time::Instant>,
+    cooldown: Duration,
+    stalled: bool,
+}
+
+impl Default for StallWatchdog {
+    fn default() -> Self {
+        Self {
+            last_recover: None,
+            cooldown: STALL_COOLDOWN_INIT,
+            stalled: false,
+        }
+    }
+}
+
+impl StallWatchdog {
+    fn check(
+        &mut self,
+        now: std::time::Instant,
+        oldest_in_flight: Option<std::time::Instant>,
+        in_flight_blocked: bool,
+        has_unacked_gfx: bool,
+        last_host_frame: std::time::Instant,
+        browser_just_spoke: bool,
+    ) -> Option<RecoveryAction> {
+        let inflight_aged = oldest_in_flight
+            .is_some_and(|t| now.saturating_duration_since(t) >= STALL_AFTER);
+        if inflight_aged && (in_flight_blocked || has_unacked_gfx) {
+            self.stalled = true;
+        }
+        if !self.stalled && !inflight_aged {
+            return None;
+        }
+        if !browser_just_spoke && !inflight_aged {
+            return None;
+        }
+        // When the browser speaks again after a long freeze, bypass the backoff
+        // cooldown (as long as we didn't just recover < 200 ms ago) so recovery
+        // happens immediately (< 2 s).
+        let effective_cooldown = if browser_just_spoke {
+            Duration::from_millis(200)
+        } else {
+            self.cooldown
+        };
+        if self
+            .last_recover
+            .is_some_and(|t| now.saturating_duration_since(t) < effective_cooldown)
+        {
+            return None;
+        }
+        self.last_recover = Some(now);
+        self.cooldown = if browser_just_spoke {
+            STALL_COOLDOWN_INIT
+        } else {
+            (self.cooldown * 2).min(STALL_COOLDOWN_MAX)
+        };
+        self.stalled = false;
+        Some(RecoveryAction {
+            clear_in_flight: true,
+            reset_cache_and_repaint: true,
+            flush_gfx_acks: has_unacked_gfx,
+            request_host_redraw: now.saturating_duration_since(last_host_frame) >= STALL_AFTER,
+        })
+    }
+
+    fn note_progress(&mut self) {
+        self.stalled = false;
+        self.cooldown = STALL_COOLDOWN_INIT;
     }
 }
 
@@ -3290,5 +3645,45 @@ mod tests {
         // A clean frame resets the delay back to 500 ms.
         backoff.note_clean_frame();
         assert_eq!(backoff.delay, Duration::from_millis(500));
+    }
+
+    #[test]
+    fn stall_watchdog_recovers_within_2s_and_after_15s_browser_freeze() {
+        let mut wd = StallWatchdog::default();
+        let t0 = std::time::Instant::now();
+
+        // Normal ack latencies (< 1.8 s) never trigger recovery.
+        assert_eq!(wd.check(t0 + Duration::from_millis(500), Some(t0), true, true, t0, false), None);
+        assert_eq!(wd.check(t0 + Duration::from_millis(1700), Some(t0), true, true, t0, true), None);
+
+        // At 1.85 s (< 2 s) with stalled in_flight: triggers full recovery.
+        let act = wd
+            .check(t0 + Duration::from_millis(1850), Some(t0), true, true, t0, false)
+            .expect("must recover under 2 s");
+        assert_eq!(
+            act,
+            RecoveryAction {
+                clear_in_flight: true,
+                reset_cache_and_repaint: true,
+                flush_gfx_acks: true,
+                request_host_redraw: true,
+            }
+        );
+
+        // During a 15 s browser freeze, cooldown backs off (no repair flood).
+        assert_eq!(wd.check(t0 + Duration::from_millis(3000), Some(t0), true, true, t0, false), None);
+        // Second freeze tick after 4 s cooldown fires once.
+        assert!(wd.check(t0 + Duration::from_millis(6000), Some(t0), true, true, t0, false).is_some());
+
+        // At t = 15 s the browser unblocks and sends a message: immediate recovery (< 2 s).
+        let resume = t0 + Duration::from_secs(15);
+        let resume_act = wd
+            .check(resume, Some(t0 + Duration::from_secs(6)), true, true, t0, true)
+            .expect("must recover immediately when browser resumes after 15 s freeze");
+        assert!(resume_act.clear_in_flight && resume_act.reset_cache_and_repaint && resume_act.flush_gfx_acks);
+
+        // Normal ack progress clears stalled state and resets cooldown.
+        wd.note_progress();
+        assert_eq!(wd.check(resume + Duration::from_millis(500), None, false, false, resume, true), None);
     }
 }
