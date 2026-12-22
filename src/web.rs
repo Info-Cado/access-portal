@@ -185,6 +185,7 @@ td,th{text-align:left;padding:8px;border-bottom:1px solid #2a3149;font-size:.9re
 .muted{color:#9aa3ba;font-size:.85rem}
 code{background:#0e1220;border:1px solid #2a3149;border-radius:5px;padding:1px 5px}
 .top{display:flex;justify-content:space-between;align-items:center;gap:12px}
+@media (pointer:coarse){.btn,input,select{min-height:44px}}
 "#;
 
 fn page(title: &str, body: &str) -> Html<String> {

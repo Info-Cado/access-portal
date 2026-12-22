@@ -62,7 +62,7 @@ svg.ic{width:22px;height:22px;fill:none;stroke:currentColor;stroke-width:1.8;str
 html.touch #scrim.open{display:block;position:fixed;inset:0;z-index:14;background:rgba(5,7,14,.45)}
 html.touch #sheet.open{display:block}
 #sheet{position:fixed;left:0;right:0;bottom:0;z-index:15;box-sizing:border-box;max-height:88%;overflow:auto;overscroll-behavior:contain;touch-action:pan-y;background:#171c2e;border-top:1px solid #2a3149;border-radius:18px 18px 0 0;padding:8px calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) calc(14px + env(safe-area-inset-left))}
-@media (orientation:landscape){#sheet{left:auto;top:0;width:min(380px,100%);max-height:none;border-radius:18px 0 0 18px;border-left:1px solid #2a3149;padding:max(10px,env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) 14px}}
+@media (orientation:landscape){#sheet .cols{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:0 14px}#sheet .quick button{padding:8px 4px}#sheet .seg{margin:4px 0}#sheet .toggles{grid-template-columns:repeat(2,1fr);margin-top:4px}#sheet{left:auto;top:0;width:min(640px,100%);max-height:none;border-radius:18px 0 0 18px;border-left:1px solid #2a3149;padding:max(10px,env(safe-area-inset-top)) calc(14px + env(safe-area-inset-right)) calc(14px + env(safe-area-inset-bottom)) 14px}}
 #sheet button{font:inherit;color:#e8ecf6;border:0;background:none;cursor:pointer;touch-action:manipulation}
 #sheet .top{display:flex;justify-content:space-between;align-items:center;min-height:24px;font-size:.8rem;color:#9aa3ba;font-variant-numeric:tabular-nums}
 #sheet .quick{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:4px 0 12px}
@@ -165,13 +165,16 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
 <div id="scrim"></div>
 <div id="sheet" role="dialog" aria-label="Menu">
   <div class="top"><span id="tSig"></span><span id="tDev"></span></div>
+  <div class="cols"><div>
   <div class="quick"><button type="button" data-go="keys"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/></svg>Keyboard</button><button type="button" data-go="files"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>Files</button><button type="button" class="danger" data-go="disconnect"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>Disconnect</button></div>
   <div class="seg"><span>Input</span><div data-set="input"><button type="button" data-v="mouse">Mouse</button><button type="button" data-v="touch">Touch</button></div></div>
   <div class="seg"><span>View</span><div data-set="view"><button type="button" data-v="fit">Fit</button><button type="button" data-v="fill">Fill</button><button type="button" data-v="one">1:1</button></div></div>
   <div class="seg"><span>Quality</span><div data-set="quality"><button type="button" data-v="auto">Auto</button><button type="button" data-v="sharp">Sharp</button><button type="button" data-v="fast">Fast</button></div></div>
   <div class="seg"><span>Size</span><div data-set="size"><button type="button" data-v="device">Phone</button><button type="button" data-v="desktop">Desktop</button></div></div>
+  </div><div>
   <div class="toggles"><button type="button" data-t="sound">Sound</button><button type="button" data-t="autoprint">Printing</button><button type="button" data-t="mic">Mic</button><button type="button" data-t="cam">Camera</button><button type="button" data-t="full">Full screen</button><button type="button" data-t="screen2">Screen 2</button></div>
   <div class="rows"><button type="button" class="danger" data-go="signout">Sign out of Windows</button><button type="button" data-go="logout">Log out</button></div>
+  </div></div>
 </div>
 <div id="panel" class="hidden">
   <h2>Files</h2>
