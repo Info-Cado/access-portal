@@ -223,14 +223,18 @@ impl Account {
         self.dir.join("other-printer").exists()
     }
 
-    /// Note what the user's settings say. `was_ours`: our printer has been the
-    /// default during this connection, so another one now is the user's doing.
-    fn note(&self, seen: Seen, was_ours: &mut bool) {
-        if seen.default_ours {
-            *was_ours = true;
-            let _ = std::fs::remove_file(self.dir.join("other-printer"));
-        } else if *was_ours && seen.other_default {
-            self.set("other-printer", b"");
+    /// Note what the user's settings say. `last` is the default printer seen
+    /// before in this connection: a change from it is the user's doing.
+    fn note(&self, seen: Seen, last: &mut Option<String>) {
+        if seen.present && !seen.default.is_empty() {
+            if last.as_ref().is_some_and(|before| *before != seen.default) {
+                if seen.ours {
+                    let _ = std::fs::remove_file(self.dir.join("other-printer"));
+                } else {
+                    self.set("other-printer", b"");
+                }
+            }
+            *last = Some(seen.default);
         }
         if let Some(paper) = seen.paper.filter(|&p| print_session::paper_name(p).is_some()) {
             self.set("paper", paper.to_string().as_bytes());
@@ -246,7 +250,7 @@ impl Account {
             if !on() {
                 return;
             }
-            match print_session::set_paper(&self.name, self.paper()) {
+            match print_session::set_paper(&self.name, self.paper(), !self.chose_other_printer()) {
                 Ok(Some(name)) => {
                     printer = Some(name);
                     break;
@@ -259,10 +263,10 @@ impl Account {
         let Some(printer) = printer else {
             return tracing::warn!("the paper size of {}'s printer was not set", self.name);
         };
-        let mut was_ours = false;
+        let mut last = None;
         while on() {
             match print_session::look(&self.name, &printer) {
-                Ok(Some(seen)) if on() => self.note(seen, &mut was_ours),
+                Ok(Some(seen)) if on() => self.note(seen, &mut last),
                 Ok(_) => {}
                 Err(e) => tracing::debug!("reading {}'s printer settings: {e:#}", self.name),
             }
@@ -915,20 +919,22 @@ mod tests {
         let temp = Temp::new("choice");
         let account = Account::new(&temp.user(), "account");
         assert_eq!((account.paper(), account.chose_other_printer()), (A4, false));
-        let seen = |default_ours, other_default, paper| Seen { default_ours, other_default, paper };
-        // Another default before ours ever was: not a choice.
-        let mut was_ours = false;
-        account.note(seen(false, true, None), &mut was_ours);
+        let seen = |default: &str, present, paper| Seen { default: default.into(), ours: default == "ours", present, paper };
+        // What the account's default already was is not a choice.
+        let mut last = None;
+        account.note(seen("older", true, None), &mut last);
+        account.note(seen("older", true, Some(999)), &mut last);
         assert!(!account.chose_other_printer());
-        account.note(seen(true, false, None), &mut was_ours);
-        account.note(seen(false, false, Some(999)), &mut was_ours);
-        assert!(!account.chose_other_printer(), "our printer is gone, as at disconnect");
         assert_eq!(account.paper(), A4, "unknown sizes are not remembered");
-        account.note(seen(false, true, Some(11)), &mut was_ours);
+        // Our printer is gone, as at disconnect.
+        account.note(seen("elsewhere", false, None), &mut last);
+        assert!(!account.chose_other_printer());
+        // The user picks another default, and A5.
+        account.note(seen("other", true, Some(11)), &mut last);
         assert!(account.chose_other_printer());
         assert_eq!(Account::new(&temp.user(), "account").paper(), 11);
         // The user picks the portal printer again.
-        account.note(seen(true, false, Some(A4)), &mut was_ours);
+        account.note(seen("ours", true, Some(A4)), &mut last);
         assert_eq!((account.paper(), account.chose_other_printer()), (A4, false));
     }
 
