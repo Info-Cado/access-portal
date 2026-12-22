@@ -320,6 +320,22 @@ administrators can open (it holds the key to the stored Windows passwords):
 
 Restart the app (tray icon → Quit, then open it) after changing `portal.env`.
 
+**Going back after an update.** An older version does not start on a database a
+newer one has changed. So before it changes the database, a new version copies
+the data to `backups\<date>-<time>-before-update-<number>\`. If that copy cannot
+be made (a full disk, say), the new version does not start and changes nothing.
+To go back:
+
+1. Quit the app (tray icon → Quit).
+2. In the data folder, delete `portal.db-wal` and `portal.db-shm` if they are
+   there, and copy `portal.db` from the newest `…-before-update-…` folder over
+   `portal.db`.
+3. Install the older version and open it.
+
+What was changed in the portal after the update is lost. This works when the
+update you go back from made such a copy; the copy is removed with the other
+old backups.
+
 ## Using it
 
 The app has no sign-in of its own: it opens straight away. The Windows
@@ -363,7 +379,8 @@ bottom of the left menu:
   - *Backups* — made daily and kept 14 (configurable), optionally copied to a
     second folder (another drive, OneDrive…); **Back up now**; **Restore** puts
     one back and restarts the app (what was there is saved first). Users'
-    files aren't included;
+    files aren't included. Before an update changes the database, one more
+    copy is made (see *Going back after an update* below);
   - *Updates* — the version and **Check now** (updates always install by themselves).
 
 ### Miracle's backup folder

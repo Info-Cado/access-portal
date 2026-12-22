@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 /// Files copied besides the database.
 const EXTRA_FILES: [&str; 3] = ["portal.env", "tunnel.json", "install-id"];
 const RESTORE_MARKER: &str = "restore-pending";
+/// What marks the copy taken before an update changed the database; the number
+/// of the database's last change follows it.
+const BEFORE_UPDATE: &str = "-before-update-";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Settings {
@@ -48,8 +51,12 @@ pub fn dir(data_dir: &Path) -> PathBuf {
     data_dir.join("backups")
 }
 
+/// The time it was made ("2026-11-14-031500"), and for a copy taken before an
+/// update the mark of that.
 fn valid_name(name: &str) -> bool {
-    name.len() == 17 && name.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    let (time, rest) = name.split_at_checked(17).unwrap_or((name, "-"));
+    let number = rest.strip_prefix(BEFORE_UPDATE).is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    time.len() == 17 && time.bytes().all(|b| b.is_ascii_digit() || b == b'-') && (rest.is_empty() || number)
 }
 
 /// Make a backup now; returns its name ("2026-11-14-031500").
@@ -63,11 +70,48 @@ pub async fn make_keeping_all(pool: &sqlx::SqlitePool, data_dir: &Path, settings
     make_with(pool, data_dir, settings, false).await
 }
 
+/// Before an update changes the database: keep a copy of it as it is, which
+/// the version before the update can still use. Nothing for a new database, or
+/// when there is nothing to change. The error stops the start, with the
+/// database untouched: a change to it cannot be undone without this copy, and
+/// the version installed before still runs on it.
+pub async fn copy_before_update(pool: &sqlx::SqlitePool, data_dir: &Path, migrator: &sqlx::migrate::Migrator) -> Result<()> {
+    let recorded: Option<i64> = sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = '_sqlx_migrations'")
+        .fetch_optional(pool)
+        .await?;
+    if recorded.is_none() {
+        return Ok(());
+    }
+    let applied: Vec<i64> = sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version").fetch_all(pool).await?;
+    let Some(&last) = applied.last() else { return Ok(()) };
+    if migrator.iter().all(|m| m.migration_type.is_down_migration() || applied.contains(&m.version)) {
+        return Ok(());
+    }
+    let kind = format!("{BEFORE_UPDATE}{last}");
+    let settings = crate::settings::backups(pool).await;
+    let name = make_named(pool, data_dir, &settings, false, &kind)
+        .await
+        .context("the update was not applied, because no copy of the data could be made first. Free some disk space and start again, or install the previous version: the data has not been changed")?;
+    tracing::info!("copied the data to backups\\{name} before updating the database");
+    // One per state of the database: a start that fails again and again must
+    // not fill the disk.
+    for older in list(data_dir).iter().filter(|b| b.name.ends_with(&kind) && b.name != name) {
+        if let Err(e) = std::fs::remove_dir_all(dir(data_dir).join(&older.name)) {
+            tracing::warn!("removing the older copy {}: {e}", older.name);
+        }
+    }
+    Ok(())
+}
+
 async fn make_with(pool: &sqlx::SqlitePool, data_dir: &Path, settings: &Settings, prune_old: bool) -> Result<String> {
+    make_named(pool, data_dir, settings, prune_old, "").await
+}
+
+async fn make_named(pool: &sqlx::SqlitePool, data_dir: &Path, settings: &Settings, prune_old: bool, kind: &str) -> Result<String> {
     // Named after the time to the second; two in one second wait for the next.
     let (name, target) = loop {
         let t = crate::clock::now();
-        let name = format!("{:04}-{:02}-{:02}-{:02}{:02}{:02}", t.year, t.month, t.day, t.hour, t.minute, t.second);
+        let name = format!("{:04}-{:02}-{:02}-{:02}{:02}{:02}{kind}", t.year, t.month, t.day, t.hour, t.minute, t.second);
         let target = dir(data_dir).join(&name);
         if !target.exists() {
             break (name, target);
@@ -75,18 +119,10 @@ async fn make_with(pool: &sqlx::SqlitePool, data_dir: &Path, settings: &Settings
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     };
     tokio::fs::create_dir_all(&target).await?;
-    let db = target.join("portal.db");
-    // A consistent copy of the live database.
-    sqlx::query("VACUUM INTO ?")
-        .bind(db.display().to_string())
-        .execute(pool)
-        .await
-        .context("copying the database")?;
-    for file in EXTRA_FILES {
-        let from = data_dir.join(file);
-        if from.exists() {
-            tokio::fs::copy(&from, target.join(file)).await.with_context(|| format!("copying {file}"))?;
-        }
+    if let Err(e) = write_into(pool, data_dir, &target).await {
+        // Half a backup must not look like one.
+        let _ = tokio::fs::remove_dir_all(&target).await;
+        return Err(e);
     }
     if prune_old {
         prune(&dir(data_dir), settings.keep)?;
@@ -101,6 +137,23 @@ async fn make_with(pool: &sqlx::SqlitePool, data_dir: &Path, settings: &Settings
     }
     tracing::info!("backup {name} made");
     Ok(name)
+}
+
+/// The database and the files beside it, into the folder of one backup.
+async fn write_into(pool: &sqlx::SqlitePool, data_dir: &Path, target: &Path) -> Result<()> {
+    // A consistent copy of the live database.
+    sqlx::query("VACUUM INTO ?")
+        .bind(target.join("portal.db").display().to_string())
+        .execute(pool)
+        .await
+        .context("copying the database")?;
+    for file in EXTRA_FILES {
+        let from = data_dir.join(file);
+        if from.exists() {
+            tokio::fs::copy(&from, target.join(file)).await.with_context(|| format!("copying {file}"))?;
+        }
+    }
+    Ok(())
 }
 
 fn copy_folder(from: &Path, to: &Path) -> Result<()> {
@@ -197,4 +250,70 @@ pub fn restore_if_requested(data_dir: &Path) -> Result<()> {
     }
     tracing::warn!("restored backup {name}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sqlx::migrate::{Migration, MigrationType, Migrator};
+
+    #[test]
+    fn a_copy_made_before_an_update_is_a_backup_too() {
+        for name in ["2026-11-14-031500", "2026-11-14-031500-before-update-7"] {
+            assert!(valid_name(name), "{name}");
+        }
+        for name in ["2026-11-14-03150", "2026-11-14-031500-before-update-", r"2026-11-14-031500\..", "2026-11-14-031500x", ""] {
+            assert!(!valid_name(name), "{name}");
+        }
+    }
+
+    fn migrator(count: i64) -> Migrator {
+        let all = [
+            "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL); CREATE TABLE t (a TEXT);",
+            "ALTER TABLE t ADD COLUMN b TEXT;",
+        ];
+        let migrations = (0..count).map(|i| Migration::new(i + 1, "m".into(), MigrationType::Simple, all[i as usize].into(), false));
+        Migrator { migrations: migrations.collect::<Vec<_>>().into(), ..Migrator::DEFAULT }
+    }
+
+    #[tokio::test]
+    async fn the_data_is_copied_only_before_a_change() {
+        let data = std::env::temp_dir().join(format!("ap-before-update-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("portal.env"), "SECRET=1").unwrap();
+        let options = sqlx::sqlite::SqliteConnectOptions::new().filename(data.join("portal.db")).create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        // A new database, then the same version again.
+        for _ in 0..2 {
+            copy_before_update(&pool, &data, &migrator(1)).await.unwrap();
+            migrator(1).run(&pool).await.unwrap();
+        }
+        assert!(list(&data).is_empty());
+        sqlx::query("INSERT INTO t (a) VALUES ('kept')").execute(&pool).await.unwrap();
+
+        // No room for the copy (a file where the folder belongs): no start.
+        std::fs::write(dir(&data), "").unwrap();
+        assert!(copy_before_update(&pool, &data, &migrator(2)).await.is_err());
+        std::fs::remove_file(dir(&data)).unwrap();
+
+        copy_before_update(&pool, &data, &migrator(2)).await.unwrap();
+        // Started again after a failed update: still one copy.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        copy_before_update(&pool, &data, &migrator(2)).await.unwrap();
+        let copies = list(&data);
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].name.ends_with("-before-update-1"), "{}", copies[0].name);
+        let copy = dir(&data).join(&copies[0].name);
+        assert_eq!(std::fs::read_to_string(copy.join("portal.env")).unwrap(), "SECRET=1");
+        migrator(2).run(&pool).await.unwrap();
+        // The copy is as the older version left it.
+        let old = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(copy.join("portal.db"))).await.unwrap();
+        migrator(1).run(&old).await.unwrap();
+        let a: String = sqlx::query_scalar("SELECT a FROM t").fetch_one(&old).await.unwrap();
+        assert_eq!(a, "kept");
+        old.close().await;
+        pool.close().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
 }
