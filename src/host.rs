@@ -95,86 +95,242 @@ pub async fn set_desktop_mode(win_username: &str, full: bool, launch: Option<&La
     remember(win_username, run(if full { "full" } else { "app" }, win_username, None, launch).await)
 }
 
+/// What [`prepare_sign_in`] did and met.
+#[derive(Debug, Default)]
+pub struct Prepared {
+    /// Taken away or put right.
+    pub done: Vec<String>,
+    /// Could not be looked at. The account is connected all the same: the
+    /// check after the sign-in still holds.
+    pub problems: Vec<String>,
+    /// A way out the account made that is still there: it is not connected.
+    pub refused: Vec<String>,
+    /// The account's settings restrict it, so a session without them is not
+    /// what Windows should have made.
+    pub restricted: bool,
+}
+
 /// Before the portal signs a restricted account in: put back the rights Windows
 /// needs to load its profile, move an NTUSER.MAN aside, remove its sign-in
-/// script and turn its scheduled tasks off. Returns what was done, for
-/// Activity; an error when the account must not be signed in.
-pub async fn prepare_sign_in(win_username: &str) -> Result<Vec<String>> {
+/// script and turn its scheduled tasks off.
+pub async fn prepare_sign_in(win_username: &str) -> Prepared {
     #[cfg(windows)]
     {
         let _one_at_a_time = lock_account(win_username).await;
         let name = win_username.to_string();
-        blocking(move || imp::prepare_sign_in(&name)).await?
+        let started = std::time::Instant::now();
+        let prepared = blocking(move || imp::prepare_sign_in(&name))
+            .await
+            .unwrap_or_else(|e| Prepared { problems: vec![format!("{e:#}")], ..Default::default() });
+        tracing::debug!("prepared the sign-in of {win_username} in {} ms", started.elapsed().as_millis());
+        prepared
     }
     #[cfg(not(windows))]
     {
         let _ = win_username;
-        Ok(Vec::new())
+        Prepared::default()
     }
+}
+
+/// One connection's Windows sign-in, so that only a session Windows makes for
+/// it can ever be ended.
+pub struct SignIn {
+    account: String,
+    /// The account's sessions before this connection.
+    before: Vec<u32>,
+    since: i64,
+}
+
+impl SignIn {
+    /// Note how things are, just before connecting. Until the settings are
+    /// loaded (or the connection is over) the caller keeps what is returned
+    /// with it, so that nothing else opens the account's settings file while
+    /// Windows signs it in: that would give it a temporary profile.
+    pub async fn begin(win_username: &str) -> (SignIn, tokio::sync::OwnedMutexGuard<()>) {
+        let hold = lock_account(win_username).await;
+        #[cfg(windows)]
+        let (before, since) = (sessions_of(win_username).iter().map(|s| s.0).collect(), crate::win::now_filetime());
+        #[cfg(not(windows))]
+        let (before, since) = (Vec::new(), 0);
+        (SignIn { account: win_username.to_string(), before, since }, hold)
+    }
+
+    pub fn account(&self) -> &str {
+        &self.account
+    }
+
+    /// Whether this connection can lead to a new Windows session at all: with
+    /// one there already, it only comes back to it.
+    pub fn can_start_a_session(&self) -> bool {
+        self.before.is_empty()
+    }
+
+    /// The sessions Windows has made for this connection.
+    pub fn new_sessions(&self) -> Vec<u32> {
+        #[cfg(windows)]
+        return made_for(&self.before, self.since, &sessions_of(&self.account));
+        #[cfg(not(windows))]
+        Vec::new()
+    }
+
+    /// Whether the account's settings are loaded.
+    pub fn settings_loaded(&self) -> bool {
+        #[cfg(windows)]
+        return imp::settings_loaded(&self.account);
+        #[cfg(not(windows))]
+        true
+    }
+}
+
+/// (Session, when it signed in) for each session of an account.
+#[cfg(windows)]
+fn sessions_of(win_username: &str) -> Vec<(u32, i64)> {
+    let sessions = crate::win::sessions().into_iter();
+    sessions.filter(|s| s.user.eq_ignore_ascii_case(win_username)).map(|s| (s.id, s.logon_time)).collect()
+}
+
+/// Of the sessions `now`, those made for a connection that began at `since`
+/// with the sessions `before`: none when the account had one already, and never
+/// one that signed in earlier, whatever was known about it then.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn made_for(before: &[u32], since: i64, now: &[(u32, i64)]) -> Vec<u32> {
+    if !before.is_empty() {
+        return Vec::new();
+    }
+    now.iter().filter(|(_, signed_in)| *signed_in >= since).map(|(id, _)| *id).collect()
+}
+
+/// Whether the owner or the list of a file (SDDL) lets the account `sid`
+/// write it: only then can it have made or changed what the file says.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn account_could_write(sddl: &str, sid: &str) -> bool {
+    let owner = sddl.strip_prefix("O:").and_then(|rest| rest.split(['(', ':']).next()).map(|o| o.trim_end_matches(['G', 'D']));
+    // Write data, change the list, take ownership.
+    owner == Some(sid) || aces(sddl).1.iter().any(|a| a.kind == "A" && a.who == sid && a.bits() & 0x000C_0002 != 0)
 }
 
 /// After the sign-in: whether Windows made a restricted session (`None`: not
-/// signed in yet, or an account that need not be restricted), and what was
-/// done about it, for Activity.
-pub async fn signed_in_restricted(win_username: &str) -> (Option<bool>, Option<String>) {
+/// signed in yet, or the account need not be restricted any more).
+pub async fn signed_in_restricted(win_username: &str) -> Option<bool> {
     #[cfg(windows)]
     {
         let name = win_username.to_string();
-        match blocking(move || imp::signed_in_restricted(&name)).await.and_then(|r| r) {
-            Ok(answer) => answer,
-            Err(e) => {
-                tracing::warn!("checking the session of {win_username}: {e:#}");
-                (None, None)
-            }
-        }
+        blocking(move || imp::signed_in_restricted(&name)).await.and_then(|r| r).unwrap_or_else(|e| {
+            tracing::warn!("checking the session of {win_username}: {e:#}");
+            None
+        })
     }
     #[cfg(not(windows))]
     {
         let _ = win_username;
-        (None, None)
+        None
     }
 }
 
-/// A permission list (SDDL) with what Windows needs to load a profile: nothing
-/// denied, and SYSTEM, administrators and the account itself with everything
-/// (`full`: "FA" for files, "KA" for registry keys). `None` when it has that.
+/// One entry of a permission list (SDDL).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn repaired_rights(sddl: &str, sid: &str, full: &str, container: bool) -> Option<String> {
-    let start = sddl.find('(').unwrap_or(sddl.len());
-    let (head, list) = sddl.split_at(start);
-    let aces: Vec<&str> = list.split_inclusive(')').collect();
-    let fields = |ace: &str| ace.trim_matches(['(', ')']).split(';').map(str::to_string).collect::<Vec<_>>();
-    let kept: Vec<&str> = aces.iter().copied().filter(|a| !fields(a)[0].starts_with(['D', 'X']) || fields(a)[0] == "XA").collect();
-    let has = |who: &str| {
-        kept.iter().any(|ace| {
-            let f = fields(ace);
-            f.len() > 5 && f[0] == "A" && !f[1].contains("IO") && (f[2] == full || f[2] == "GA") && f[5] == who
+struct Ace<'a> {
+    kind: &'a str,
+    flags: &'a str,
+    rights: &'a str,
+    who: &'a str,
+    text: &'a str,
+}
+
+/// The entries of a permission list, and what stands before them.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn aces(sddl: &str) -> (&str, Vec<Ace<'_>>) {
+    let list = sddl.find("D:").unwrap_or(sddl.len());
+    let start = sddl[list..].find('(').map_or(sddl.len(), |at| list + at);
+    let (head, rest) = sddl.split_at(start);
+    let aces = rest.split_inclusive(')').filter_map(|text| {
+        let mut f = text.trim_matches(['(', ')']).split(';');
+        let (kind, flags, rights) = (f.next()?, f.next()?, f.next()?);
+        let who = f.nth(2)?;
+        Some(Ace { kind, flags, rights, who, text })
+    });
+    (head, aces.collect())
+}
+
+/// SYSTEM, its group, and the groups that SYSTEM is part of.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SYSTEM_IS: [&str; 4] = ["SY", "BA", "WD", "AU"];
+
+#[cfg_attr(not(windows), allow(dead_code))]
+impl Ace<'_> {
+    fn bits(&self) -> u32 {
+        if let Some(hex) = self.rights.strip_prefix("0x") {
+            return u32::from_str_radix(hex, 16).unwrap_or(0);
+        }
+        self.rights.as_bytes().chunks(2).fold(0, |bits, right| {
+            bits | match right {
+                b"FA" | b"GA" => 0x001F_01FF,
+                b"FR" | b"GR" => 0x0012_0089,
+                b"FW" | b"GW" => 0x0012_0116,
+                b"CC" => 0x1,
+                b"DC" => 0x2,
+                b"WD" => 0x0004_0000,
+                b"WO" => 0x0008_0000,
+                _ => 0,
+            }
         })
-    };
-    let missing: Vec<&str> = ["SY", "BA", sid].into_iter().filter(|who| !has(who)).collect();
-    if kept.len() == aces.len() && missing.iter().all(|who| *who == "BA") {
+    }
+
+    fn here(&self) -> bool {
+        !self.flags.contains("IO")
+    }
+
+    fn keeps_system_out(&self) -> bool {
+        // Reading or writing the data.
+        self.kind.ends_with('D') && self.here() && SYSTEM_IS.contains(&self.who) && self.bits() & 0x3 != 0
+    }
+
+    fn gives(&self, who: &str) -> bool {
+        matches!(self.kind, "A" | "XA") && self.here() && self.who == who && self.bits() & 0x3 == 0x3
+    }
+}
+
+/// Whether Windows (SYSTEM) cannot read and write an object with these rights,
+/// so it could not load a profile that needs it.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn system_is_shut_out(sddl: &str) -> bool {
+    let (head, aces) = aces(sddl);
+    // No list at all lets everyone in.
+    if !head.contains("D:") || head.contains("NO_ACCESS_CONTROL") {
+        return false;
+    }
+    aces.iter().any(Ace::keeps_system_out) || !aces.iter().any(|a| SYSTEM_IS.iter().any(|who| a.gives(who)))
+}
+
+/// The permission list with SYSTEM and Administrators let in again, and only
+/// that: nothing else is added. `None` when SYSTEM is not shut out.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn repaired_rights(sddl: &str, container: bool) -> Option<String> {
+    if !system_is_shut_out(sddl) {
         return None;
     }
+    let (head, all) = aces(sddl);
+    let kept: Vec<&Ace> = all.iter().filter(|a| !a.keeps_system_out()).collect();
     let flags = if container { "OICI" } else { "" };
-    let added: String = missing.iter().map(|who| format!("(A;{flags};{full};;;{who})")).collect();
-    Some(format!("{head}{added}{}", kept.concat()))
+    let added: String = ["SY", "BA"]
+        .into_iter()
+        .filter(|who| !kept.iter().any(|a| a.gives(who)))
+        .map(|who| format!("(A;{flags};FA;;;{who})"))
+        .collect();
+    // After the account's own refusals, which come first in a list.
+    let refusals = kept.iter().take_while(|a| a.kind.ends_with('D')).count();
+    let text = |part: &[&Ace]| part.iter().map(|a| a.text).collect::<String>();
+    // The owner is not set here.
+    let head = &head[head.find("D:").unwrap_or(0)..];
+    Some(format!("{head}{}{added}{}", text(&kept[..refusals]), text(&kept[refusals..])))
 }
 
-/// A file Windows wrote, as text: scheduled tasks are UTF-16 with a mark.
+/// Whether a scheduled task (its XML) is one that is on, runs as the account
+/// (`them` knows its names) while it is signed in, and runs something the
+/// account could have chosen. Windows makes tasks for each account too, which
+/// start a component of the whole computer (`machine` knows those).
 #[cfg_attr(not(windows), allow(dead_code))]
-fn utf16_text(bytes: &[u8]) -> String {
-    match bytes {
-        [0xFF, 0xFE, rest @ ..] => String::from_utf16_lossy(&rest.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
-        _ => String::from_utf8_lossy(bytes).into_owned(),
-    }
-}
-
-/// Whether a scheduled task's file is one that is on, runs as one of `names`
-/// while that account is signed in, and runs something the account could have
-/// chosen. Windows makes tasks for each account too, which start a component of
-/// the whole computer (`machine` knows those) and cannot be turned off.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn sign_in_task(xml: &str, names: &[String], machine: impl Fn(&str) -> bool) -> bool {
+fn sign_in_task(xml: &str, them: impl Fn(&str) -> bool, machine: impl Fn(&str) -> bool) -> bool {
     let part = |tag: &str| {
         let from = xml.find(&format!("<{tag}"))?;
         let to = xml[from..].find(&format!("</{tag}>"))?;
@@ -185,7 +341,7 @@ fn sign_in_task(xml: &str, names: &[String], machine: impl Fn(&str) -> bool) -> 
         Some(block[from..from + block[from..].find('<')?].trim().to_string())
     };
     let Some(principals) = part("Principals") else { return false };
-    let as_them = value(principals, "UserId").is_some_and(|id| names.iter().any(|n| n.eq_ignore_ascii_case(&id)));
+    let as_them = value(principals, "UserId").is_some_and(|id| them(&id));
     let stored_password = value(principals, "LogonType").is_some_and(|t| t != "InteractiveToken");
     let off = part("Settings").and_then(|s| value(s, "Enabled")).is_some_and(|on| on == "false");
     let Some(actions) = part("Actions") else { return false };
@@ -374,7 +530,6 @@ pub async fn check_password(name: &str, password: &str) -> Result<bool> {
 mod imp {
     use super::{old_shell_dir, shell_dir, AccountChanges, Launch, LAUNCHER_EXE, SCRIPT_LAUNCHER, SEAL};
     use crate::win::{self, Hive, Key, UserInfo};
-    use anyhow::Context;
     use anyhow::{anyhow, bail, Result};
     use serde_json::{json, Value};
 
@@ -574,30 +729,36 @@ mod imp {
     /// one it runs.
     /// An account restricted before the settings were protected gets them
     /// protected here too (see [`seal`]).
-    pub fn move_to_launcher(name: &str, portal_user: bool) -> Result<bool> {
-        let Some(user) = win::user_info(name)? else { return Ok(false) };
+    /// `portal`: the program the portal has for this account, when one of its
+    /// users signs in as it. Returns whether it moved, and a note for Activity.
+    pub fn move_to_launcher(name: &str, portal: Option<Option<super::Launch>>) -> Result<(bool, Option<String>)> {
+        let untouched = Ok((false, None));
+        let Some(user) = win::user_info(name)? else { return untouched };
         // Other accounts' settings are never opened: loading them while their
         // owner signs in could give that sign-in a temporary profile.
-        if !portal_user && !portal_sids()?.unwrap_or_default().contains(&user.sid) {
-            return Ok(false);
+        if portal.is_none() && !portal_sids()?.unwrap_or_default().contains(&user.sid) {
+            return untouched;
         }
         if builtin(&user.sid) || !win::has_profile(&user.sid) {
-            return Ok(false);
+            return untouched;
         }
         let dir = win::profile_path(&user.sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
         let Some(hive) = Hive::open(&user.sid, &dir)? else {
             bail!("Could not open the settings of {name}.");
         };
-        let moved = move_shell(hive.root())?;
+        let root = hive.root();
+        let mut moved = move_shell(root)?;
+        let mut note = None;
         // Never an administrator, whatever its settings say.
-        let sealed = !admin_sids()?.contains(&user.sid) && needs_seal(hive.root())?;
+        let sealed = !admin_sids()?.contains(&user.sid) && needs_seal(root)?;
         if sealed {
-            seal(hive.root())?;
+            note = seal(name, root, portal)?;
+            moved = true;
         }
-        if moved || sealed {
+        if moved {
             record(&user.sid, "app")?;
         }
-        Ok(moved)
+        Ok((moved, note))
     }
 
     fn move_shell(root: &Key) -> Result<bool> {
@@ -642,25 +803,46 @@ mod imp {
     }
 
     /// Restricted by a version that left the settings where the account could
-    /// change them. The policy values count too: the account cannot remove them.
+    /// change them. Only the policy values say so: the account cannot set or
+    /// remove those, and a full desktop has none.
     fn needs_seal(root: &Key) -> Result<bool> {
         let no_run = root.open_sub(EXPLORER, false)?.and_then(|k| k.get_dword("NoRun")) == Some(1);
-        Ok(super::restricted_unsealed(seal_of(root)?, marked(root)?, our_shell(&shell_of(root)?), no_run))
+        Ok(super::restricted_unsealed(seal_of(root)?, no_run))
     }
 
-    /// Protect the settings of an account restricted by an earlier version,
-    /// with the program it has now.
-    fn seal(root: &Key) -> Result<()> {
-        root.create_sub(MARKER)?.set_dword("Restricted", 1)?;
-        if our_shell(&shell_of(root)?) || !program_of(root)?.is_empty() {
-            let from = root.create_sub(MARKER)?;
-            let values = ["Program", "Args", "WorkDir", "Profile"].map(|name| (name, from.get_string(name).unwrap_or_default()));
-            let values = values.each_ref().map(|(name, value)| (*name, value.as_str()));
-            write_settings(&root.create_sub(PROTECTED)?, &values, |key, name, value| key.set_string(name, value))?;
-            set_shell(root)?;
-        }
-        // Last: until here the launcher reads what it read before.
-        root.create_sub(SYSTEM)?.set_dword(SEAL_VALUE, SEAL)
+    /// Protect the settings of an account restricted by an earlier version.
+    /// The program is the portal's (`portal`), never what the account's own
+    /// settings name; only an account that no portal user signs in as keeps
+    /// its own, and that is noted. Returns the note.
+    fn seal(name: &str, root: &Key, portal: Option<Option<super::Launch>>) -> Result<Option<String>> {
+        let own = program_of(root)?;
+        let (program, note) = match portal {
+            Some(launch) => {
+                let program = check_launch("app", launch.as_ref().filter(|l| !l.program.trim().is_empty()))?;
+                let set = program.as_ref().map_or("", |p| p.program.as_str());
+                let differs = !own.eq_ignore_ascii_case(set);
+                let note = differs.then(|| {
+                    format!(
+                        "The settings of {name} named {} as its program. It now opens {}, as set in the portal.",
+                        if own.is_empty() { "nothing" } else { &own },
+                        if set.is_empty() { "no program" } else { set },
+                    )
+                });
+                (program, note)
+            }
+            None => {
+                let value = |key: &str| Ok::<_, anyhow::Error>(root.open_sub(MARKER, false)?.and_then(|k| k.get_string(key)).unwrap_or_default());
+                let program = (!own.is_empty())
+                    .then(|| Ok::<_, anyhow::Error>(Program { program: own.clone(), args: value("Args")?, dir: value("WorkDir")?, profile: value("Profile")? }))
+                    .transpose()?;
+                let note = program.as_ref().map(|p| {
+                    format!("No portal user signs in as {name}, so its program stays as its own settings name it: {}. Check it.", p.program)
+                });
+                (program, note)
+            }
+        };
+        restrict(root, program.as_ref())?;
+        Ok(note)
     }
 
     /// Start the launcher for this account: from the policy place, which the
@@ -775,9 +957,9 @@ mod imp {
                 let made = win::create_profile(sid, name)?;
                 win::profile_path(sid).unwrap_or(made)
             };
-            if action == "app" && signed_in_before {
+            if matches!(action, "app" | "full") && signed_in_before {
                 // Or the settings below may not open.
-                repair_profile(&profile_dir, sid)?;
+                repair_profile(&profile_dir);
             }
             Hive::open(sid, &profile_dir)?.ok_or_else(|| anyhow!("Could not open the settings of {name}."))
         };
@@ -805,160 +987,228 @@ mod imp {
         Ok(tools == Some(SEAL) || locked || marked(root)? || like(&shell_of(root)?, OLD_SHELL))
     }
 
-    /// Put back the rights Windows needs to load a profile; returns what was
-    /// wrong. Where the account cannot take them away, nothing is looked at.
-    fn repair_profile(dir: &std::path::Path, sid: &str) -> Result<Vec<String>> {
-        const FOLDERS: [&str; 4] = ["AppData", r"AppData\Local", r"AppData\Local\Microsoft", r"AppData\Local\Microsoft\Windows"];
-        let mut repaired = Vec::new();
-        let mut one = |path: std::path::PathBuf| -> Result<()> {
-            if win::repair_access(&path, sid)? {
-                repaired.push(path.display().to_string());
-            }
-            Ok(())
-        };
+    /// The folders and files Windows needs to load a profile: without its
+    /// rights on one of these, it gives the account a temporary profile.
+    const PROFILE_NEEDS: [&str; 6] = [
+        "AppData",
+        r"AppData\Local",
+        r"AppData\Local\Microsoft",
+        r"AppData\Local\Microsoft\Windows",
+        "NTUSER.DAT",
+        r"AppData\Local\Microsoft\Windows\UsrClass.dat",
+    ];
+    /// Repaired with them: the folder itself, and the two files' journals.
+    const ALSO_REPAIRED: [&str; 5] = [
+        "",
+        "ntuser.dat.LOG1",
+        "ntuser.dat.LOG2",
+        r"AppData\Local\Microsoft\Windows\UsrClass.dat.LOG1",
+        r"AppData\Local\Microsoft\Windows\UsrClass.dat.LOG2",
+    ];
+
+    /// Put those rights back: only when an administrator saves the account.
+    fn repair_profile(dir: &std::path::Path) {
         // Top down: each folder before what is in it.
-        one(dir.to_path_buf())?;
-        for folder in FOLDERS {
-            one(dir.join(folder))?;
-        }
-        for (folder, start) in [(dir.to_path_buf(), "ntuser"), (dir.join(FOLDERS[3]), "usrclass")] {
-            let _rights = win::BackupRestore::begin()?;
-            for entry in std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))? {
-                let entry = entry?;
-                if entry.file_name().to_string_lossy().to_lowercase().starts_with(start) && entry.file_type()?.is_file() {
-                    one(entry.path())?;
-                }
+        for relative in ALSO_REPAIRED[..1].iter().chain(&PROFILE_NEEDS).chain(&ALSO_REPAIRED[1..]) {
+            match win::repair_access(dir, relative) {
+                Ok(win::Repair::Fine) => {}
+                Ok(win::Repair::Done) => tracing::warn!("put back the rights Windows needs on {}", dir.join(relative).display()),
+                Ok(win::Repair::Stuck(why)) => tracing::warn!("{why}"),
+                Err(e) => tracing::warn!("{e:#}"),
             }
         }
-        if win::repair_settings_rights(sid, dir)? {
-            repaired.push("the rights of the account's settings".into());
+    }
+
+    /// What would make Windows give the account a temporary profile. Only reads.
+    fn check_profile(name: &str, dir: &std::path::Path, out: &mut super::Prepared) {
+        for relative in PROFILE_NEEDS {
+            let path = dir.join(relative);
+            match win::security_of(&path) {
+                Ok(Some((rights, read_only))) if super::system_is_shut_out(&rights) || (read_only && relative == "NTUSER.DAT") => {
+                    out.refused.push(format!(
+                        "Windows can no longer use {}: the account changed its rights. To put them back, open {name} in the portal \
+                         and switch Full desktop on and then off again.",
+                        path.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => out.problems.push(format!("{e:#}")),
+            }
         }
-        Ok(repaired)
     }
 
     /// See [`super::prepare_sign_in`].
-    pub fn prepare_sign_in(name: &str) -> Result<Vec<String>> {
-        let mut done = Vec::new();
+    pub fn prepare_sign_in(name: &str) -> super::Prepared {
+        let mut out = super::Prepared::default();
+        if let Err(e) = prepare(name, &mut out) {
+            out.problems.push(format!("{e:#}"));
+        }
+        out
+    }
+
+    fn prepare(name: &str, out: &mut super::Prepared) -> Result<()> {
         // Without administrator rights nothing was set up, and nothing can be.
         if !win::is_elevated() {
-            return Ok(done);
+            return Ok(());
         }
-        let Some(user) = win::user_info(name)? else { return Ok(done) };
+        let Some(user) = win::user_info(name)? else { return Ok(()) };
         let sid = user.sid.as_str();
         if builtin(sid) || admin_sids()?.iter().any(|a| a == sid) {
-            return Ok(done);
+            return Ok(());
         }
         let record = recorded(sid)?;
-        let loaded = live(sid)?;
+        // Loaded: the account has a session, which this connection comes back
+        // to. Nothing is refused then; that would keep its open work from it.
+        let loaded = live(sid).unwrap_or(None);
         if record.as_deref() == Some("full") && loaded != Some(true) {
-            return Ok(done);
+            return Ok(());
         }
         // Never signed in: there is no profile to have left anything in.
         if !win::has_profile(sid) {
-            return Ok(done);
+            return Ok(());
         }
         let dir = win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
-        let open = || Hive::open(sid, &dir)?.ok_or_else(|| anyhow!("Could not open the settings of {name}."));
-        // An account the record does not know is asked; one that cannot answer
-        // is taken to be restricted.
-        if record.is_none() && loaded != Some(true) && matches!(open().and_then(|h| says_restricted(h.root())), Ok(false)) {
-            return Ok(done);
+        if loaded.is_none() && record.as_deref() == Some("app") {
+            check_profile(name, &dir, out);
+            if !out.refused.is_empty() {
+                out.restricted = true;
+                return Ok(());
+            }
         }
-        for what in repair_profile(&dir, sid)? {
-            done.push(format!("Put back the rights Windows needs on {what}"));
+        // The account's own settings say what it is, not the record alone.
+        let hive = match Hive::open(sid, &dir).and_then(|h| h.ok_or_else(|| anyhow!("Could not open the settings of {name}."))) {
+            Ok(hive) => match restricted_at_all(hive.root()) {
+                Ok(false) => return Ok(()),
+                Ok(true) => Some(hive),
+                Err(e) => {
+                    out.problems.push(format!("{e:#}"));
+                    Some(hive)
+                }
+            },
+            Err(e) => {
+                out.problems.push(format!("{e:#}"));
+                None
+            }
+        };
+        if hive.is_none() && record.as_deref() != Some("app") {
+            return Ok(());
         }
-        if let Some(to) = win::move_aside(&dir, MANDATORY)? {
-            done.push(format!("Moved {MANDATORY} (it would have replaced the account's settings) to {}", to.display()));
+        out.restricted = true;
+        match win::move_aside(&dir, MANDATORY) {
+            Ok(Some(to)) => out.done.push(format!("Moved {MANDATORY} (it would have replaced the account's settings) to {}", to.display())),
+            Ok(None) => {}
+            Err(e) if there(&dir.join(MANDATORY)) => out.refused.push(format!("{e:#}")),
+            Err(e) => out.problems.push(format!("{e:#}")),
         }
-        let hive = open()?;
-        done.extend(remove_sign_in_commands(hive.root())?);
-        drop(hive);
-        done.extend(disable_sign_in_tasks(name, sid)?);
-        Ok(done)
+        if let Some(hive) = hive {
+            remove_sign_in_commands(hive.root(), out);
+        }
+        disable_sign_in_tasks(name, sid, out);
+        if loaded.is_some() {
+            let kept = std::mem::take(&mut out.refused);
+            out.problems.extend(kept);
+        }
+        Ok(())
+    }
+
+    fn there(path: &std::path::Path) -> bool {
+        let _rights = win::BackupRestore::begin();
+        std::fs::symlink_metadata(path).is_ok()
     }
 
     /// Take away what would start something beside the program at sign-in.
-    fn remove_sign_in_commands(root: &Key) -> Result<Vec<String>> {
-        let mut done = Vec::new();
+    fn remove_sign_in_commands(root: &Key, out: &mut super::Prepared) {
         for (key, value, what) in SIGN_IN_COMMANDS {
-            let Some(k) = root.open_sub(key, true)? else { continue };
+            // The account can take administrators off a key to keep it.
+            let k = match root.open_as_backup(key) {
+                Ok(Some(k)) => k,
+                Ok(None) => continue,
+                Err(e) => {
+                    out.problems.push(format!("{e:#}"));
+                    continue;
+                }
+            };
             if let Some(command) = k.get_string(value) {
-                k.delete_value(value)?;
-                done.push(format!("Removed {what} the account had set: {command}"));
-            }
-        }
-        Ok(done)
-    }
-
-    /// Turn off the account's own scheduled tasks: it can make one that starts
-    /// when it signs in. Only tasks that run while it is signed in (the kind it
-    /// can make itself); one an administrator gave a stored password stays.
-    fn disable_sign_in_tasks(name: &str, sid: &str) -> Result<Vec<String>> {
-        let windows = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
-        let root = windows.join(r"System32\Tasks");
-        let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
-        let names = [sid.to_string(), format!(r"{computer}\{name}"), name.to_string()];
-        let mut found = Vec::new();
-        {
-            let _rights = win::BackupRestore::begin()?;
-            let mut folders = vec![root.clone()];
-            while let Some(folder) = folders.pop() {
-                for entry in std::fs::read_dir(&folder).with_context(|| format!("reading {}", folder.display()))? {
-                    let entry = entry?;
-                    if entry.file_type()?.is_dir() {
-                        folders.push(entry.path());
-                    } else if let Ok(bytes) = std::fs::read(entry.path()) {
-                        let machine = |class: &str| {
-                            // The second place is for components of Windows' own packaged apps.
-                            [r"SOFTWARE\Classes\CLSID", r"SOFTWARE\Classes\PackagedCom\ClassIndex"].iter().any(|list| {
-                                matches!(Key::open(win::HKEY_LOCAL_MACHINE, &format!(r"{list}\{class}"), false), Ok(Some(_)))
-                            })
-                        };
-                        if super::sign_in_task(&super::utf16_text(&bytes), &names, machine) {
-                            found.push(entry.path());
-                        }
-                    }
+                match k.delete_value(value) {
+                    Ok(()) => out.done.push(format!("Removed {what} the account had set: {command}")),
+                    Err(e) => out.refused.push(format!("{e:#}")),
                 }
             }
         }
-        let mut done = Vec::new();
-        for path in found {
-            let task = format!(r"\{}", path.strip_prefix(&root).unwrap_or(&path).display());
-            let out = std::process::Command::new(windows.join(r"System32\schtasks.exe"))
-                .args(["/Change", "/TN", &task, "/DISABLE"])
-                .stdin(std::process::Stdio::null())
-                .output()
-                .context("running schtasks")?;
-            if !out.status.success() {
-                bail!("The account's scheduled task {task} could not be turned off.");
+    }
+
+    /// Turn off the account's own scheduled tasks: it can make one that starts
+    /// when it signs in. Only tasks it could have made (the account may write
+    /// the task's file) that run while it is signed in; others stay, whatever
+    /// their rights.
+    fn disable_sign_in_tasks(name: &str, sid: &str, out: &mut super::Prepared) {
+        let windows = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into());
+        let files = windows.join(r"System32\Tasks");
+        let them = |id: &str| id.eq_ignore_ascii_case(sid) || win::sid_of(id).is_some_and(|found| found == sid);
+        let machine = |class: &str| {
+            // The second place is for components of Windows' own packaged apps.
+            [r"SOFTWARE\Classes\CLSID", r"SOFTWARE\Classes\PackagedCom\ClassIndex"].iter().any(|list| {
+                matches!(Key::open(win::HKEY_LOCAL_MACHINE, &format!(r"{list}\{class}"), false), Ok(Some(_)))
+            })
+        };
+        let (mut done, mut refused, mut problems, mut unseen) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let looked = crate::tasks::for_each(&mut unseen, |task| {
+            let path = task.path.clone();
+            match win::security_of(&files.join(path.trim_start_matches('\\'))) {
+                Ok(Some((rights, _))) if super::account_could_write(&rights, sid) => {}
+                Ok(_) => return,
+                Err(e) => return problems.push(format!("{e:#}")),
             }
-            done.push(format!("Turned off the account's scheduled task {task}"));
+            match task.xml() {
+                Ok(xml) if !super::sign_in_task(&xml, them, machine) => {}
+                Err(e) => problems.push(format!("Could not read the scheduled task {path}: {e:#}")),
+                Ok(_) if task.turn_off() => done.push(format!("Turned off the account's scheduled task {path}")),
+                // The account can give its task rights that forbid turning it
+                // off; an administrator can still delete it.
+                Ok(_) if task.delete() => done.push(format!("Deleted the account's scheduled task {path}, which could not be turned off")),
+                Ok(_) => refused.push(format!("The scheduled task {path} of {name} could not be turned off or deleted.")),
+            }
+        });
+        if let Err(e) = looked {
+            problems.push(format!("{e:#}"));
         }
-        Ok(done)
+        out.done.append(&mut done);
+        out.refused.append(&mut refused);
+        out.problems.append(&mut problems);
+        out.problems.append(&mut unseen);
+    }
+
+    /// Restricted by this version or any older one: an account whose move to
+    /// this version failed still has the old shell, and counts.
+    fn restricted_at_all(root: &Key) -> Result<bool> {
+        Ok(says_restricted(root)? || our_shell(&shell_of(root)?))
+    }
+
+    pub fn settings_loaded(name: &str) -> bool {
+        let users = windows_sys::Win32::System::Registry::HKEY_USERS;
+        match win::user_info(name) {
+            Ok(Some(user)) => matches!(Key::open(users, &user.sid, false), Ok(Some(_))),
+            _ => false,
+        }
     }
 
     /// Whether the session Windows has made for the account is a restricted
     /// one; `None` while its settings are not loaded. A temporary profile, or
     /// settings from an NTUSER.MAN, are not.
-    pub fn signed_in_restricted(name: &str) -> Result<(Option<bool>, Option<String>)> {
+    pub fn signed_in_restricted(name: &str) -> Result<Option<bool>> {
         if !win::is_elevated() {
-            return Ok((None, None));
+            return Ok(None);
         }
-        let Some(user) = win::user_info(name)? else { return Ok((None, None)) };
+        let Some(user) = win::user_info(name)? else { return Ok(None) };
         let sid = user.sid.as_str();
-        if recorded(sid)?.as_deref() != Some("app") {
-            return Ok((None, None));
+        // Given a full desktop since the connection began.
+        if recorded(sid)?.as_deref() == Some("full") {
+            return Ok(None);
         }
-        match live(sid) {
-            Ok(None) => Ok((None, None)),
-            // Moving it away fails when it is the file in use.
-            Ok(Some(true)) => Ok(match win::profile_path(sid).map(|dir| win::move_aside(&dir, MANDATORY)) {
-                Some(Ok(Some(to))) => (Some(true), Some(format!("Moved an {MANDATORY} found in the signed-in account to {}", to.display()))),
-                Some(Err(e)) => (Some(false), Some(format!("{e:#}"))),
-                _ => (Some(true), None),
-            }),
-            Ok(Some(false)) | Err(_) => Ok((Some(false), None)),
-        }
+        let users = windows_sys::Win32::System::Registry::HKEY_USERS;
+        // Not loaded, or not to be read at this moment: asked again.
+        let Ok(Some(root)) = Key::open(users, sid, false) else { return Ok(None) };
+        restricted_at_all(&root).map(Some)
     }
 
     const MANDATORY: &str = "NTUSER.MAN";
@@ -1440,10 +1690,16 @@ mod imp {
         }
 
         #[test]
-        fn an_account_of_an_earlier_version_is_protected_with_its_program() {
+        fn an_account_of_an_earlier_version_is_protected_with_the_portals_program() {
             let account = Scratch::new("seal");
             let root = &account.1;
-            // Never restricted: left alone.
+            let portal = |name: &str| {
+                let windows = std::env::var("SystemRoot").unwrap();
+                Some(Some(Launch { program: format!(r"{windows}\System32\{name}"), ..Default::default() }))
+            };
+            // Never restricted: left alone, whatever it writes itself.
+            root.create_sub(MARKER).unwrap().set_dword("Restricted", 1).unwrap();
+            root.create_sub(MARKER).unwrap().set_string("Program", "x.exe").unwrap();
             assert!(!needs_seal(root).unwrap());
             restrict(root, Some(&program("charmap.exe"))).unwrap();
             // As an earlier version left it.
@@ -1453,25 +1709,47 @@ mod imp {
                 remove_protected(root).unwrap();
             };
             earlier(root);
-            // Even with its own mark and shell already removed by the account.
+            // The account had named another program, and removed its mark.
+            root.create_sub(MARKER).unwrap().set_string("Program", "other.exe").unwrap();
             root.create_sub(MARKER).unwrap().delete_value("Restricted").unwrap();
             root.create_sub(WINLOGON).unwrap().set_string("Shell", "other.exe").unwrap();
-            assert!(needs_seal(root).unwrap());
-            seal(root).unwrap();
+            assert!(restricted_at_all(root).unwrap() && needs_seal(root).unwrap());
+            let note = seal("anita", root, portal("charmap.exe")).unwrap().expect("the difference is noted");
+            assert!(note.contains("other.exe") && note.contains("charmap.exe"), "{note}");
             let (shell, stored, value) = protected(&account);
             assert_eq!(shell, Some(launcher_shell()));
             assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
             assert!(stored.unwrap().ends_with("charmap.exe"));
             assert_eq!(value, Some(SEAL));
             assert!(!needs_seal(root).unwrap());
+            // The same program: nothing to note.
+            earlier(root);
+            assert_eq!(seal("anita", root, portal("charmap.exe")).unwrap(), None);
+
+            // No portal user: its own, and noted.
+            earlier(root);
+            assert!(seal("anita", root, None).unwrap().is_some());
+            assert!(protected(&account).1.unwrap().ends_with("charmap.exe"));
 
             // A locked desktop gets no launcher.
             apply(root, "full", None).unwrap();
+            assert!(!needs_seal(root).unwrap() && !restricted_at_all(root).unwrap());
             apply(root, "app", None).unwrap();
             earlier(root);
-            seal(root).unwrap();
+            assert_eq!(seal("anita", root, Some(None)).unwrap(), None);
             assert_eq!(protected(&account), (None, None, Some(SEAL)));
             assert_eq!(account.get(WINLOGON, "Shell"), None);
+        }
+
+        #[test]
+        fn an_account_still_restricted_the_old_way_counts_as_restricted() {
+            let account = Scratch::new("oldway");
+            let shell = |text: &str| account.1.create_sub(WINLOGON).unwrap().set_string("Shell", text).unwrap();
+            assert!(!restricted_at_all(&account.1).unwrap());
+            for old in [r#"wscript.exe "C:\ProgramData\access-portal\app-shell.vbs""#, &launcher_shell()] {
+                shell(old);
+                assert!(restricted_at_all(&account.1).unwrap(), "{old}");
+            }
         }
 
         /// What the record of restricted accounts, and so the backup folder's
@@ -1546,55 +1824,87 @@ mod imp {
             std::fs::remove_dir_all(dir).unwrap();
         }
 
-        #[test]
-        fn rights_taken_off_a_settings_file_are_put_back() {
-            let dir = folder("rights");
-            let me = win::my_sid().unwrap();
-            let file = dir.join("NTUSER.DAT");
-            std::fs::write(&file, "settings").unwrap();
-            assert!(!win::repair_access(&file, &me).unwrap());
-            assert!(!win::repair_access(&dir.join("missing"), &me).unwrap());
-
-            let path = file.display().to_string();
-            cmd(&format!(r#"attrib +r +h "{path}""#));
+        /// Take SYSTEM and Administrators off, as an account can on its own files.
+        fn shut_out(path: &std::path::Path) {
+            let path = path.display();
             cmd(&format!(r#"icacls "{path}" /inheritance:r /grant:r *S-1-1-0:(R)"#));
             cmd(&format!(r#"icacls "{path}" /deny *S-1-5-18:(F) *S-1-5-32-544:(F)"#));
+        }
+
+        fn is_shut_out(path: &std::path::Path) -> bool {
+            crate::host::system_is_shut_out(&win::security_of(path).unwrap().unwrap().0)
+        }
+
+        // With the privileges off, as the portal runs: a remote sign-in, in
+        // which tests run, has them on and hides what depends on them.
+        #[test]
+        fn rights_taken_off_a_settings_file_are_put_back() {
+            win::drop_backup_rights();
+            let dir = folder("rights");
+            let file = dir.join("NTUSER.DAT");
+            std::fs::write(&file, "settings").unwrap();
+            assert_eq!(win::repair_access(&dir, "NTUSER.DAT").unwrap(), win::Repair::Fine);
+            assert_eq!(win::repair_access(&dir, "missing").unwrap(), win::Repair::Fine);
+            assert_eq!(win::security_of(&dir.join("missing")).unwrap(), None);
+
+            cmd(&format!(r#"attrib +r "{}""#, file.display()));
+            shut_out(&file);
             assert!(std::fs::read_to_string(&file).is_err());
-            assert!(win::repair_access(&file, &me).unwrap());
-            assert!(!std::fs::metadata(&file).unwrap().permissions().readonly());
-            let now = cmd(&format!(r#"icacls "{path}""#));
-            assert!(now.contains(r"NT AUTHORITY\SYSTEM:(F)") && !now.contains("(N)") && !now.contains("DENY"), "{now}");
-            assert_eq!(std::fs::read_to_string(&file).unwrap(), "settings");
-            assert!(!win::repair_access(&file, &me).unwrap());
-            cmd(&format!(r#"attrib -h "{path}""#));
+            assert!(is_shut_out(&file));
+            assert!(win::security_of(&file).unwrap().unwrap().1, "read-only");
+            assert_eq!(win::repair_access(&dir, "NTUSER.DAT").unwrap(), win::Repair::Done);
+            assert!(!is_shut_out(&file) && !win::security_of(&file).unwrap().unwrap().1);
+            assert_eq!(win::repair_access(&dir, "NTUSER.DAT").unwrap(), win::Repair::Fine);
+            cmd(&format!(r#"icacls "{}" /reset"#, file.display()));
             std::fs::remove_dir_all(dir).unwrap();
         }
 
+        /// A standard account can make a junction to a folder it may only read
+        /// (tried on Windows 11; a hard link to such a file was refused, but
+        /// other versions allow it). The rights must not follow either.
         #[test]
-        fn rights_taken_off_the_settings_key_are_put_back() {
-            let account = Scratch::new("acl");
-            let path = format!(r"{}\Under", account.0);
-            account.1.create_sub("Under").unwrap();
-            let me = win::my_sid().unwrap();
-            let users = windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
-            win::repair_key_access(users, &account.0, &me).unwrap();
-            assert!(!win::repair_key_access(users, &account.0, &me).unwrap());
-            let script = format!(
-                "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{}','ReadWriteSubTree','ChangePermissions,ReadPermissions');\
-                 $a=$k.GetAccessControl('Access');\
-                 $a.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-18')),'FullControl','ContainerInherit','None','Deny')));\
-                 $k.SetAccessControl($a)",
-                account.0
-            );
-            let run = |script: &str| {
-                let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", script]).output().unwrap();
-                String::from_utf8_lossy(&out.stdout).into_owned()
-            };
-            run(&script);
-            let denied = |key: &str| run(&format!("(Get-Acl 'HKCU:\\{key}').Sddl")).contains("(D;");
-            assert!(denied(&account.0) && denied(&path));
-            assert!(win::repair_key_access(users, &account.0, &me).unwrap());
-            assert!(!denied(&account.0) && !denied(&path), "the keys below follow");
+        fn a_repair_follows_no_link_out_of_the_profile() {
+            win::drop_backup_rights();
+            let dir = folder("links");
+            let (profile, outside) = (dir.join("profile"), dir.join("outside"));
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::create_dir_all(outside.join("Local")).unwrap();
+            let file = outside.join("theirs.dat");
+            std::fs::write(&file, "theirs").unwrap();
+            cmd(&format!(r#"mklink /H "{}" "{}""#, profile.join("NTUSER.DAT").display(), file.display()));
+            cmd(&format!(r#"mklink /J "{}" "{}""#, profile.join("AppData").display(), outside.display()));
+            shut_out(&file);
+            shut_out(&outside.join("Local"));
+            for name in ["NTUSER.DAT", r"AppData\Local"] {
+                let before = win::security_of(&profile.join(name)).unwrap();
+                assert!(matches!(win::repair_access(&profile, name).unwrap(), win::Repair::Stuck(_)), "{name}");
+                assert_eq!(win::security_of(&profile.join(name)).unwrap(), before, "{name}");
+            }
+            assert!(is_shut_out(&file) && is_shut_out(&outside.join("Local")));
+            cmd(&format!(r#"rmdir "{}""#, profile.join("AppData").display()));
+            cmd(&format!(r#"icacls "{}" /reset & icacls "{}" /reset"#, file.display(), outside.join("Local").display()));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        /// The inner of two must not take the rights from the outer: a settings
+        /// file could then not be unloaded again.
+        #[test]
+        fn backup_rights_stay_until_the_last_holder_lets_go() {
+            use std::os::windows::fs::OpenOptionsExt;
+            win::drop_backup_rights();
+            let dir = folder("nest");
+            let file = dir.join("closed");
+            std::fs::write(&file, "x").unwrap();
+            cmd(&format!(r#"icacls "{}" /inheritance:r /deny *S-1-1-0:(R)"#, file.display()));
+            let reads = || std::fs::OpenOptions::new().read(true).custom_flags(0x0200_0000).open(&file).is_ok();
+            assert!(!reads());
+            let outer = win::BackupRestore::begin().unwrap();
+            drop(win::BackupRestore::begin().unwrap());
+            assert!(reads(), "the outer one still holds");
+            drop(outer);
+            assert!(!reads());
+            cmd(&format!(r#"icacls "{}" /reset"#, file.display()));
+            std::fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]
@@ -1604,10 +1914,62 @@ mod imp {
             environment.set_string("UserInitMprLogonScript", "explorer.exe").unwrap();
             environment.set_string("Path", r"C:\Tools").unwrap();
             account.1.create_sub(r"Software\Microsoft\Command Processor").unwrap().set_string("AutoRun", "explorer.exe").unwrap();
-            assert_eq!(remove_sign_in_commands(&account.1).unwrap().len(), 2);
-            assert_eq!(account.get("Environment", "UserInitMprLogonScript"), None);
-            assert_eq!(account.get("Environment", "Path").as_deref(), Some(r"C:\Tools"));
-            assert!(remove_sign_in_commands(&account.1).unwrap().is_empty());
+            // The account keeps administrators out of the key, to keep the script.
+            let script = format!(
+                "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('{}\\Environment','ReadWriteSubTree','ChangePermissions,ReadPermissions');\
+                 $a=$k.GetAccessControl('Access');\
+                 $a.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')),'SetValue,QueryValues','Deny')));\
+                 $k.SetAccessControl($a)",
+                account.0
+            );
+            assert!(std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).status().unwrap().success());
+            win::drop_backup_rights();
+            let mut out = crate::host::Prepared::default();
+            remove_sign_in_commands(&account.1, &mut out);
+            assert_eq!((out.done.len(), out.refused.len(), out.problems.len()), (2, 0, 0), "{out:?}");
+            let now = account.1.open_as_backup("Environment").unwrap().unwrap();
+            assert_eq!(now.get_string("UserInitMprLogonScript"), None);
+            assert_eq!(now.get_string("Path").as_deref(), Some(r"C:\Tools"));
+            let mut out = crate::host::Prepared::default();
+            remove_sign_in_commands(&account.1, &mut out);
+            assert!(out.done.is_empty());
+        }
+
+        /// Run by the test below, in a process that it kills.
+        #[test]
+        #[ignore]
+        fn hold_a_settings_file() {
+            let Ok(dir) = std::env::var("AP_HOLD") else { return };
+            let sid = std::env::var("AP_HOLD_SID").unwrap();
+            let _hive = Hive::open(&sid, std::path::Path::new(&dir)).unwrap().expect("loads");
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+
+        #[test]
+        fn a_settings_file_is_not_left_loaded_when_the_portal_is_killed() {
+            let dir = folder("killed");
+            let windows = std::env::var("SystemDrive").unwrap();
+            std::fs::copy(format!(r"{windows}\Users\Default\NTUSER.DAT"), dir.join("NTUSER.DAT")).unwrap();
+            let sid = format!("S-test-{}", std::process::id());
+            let loaded = || matches!(Key::open(windows_sys::Win32::System::Registry::HKEY_USERS, &format!("ap_{sid}"), false), Ok(Some(_)) | Err(_));
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "hold_a_settings_file"])
+                .env("AP_HOLD", &dir)
+                .env("AP_HOLD_SID", &sid)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let wait = |wanted: bool| (0..100).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                loaded() == wanted
+            });
+            assert!(wait(true), "the child did not load it");
+            // Time for the guard to be waiting.
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            child.kill().unwrap();
+            child.wait().unwrap();
+            assert!(wait(false), "still loaded");
+            let _ = std::fs::remove_dir_all(dir);
         }
 
         #[test]
@@ -1697,16 +2059,33 @@ fn set_machine_dword(key: &str, name: &str, value: u32) -> bool {
     }
 }
 
-/// For a session that must not be used: nobody looks at it from this moment,
-/// and then it is signed out, which takes Windows a while for a new desktop.
-pub fn end_at_once_blocking(win_username: &str) -> usize {
+/// For sessions that must not be used: nobody looks at them from this moment,
+/// and then they are signed out, which takes Windows a while for a new
+/// desktop. Returns how many were signed out.
+pub fn end_at_once_blocking(sessions: &[u32]) -> usize {
     #[cfg(windows)]
-    for session in crate::win::sessions() {
-        if session.user.eq_ignore_ascii_case(win_username) {
-            crate::win::disconnect(session.id);
+    {
+        sessions.iter().for_each(|&id| crate::win::disconnect(id));
+        sessions.iter().filter(|&&id| crate::win::log_off(id, true)).count()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = sessions;
+        0
+    }
+}
+
+/// Unload settings files an earlier run of the portal left loaded (it was
+/// stopped half way): their accounts would get a temporary profile.
+pub async fn unload_left_over_settings() {
+    #[cfg(windows)]
+    if crate::win::is_elevated() {
+        match blocking(crate::win::unload_left_over_hives).await {
+            Ok(0) => {}
+            Ok(n) => tracing::warn!("closed {n} settings file(s) an earlier run had left open"),
+            Err(e) => tracing::warn!("closing settings files left open: {e:#}"),
         }
     }
-    sign_out_blocking(win_username)
 }
 
 /// Sign a Windows account out of every session it has on this machine: its
@@ -1868,11 +2247,11 @@ pub async fn fill_account_record() {
 }
 
 /// Whether an account's settings are still to be protected. `seal` is the
-/// portal's value among the policies ([`SEAL`] once done): with `no_run` it
-/// shows a restriction even after the account removed its own mark and shell.
+/// portal's value among the policies ([`SEAL`] once done; earlier versions set
+/// another together with `no_run`). Full desktop removes both.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn restricted_unsealed(seal: Option<u32>, marked: bool, our_shell: bool, no_run: bool) -> bool {
-    seal != Some(SEAL) && (marked || our_shell || (seal.is_some() && no_run))
+fn restricted_unsealed(seal: Option<u32>, no_run: bool) -> bool {
+    seal.is_some_and(|seal| seal != SEAL) && no_run
 }
 
 /// This version of the portal protected the settings: 2 also stops
@@ -2130,16 +2509,16 @@ fn remove_copies(copies: Vec<std::path::PathBuf>) {
 /// of its group, and `portal_accounts` (the ones its users sign in as).
 /// Also protects the settings of accounts restricted by an earlier version, and
 /// returns those it could not do that for, each with why.
-pub async fn update_launcher(portal_accounts: Vec<String>) -> Vec<(String, String)> {
-    let mut failed = Vec::new();
+pub async fn update_launcher(portal_accounts: Vec<(String, Option<Launch>)>) -> Vec<(String, String)> {
+    let (mut notes, mut failed) = (Vec::new(), false);
     #[cfg(windows)]
     {
         if !(old_shell_dir().exists() || shell_dir().exists()) || !crate::win::is_elevated() {
-            return failed;
+            return notes;
         }
         if let Err(e) = blocking(install_launcher_files).await.and_then(|r| r) {
             tracing::warn!("updating the launcher: {e:#}");
-            return failed;
+            return notes;
         }
         // Once they have all moved, their settings are not opened again, unless
         // an older version has been here since (it writes its script anew).
@@ -2147,38 +2526,44 @@ pub async fn update_launcher(portal_accounts: Vec<String>) -> Vec<(String, Strin
         let written = |path: std::path::PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).ok();
         let script = written(old_shell_dir().join(SCRIPT_LAUNCHER));
         if written(moved.clone()).is_some_and(|at| script.is_none_or(|s| s < at)) {
-            return failed;
+            return notes;
         }
         let names = match blocking(crate::win::user_names).await.and_then(|r| r) {
             Ok(names) => names,
             Err(e) => {
                 tracing::warn!("moving accounts to the new launcher: {e:#}");
-                return failed;
+                return notes;
             }
         };
         for name in names {
             let _one_at_a_time = lock_account(&name).await;
             let who = name.clone();
-            let used = portal_accounts.iter().any(|a| a.eq_ignore_ascii_case(&name));
+            let used = portal_accounts.iter().find(|(a, _)| a.eq_ignore_ascii_case(&name)).map(|(_, launch)| launch.clone());
             match blocking(move || imp::move_to_launcher(&who, used)).await.and_then(|r| r) {
-                Ok(true) => tracing::info!("moved {name} to the new launcher"),
-                Ok(false) => {}
+                Ok((moved, note)) => {
+                    if moved {
+                        tracing::info!("moved {name} to the new launcher");
+                    }
+                    notes.extend(note.map(|note| (name, note)));
+                }
                 Err(e) => {
                     tracing::warn!("protecting the restriction of {name}: {e:#}");
-                    failed.push((name, format!("{e:#}")));
+                    failed = true;
+                    let detail = format!("Could not protect the restriction of {name}; it works as before. {e:#}");
+                    notes.push((name, detail));
                 }
             }
         }
         // A failed account is tried again at the next start.
-        if failed.is_empty() {
+        if !failed {
             if let Err(e) = std::fs::write(&moved, "") {
                 tracing::warn!("noting that the accounts have moved: {e}");
             }
         }
     }
     #[cfg(not(windows))]
-    let _ = (portal_accounts, &mut failed);
-    failed
+    let _ = (portal_accounts, &mut notes, &mut failed);
+    notes
 }
 
 #[cfg(windows)]
@@ -3289,29 +3674,64 @@ mod start_settings_tests {
     use super::*;
 
     #[test]
-    fn rights_are_put_back_only_when_something_is_missing() {
-        let sid = "S-1-5-21-1-2-3-1001";
-        let fine = format!("D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{sid})");
-        assert_eq!(repaired_rights(&fine, sid, "FA", false), None);
+    fn rights_are_put_back_only_where_windows_is_shut_out() {
+        let user = "S-1-5-21-1-2-3-1001";
+        for fine in [
+            format!("O:{user}D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user})"),
+            // Through the administrators only, or by a mask; the account's own
+            // rights are its own business.
+            "D:P(A;;FA;;;BA)".to_string(),
+            "D:(A;;0x1f01ff;;;SY)(D;;FA;;;S-1-5-21-1-2-3-1001)".to_string(),
+            // A refusal to delete is no hindrance to loading.
+            "D:(D;;SD;;;WD)(A;;FA;;;SY)".to_string(),
+            "O:SYG:SY".to_string(),
+        ] {
+            assert!(!system_is_shut_out(&fine), "{fine}");
+            assert_eq!(repaired_rights(&fine, false), None);
+        }
         // As `icacls /inheritance:r /grant Everyone:R /deny SYSTEM:F` leaves it.
-        let broken = "D:PAI(D;;FA;;;SY)(D;;FA;;;BA)(A;;FR;;;WD)";
+        let broken = format!("O:{user}D:PAI(D;;FA;;;SY)(D;;FA;;;BA)(D;;FA;;;{user})(A;;FR;;;WD)");
+        assert!(system_is_shut_out(&broken));
         assert_eq!(
-            repaired_rights(broken, sid, "FA", false),
-            Some(format!("D:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{sid})(A;;FR;;;WD)"))
+            repaired_rights(&broken, false),
+            Some(format!("D:PAI(D;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)"))
         );
-        // SYSTEM merely left out; an entry for children only does not count.
-        let left_out = format!("D:P(A;OICIIO;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})");
-        let repaired = repaired_rights(&left_out, sid, "FA", true).unwrap();
-        assert!(repaired.contains("(A;OICI;FA;;;SY)"), "{repaired}");
-        assert_eq!(repaired_rights(&repaired, sid, "FA", true), None);
-        // A registry key.
-        let key = format!("D:(A;CI;KA;;;SY)(A;CI;KA;;;BA)(A;CI;KA;;;{sid})(A;CI;KR;;;RC)");
-        assert_eq!(repaired_rights(&key, sid, "KA", true), None);
+        // Merely left out; an entry for children only does not count. The
+        // account is not added.
+        let left_out = format!("D:P(A;OICIIO;FA;;;SY)(A;OICI;FA;;;{user})");
+        let repaired = repaired_rights(&left_out, true).unwrap();
+        assert!(repaired.starts_with("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"), "{repaired}");
+        assert_eq!(repaired.matches(user).count(), 1);
+        assert_eq!(repaired_rights(&repaired, true), None);
+        assert!(system_is_shut_out("D:(A;;FA;;;SY)(D;;DC;;;WD)"));
+    }
+
+    #[test]
+    fn only_a_session_made_for_the_connection_can_be_ended() {
+        let now = [(3, 100), (4, 250)];
+        assert_eq!(made_for(&[], 200, &now), [4]);
+        // It had a session: the connection comes back to it, whatever else shows.
+        assert!(made_for(&[3], 200, &now).is_empty());
+        // Signed in before the connection, though the list at that moment lacked it.
+        assert!(made_for(&[], 300, &now).is_empty());
+        assert!(made_for(&[], 200, &[(5, 0)]).is_empty());
+    }
+
+    #[test]
+    fn a_task_counts_as_the_accounts_only_when_it_could_write_it() {
+        let user = "S-1-5-21-1-2-3-1001";
+        let other = "S-1-5-21-1-2-3-1002";
+        // Made by the account itself, also with rights that keep everyone out.
+        assert!(account_could_write(&format!("O:{user}D:PAI(D;;FA;;;SY)(D;;FA;;;BA)(A;;FA;;;{user})"), user));
+        assert!(account_could_write(&format!("O:{user}G:{user}D:PAI(A;;FR;;;SY)"), user));
+        // Made by an administrator for it.
+        assert!(!account_could_write(&format!("O:{other}G:BAD:AI(A;;FR;;;{user})(A;ID;0x1f019f;;;BA)(A;ID;0x1200a9;;;{user})"), user));
+        // Or by one, who lets it change the task.
+        assert!(account_could_write(&format!("O:BAG:SYD:(A;;FA;;;{user})"), user));
     }
 
     #[test]
     fn only_the_accounts_own_sign_in_tasks_are_turned_off() {
-        let names = [r"PC\anita".to_string(), "S-1-5-21-1-2-3-1001".to_string()];
         const PROGRAM: &str = "<Exec><Command>x.exe</Command></Exec>";
         let task = |who: &str, logon: &str, on: &str, action: &str| {
             format!(
@@ -3320,33 +3740,28 @@ mod start_settings_tests {
                  <Actions Context=\"Author\">{action}</Actions></Task>"
             )
         };
-        let found = |who: &str, logon: &str, on: &str, action: &str| sign_in_task(&task(who, logon, on, action), &names, |class| class == "{machine}");
-        assert!(found(r"pc\Anita", "InteractiveToken", "true", PROGRAM));
-        assert!(found("S-1-5-21-1-2-3-1001", "InteractiveToken", "true", PROGRAM));
-        assert!(!found(r"PC\ravi", "InteractiveToken", "true", PROGRAM));
-        assert!(!found(r"PC\anita", "Password", "true", PROGRAM));
-        assert!(!found(r"PC\anita", "InteractiveToken", "false", PROGRAM));
+        let found = |who: &str, logon: &str, on: &str, action: &str| {
+            sign_in_task(&task(who, logon, on, action), |id| id == "anita", |class| class == "{machine}")
+        };
+        assert!(found("anita", "InteractiveToken", "true", PROGRAM));
+        assert!(!found("ravi", "InteractiveToken", "true", PROGRAM));
+        assert!(!found("anita", "Password", "true", PROGRAM));
+        assert!(!found("anita", "InteractiveToken", "false", PROGRAM));
         // A component: Windows' own are left, one the account registered is not.
         let component = |class: &str| format!("<ComHandler><ClassId>{class}</ClassId></ComHandler>");
-        assert!(!found(r"PC\anita", "InteractiveToken", "true", &component("{machine}")));
-        assert!(found(r"PC\anita", "InteractiveToken", "true", &component("{own}")));
-        let mut bytes = vec![0xFF, 0xFE];
-        bytes.extend("<a>".encode_utf16().flat_map(u16::to_le_bytes));
-        assert_eq!(utf16_text(&bytes), "<a>");
+        assert!(!found("anita", "InteractiveToken", "true", &component("{machine}")));
+        assert!(found("anita", "InteractiveToken", "true", &component("{own}")));
     }
 
     #[test]
     fn which_accounts_still_need_protecting() {
-        // Restricted by an earlier version: its mark, or our launcher.
-        assert!(restricted_unsealed(Some(1), true, false, true));
-        assert!(restricted_unsealed(None, false, true, false));
-        // The account removed both; the policies it cannot remove remain.
-        assert!(restricted_unsealed(Some(1), false, false, true));
+        // Restricted by an earlier version: the policies it cannot remove.
+        assert!(restricted_unsealed(Some(1), true));
         // Done already.
-        assert!(!restricted_unsealed(Some(SEAL), true, true, true));
+        assert!(!restricted_unsealed(Some(SEAL), true));
         // A full desktop, or one somebody else gave a single policy.
-        assert!(!restricted_unsealed(None, false, false, false));
-        assert!(!restricted_unsealed(None, false, false, true));
-        assert!(!restricted_unsealed(Some(1), false, false, false));
+        assert!(!restricted_unsealed(None, false));
+        assert!(!restricted_unsealed(None, true));
+        assert!(!restricted_unsealed(Some(1), false));
     }
 }

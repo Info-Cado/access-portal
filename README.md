@@ -297,26 +297,31 @@ allow that folder. Its files are installed again by the portal.
 **What a restricted user cannot change.** The settings that decide the
 restriction and the program are kept in the places of the user's own registry
 that Windows lets the user read but not write. Accounts restricted by an earlier
-version are protected the same way when the portal starts; if one cannot be, it
-works as before and **Activity** says so.
+version are protected the same way when the portal starts, with the program set
+in the portal (**Activity** says so when the account's own settings named
+another); if one cannot be, it works as before and **Activity** says so.
 
 A restricted user can still change other things that would undo this at the
 next sign-in, so before the portal signs one in (also when it starts, and when
-the account is saved) it takes them away and notes it in **Activity**:
+the account is saved):
 
 - an `NTUSER.MAN` in the profile folder, which would replace all the settings,
   is moved to `NTUSER.MAN.removed-<n>`;
-- rights the user took off their own settings files (Windows would then sign
-  them in with an empty temporary profile and a full desktop) are put back;
 - a Windows logon script, a command-prompt `AutoRun` command and scheduled
-  tasks of the account, which start at sign-in without Explorer, are removed or
-  turned off. Windows' own tasks for the account stay, and so does a task with a
-  stored password, which only an administrator can set up.
+  tasks the account could have made, which start at sign-in without Explorer,
+  are removed, turned off or deleted;
+- if the user took Windows' rights off their own profile (Windows would then
+  sign them in with an empty temporary profile and a full desktop), the
+  connection is refused and **Activity** says so. To put the rights back, open
+  the user in the portal and switch **Full desktop** on and then off again.
 
-If that fails, the connection is refused. Should Windows still make a session
-without the restriction, the portal signs it out again. All of this happens for
-sign-ins through the portal only: **a direct Remote Desktop sign-in with the
-account's password is not covered**, so do not give that password to the user.
+A connection is refused only when such a way out is there and cannot be taken
+away. Anything that merely cannot be looked at is noted once in **Activity**,
+and the connection goes on: should Windows then make a session without the
+restriction, the portal signs that new session out. A session that was already
+open is never signed out or refused. All of this happens for sign-ins through
+the portal only: **a direct Remote Desktop sign-in with the account's password
+is not covered**, so do not give that password to the user.
 
 This stops lasting changes only. Somebody who can start any program inside the
 session (from the restricted program's file dialogs, say) can start Explorer

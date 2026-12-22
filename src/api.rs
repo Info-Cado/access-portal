@@ -740,9 +740,14 @@ fn pick_launch(apps: Vec<crate::models::App>) -> Option<host::Launch> {
 /// The program configured for any portal user that signs in as this Windows
 /// account (several may share it; the first with a program wins).
 pub(crate) async fn account_launch(state: &AppState, name: &str) -> Result<Option<host::Launch>, ApiError> {
-    for user in db::list_users(&state.pool).await? {
+    Ok(launch_of(&state.pool, name).await?)
+}
+
+/// [`account_launch`] with only the database at hand.
+pub(crate) async fn launch_of(pool: &sqlx::SqlitePool, name: &str) -> anyhow::Result<Option<host::Launch>> {
+    for user in db::list_users(pool).await? {
         if user.win_username.eq_ignore_ascii_case(name) {
-            if let Some(found) = pick_launch(db::apps_for_user(&state.pool, user.id).await?) {
+            if let Some(found) = pick_launch(db::apps_for_user(pool, user.id).await?) {
                 return Ok(Some(found));
             }
         }

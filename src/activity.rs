@@ -49,20 +49,47 @@ pub async fn log(pool: &SqlitePool, user_id: Option<i64>, username: &str, kind: 
     }
 }
 
-/// [`crate::host::prepare_sign_in`], with what it did written down. `false`:
-/// the account must not be signed in (that is written down too).
-pub async fn prepare_sign_in(pool: &SqlitePool, user_id: Option<i64>, username: &str, account: &str, address: &str) -> bool {
-    let (done, ready) = match crate::host::prepare_sign_in(account).await {
-        Ok(done) => (done, true),
-        Err(e) => {
-            tracing::warn!("preparing the sign-in of {account}: {e:#}");
-            (vec![format!("The restriction of {account} could not be secured, so it was not signed in. {e:#}")], false)
-        }
-    };
-    for detail in done {
-        log(pool, user_id, username, "restriction", &detail, address).await;
+/// [`crate::host::prepare_sign_in`], with what it did written down. `None`:
+/// the account must not be signed in (that is written down too); else whether
+/// it is restricted.
+pub async fn prepare_sign_in(pool: &SqlitePool, user_id: Option<i64>, username: &str, account: &str, address: &str) -> Option<bool> {
+    let prepared = crate::host::prepare_sign_in(account).await;
+    note_prepared(pool, user_id, username, account, address, prepared).await
+}
+
+async fn note_prepared(
+    pool: &SqlitePool,
+    user_id: Option<i64>,
+    username: &str,
+    account: &str,
+    address: &str,
+    prepared: crate::host::Prepared,
+) -> Option<bool> {
+    for detail in &prepared.done {
+        log(pool, user_id, username, "restriction", detail, address).await;
     }
-    ready
+    for why in &prepared.problems {
+        tracing::warn!("preparing the sign-in of {account}: {why}");
+        let detail = format!("Could not check everything that could undo the restriction of {account}. {why}");
+        // Once for each account and reason, not at every sign-in.
+        let noted = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM activity WHERE kind = 'restriction' AND username = ?1 AND detail = ?2")
+            .bind(username)
+            .bind(&detail)
+            .fetch_one(pool)
+            .await
+            .is_ok_and(|n| n > 0);
+        if !noted {
+            log(pool, user_id, username, "restriction", &detail, address).await;
+        }
+    }
+    if prepared.refused.is_empty() {
+        return Some(prepared.restricted);
+    }
+    let why = prepared.refused.join(" ");
+    tracing::warn!("not signing {account} in: {why}");
+    let detail = format!("The restriction of {account} could not be secured, so it was not signed in. {why}");
+    log(pool, user_id, username, "restriction", &detail, address).await;
+    None
 }
 
 /// An administrator's action on a user (or on the portal, without one).
@@ -118,5 +145,34 @@ pub fn duration(secs: i64) -> String {
         format!("{} h", m / 60)
     } else {
         format!("{} h {} min", m / 60, m % 60)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Prepared;
+
+    #[tokio::test]
+    async fn a_step_that_failed_is_written_once_and_only_a_way_out_refuses() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let prepared = |problems: &[&str], refused: &[&str]| Prepared {
+            problems: problems.iter().map(|s| s.to_string()).collect(),
+            refused: refused.iter().map(|s| s.to_string()).collect(),
+            restricted: true,
+            ..Default::default()
+        };
+        let count = || async { list(&pool, None, None, 50).await.unwrap().len() };
+        for _ in 0..3 {
+            let ready = note_prepared(&pool, None, "anita", "anita", "here", prepared(&["The file is busy."], &[])).await;
+            assert_eq!(ready, Some(true));
+        }
+        assert_eq!(count().await, 1);
+        note_prepared(&pool, None, "anita", "anita", "here", prepared(&["Another reason."], &[])).await;
+        note_prepared(&pool, None, "ravi", "ravi", "here", prepared(&["The file is busy."], &[])).await;
+        assert_eq!(count().await, 3);
+        assert_eq!(note_prepared(&pool, None, "anita", "anita", "here", prepared(&[], &["Still there."])).await, None);
+        assert_eq!(count().await, 4);
     }
 }

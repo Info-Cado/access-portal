@@ -578,14 +578,15 @@ async fn rdp_socket(
         Ok(target) => target,
         Err(status) => return Ok(status.into_response()),
     };
-    if !program_can_start(&state, &user, &headers).await || !account_is_ready(&state, &user, &headers).await {
+    let ready = if program_can_start(&state, &user, &headers).await { account_is_ready(&state, &user, &headers).await } else { None };
+    let Some(restricted) = ready else {
         return Ok(upgrade.on_upgrade(move |mut socket| async move {
             use axum::extract::ws::Message;
             let why = "Your program can't be opened right now. Tell your administrator.";
             let _ = socket.send(Message::Text(serde_json::json!({"t": "closed", "m": why}).to_string().into())).await;
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }));
-    }
+    };
     // Straight from the local network (not through the tunnel, whose address
     // is the browser's public one).
     target.lan = state.config.lan_mode
@@ -595,40 +596,65 @@ async fn rdp_socket(
     let health = state.health.clone();
     Ok(upgrade.on_upgrade(move |socket| async move {
         let listed = presence.enter(connection.clone());
-        run_logged(target, listed, connection, health, Box::new(transport::WsTransport(socket))).await;
+        run_logged(target, listed, connection, health, restricted, Box::new(transport::WsTransport(socket))).await;
     }))
 }
 
-/// Whether the user's Windows account may be signed in: what it could have left
-/// behind to get out of its restriction is taken away first.
-async fn account_is_ready(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
+/// Whether the user's Windows account may be signed in (`None`: not), and then
+/// whether it is restricted: what it could have left behind to get out of that
+/// is taken away first.
+async fn account_is_ready(state: &AppState, user: &User, headers: &HeaderMap) -> Option<bool> {
     let address = client_address(headers);
     crate::activity::prepare_sign_in(&state.pool, Some(user.id), &user.username, &user.win_username, &address).await
 }
 
 /// Watch the sign-in: a restricted account for which Windows made a session
-/// that is not restricted (a temporary profile) is signed out again.
-async fn watch_sign_in(account: String, actor: Option<Actor>) {
-    for _ in 0..60 {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-        let (restricted, note) = host::signed_in_restricted(&account).await;
-        if let (Some(a), Some(note)) = (&actor, &note) {
-            a.log("restriction", note).await;
+/// that is not restricted (a temporary profile) is signed out again. Only a
+/// session made for this connection can be ended. `hold` keeps everything else
+/// away from the account's settings file until Windows has loaded it; `over`
+/// is closed when the connection ends.
+async fn watch_sign_in(
+    sign_in: host::SignIn,
+    hold: tokio::sync::OwnedMutexGuard<()>,
+    restricted: bool,
+    mut over: tokio::sync::oneshot::Receiver<()>,
+    actor: Option<Actor>,
+) {
+    let account = sign_in.account().to_string();
+    let watched = restricted && sign_in.can_start_a_session();
+    let mut hold = Some(hold);
+    let started = std::time::Instant::now();
+    while started.elapsed().as_secs() < 60 {
+        let fast = started.elapsed().as_secs() < 10;
+        tokio::time::sleep(std::time::Duration::from_millis(if fast { 200 } else { 1000 })).await;
+        let gone = !matches!(over.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
+        if gone || !watched || started.elapsed().as_secs() >= 30 || sign_in.settings_loaded() {
+            hold = None;
         }
-        if restricted == Some(false) {
-            let name = account.clone();
-            let out = tokio::task::spawn_blocking(move || host::end_at_once_blocking(&name)).await.unwrap_or(0);
-            tracing::warn!("signed {account} out: Windows did not give it its restricted settings ({out} session(s))");
-            if let Some(a) = &actor {
-                a.log(
-                    "restriction",
-                    &format!("Signed {account} out of Windows: the sign-in did not have the account's restricted settings"),
-                )
-                .await;
-            }
+        if !watched {
             return;
         }
+        let new = sign_in.new_sessions();
+        if new.is_empty() {
+            continue;
+        }
+        match host::signed_in_restricted(&account).await {
+            None => continue,
+            Some(true) => break,
+            Some(false) => {}
+        }
+        let out = tokio::task::spawn_blocking(move || host::end_at_once_blocking(&new)).await.unwrap_or(0);
+        tracing::warn!("signed {account} out: Windows did not give it its restricted settings ({out} session(s))");
+        if let Some(a) = &actor {
+            a.log(
+                "restriction",
+                &format!("Signed {account} out of Windows: the sign-in did not have the account's restricted settings"),
+            )
+            .await;
+        }
+        break;
     }
+    drop(hold);
 }
 
 /// Whether the user's Windows account can open its program. A refusal is noted
@@ -685,6 +711,7 @@ async fn run_logged(
     mut listed: crate::presence::Guard,
     connection: crate::presence::Connection,
     health: std::sync::Arc<crate::Health>,
+    restricted: bool,
     io: Box<dyn transport::Transport>,
 ) {
     target.kick = Some(listed.kick.clone());
@@ -694,8 +721,11 @@ async fn run_logged(
         a.log("session_start", &format!("Opened {} on {} ({})", connection.app, connection.device, connection.link)).await;
     }
     let started = db::now();
-    tokio::spawn(watch_sign_in(target.username.clone(), actor.clone()));
+    let (sign_in, hold) = host::SignIn::begin(&target.username).await;
+    let (connected, over) = tokio::sync::oneshot::channel();
+    tokio::spawn(watch_sign_in(sign_in, hold, restricted, over, actor.clone()));
     let (reason, failure) = rdp::run(target, io).await;
+    drop(connected);
     if let Some(why) = &failure {
         health.session_failed(why);
     }
@@ -744,10 +774,11 @@ async fn rtc_offer(
         Ok(target) => target,
         Err(status) => return Ok(status.into_response()),
     };
-    if !program_can_start(&state, &user, &headers).await || !account_is_ready(&state, &user, &headers).await {
+    let ready = if program_can_start(&state, &user, &headers).await { account_is_ready(&state, &user, &headers).await } else { None };
+    let Some(restricted) = ready else {
         // The page falls back to the WebSocket, which says why.
         return Ok(StatusCode::FORBIDDEN.into_response());
-    }
+    };
     let username = target.username.clone();
     let lan_mode = state.config.lan_mode;
     let connection = connection_info(&state, &user, &key, &headers, "direct").await;
@@ -763,7 +794,7 @@ async fn rtc_offer(
         target.lan = lan_mode && link.lan();
         tokio::spawn(async move {
             let listed = presence.enter(connection.clone());
-            run_logged(target, listed, connection, health, Box::new(link)).await;
+            run_logged(target, listed, connection, health, restricted, Box::new(link)).await;
         });
     });
     match transport::answer_offer(offer, servers, on_open).await {
