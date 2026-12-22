@@ -11,13 +11,14 @@
 //! profile X)", "app-close.ps1 finished", "could not start app-close.ps1" and
 //! "program closed" as they are.
 
-#![windows_subsystem = "windows"]
+// Not under `cargo test`, which includes this file as a module.
+#![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use std::ffi::c_void;
 use std::io::Write;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 #[link(name = "advapi32")]
@@ -155,6 +156,23 @@ fn cannot_start(reason: &str, mut request: CloseRequest) {
     sign_out();
 }
 
+/// The program as it is to be started. Its output goes nowhere: a channel that
+/// nobody reads fills up after a few KB and stops the program (Miracle hung in
+/// a backup that way under the VBScript launcher), and whatever starts this
+/// launcher may hand it such channels. A console program gets no window.
+fn program_command(program: &str, args: &str, work: &str) -> Command {
+    let mut command = Command::new(program);
+    if !args.is_empty() {
+        // As stored: the portal (or the shortcut) already quoted them.
+        command.raw_arg(args);
+    }
+    if !work.is_empty() {
+        command.current_dir(work);
+    }
+    command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
 /// Run app-close.ps1, which closes the program the way a person would, and wait
 /// for it. No console window.
 fn run_closer(closer: &Path, process: u32, profile: &str) {
@@ -163,6 +181,9 @@ fn run_closer(closer: &Path, process: u32, profile: &str) {
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(closer)
         .args(["-ProcessId", &process.to_string(), "-AppProfile", profile])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW)
         .status();
     match status {
@@ -172,6 +193,10 @@ fn run_closer(closer: &Path, process: u32, profile: &str) {
 }
 
 fn main() {
+    // The portal's check that this program can be started.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--self-check") {
+        return;
+    }
     let program = setting("Program").filter(|p| !p.is_empty());
     let args = setting("Args").unwrap_or_default();
     let work = setting("WorkDir").unwrap_or_default();
@@ -184,18 +209,10 @@ fn main() {
         return cannot_start("No program is set up for this account.", request);
     };
 
-    let mut command = Command::new(&program);
-    if !args.is_empty() {
-        // As stored: the portal (or the shortcut) already quoted them.
-        command.raw_arg(&args);
+    if !work.is_empty() && !Path::new(&work).is_dir() {
+        return cannot_start(&format!("This folder is missing or cannot be opened:\n{work}"), request);
     }
-    if !work.is_empty() {
-        if !Path::new(&work).is_dir() {
-            return cannot_start(&format!("This folder is missing or cannot be opened:\n{work}"), request);
-        }
-        command.current_dir(&work);
-    }
-    let mut child = match command.spawn() {
+    let mut child = match program_command(&program, &args, &work).spawn() {
         Ok(child) => child,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return cannot_start(&format!("This program was not found:\n{program}"), request);
@@ -219,6 +236,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::AsRawHandle;
 
     #[test]
     fn close_request_times_within_a_second_are_one() {
@@ -228,5 +246,78 @@ mod tests {
             assert!(same_request(at + Duration::from_millis(apart), at));
         }
         assert!(!same_request(at, at + Duration::from_secs(1)));
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetConsoleWindow() -> isize;
+    }
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsWindowVisible(window: isize) -> i32;
+    }
+
+    const STAGE: &str = "AP_LAUNCHER_STAGE";
+    const DONE: &str = "AP_LAUNCHER_DONE";
+    const THIS_TEST: &str = "launcher::tests::a_program_that_writes_a_lot_runs_to_its_end";
+
+    /// The test starts itself: as a "launcher" whose own output channels nobody
+    /// reads, which then starts the "program" that writes 200 KB to each.
+    #[test]
+    fn a_program_that_writes_a_lot_runs_to_its_end() {
+        let me = std::env::current_exe().unwrap();
+        let args = format!("{THIS_TEST} --exact --nocapture --test-threads=1");
+        match std::env::var(STAGE).as_deref() {
+            Ok("program") => {
+                let window = unsafe { GetConsoleWindow() };
+                let shown = window != 0 && unsafe { IsWindowVisible(window) } != 0;
+                let block = [b'x'; 1024];
+                for _ in 0..200 {
+                    // Past the test harness's capture; failures to write are fine.
+                    let _ = std::io::stdout().write_all(&block);
+                    let _ = std::io::stderr().write_all(&block);
+                }
+                std::fs::write(std::env::var_os(DONE).unwrap(), if shown { "window" } else { "no window" }).unwrap();
+            }
+            Ok(how) => {
+                // The "launcher": as ours does it, or (the control) passing
+                // its own channels on.
+                let mut command = if how == "launcher" {
+                    program_command(&me.display().to_string(), &args, "")
+                } else {
+                    let mut command = Command::new(&me);
+                    command.raw_arg(&args);
+                    command
+                };
+                command.env(STAGE, "program").status().unwrap();
+            }
+            Err(_) => {
+                let run = |how: &str, limit: u64| {
+                    let done = std::env::temp_dir().join(format!("ap-output-{how}-{}", std::process::id()));
+                    let _ = std::fs::remove_file(&done);
+                    let mut launcher = Command::new(&me)
+                        .raw_arg(&args)
+                        .env(STAGE, how)
+                        .env(DONE, &done)
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    assert!(launcher.stdout.as_ref().unwrap().as_raw_handle() as usize != 0);
+                    let until = std::time::Instant::now() + Duration::from_secs(limit);
+                    while launcher.try_wait().unwrap().is_none() && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    let answer = std::fs::read_to_string(&done).ok();
+                    // Closing the unread channels lets a stuck program fail and end.
+                    drop((launcher.stdout.take(), launcher.stderr.take()));
+                    let _ = launcher.wait();
+                    let _ = std::fs::remove_file(&done);
+                    answer
+                };
+                assert_eq!(run("control", 5), None, "the test no longer detects a stuck program");
+                assert_eq!(run("launcher", 30).as_deref(), Some("no window"));
+            }
+        }
     }
 }

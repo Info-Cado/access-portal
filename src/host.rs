@@ -442,10 +442,17 @@ mod imp {
         like(shell, OLD_SHELL) || like(shell, SCRIPT_SHELL) || like(shell, &format!(r"*\{LAUNCHER_EXE}*"))
     }
 
-    /// The Shell value that starts the launcher.
+    /// The Shell value that starts the launcher. Windows opens the desktop when
+    /// it can't start the Shell program itself (a launcher removed or blocked
+    /// by an antivirus), so the program named is one Windows always has, which
+    /// then starts the launcher: without it the screen stays black. Windows
+    /// also opens the desktop for a value longer than [`SHELL_LIMIT`].
     fn launcher_shell() -> String {
-        format!("\"{}\"", shell_dir().join(LAUNCHER_EXE).display())
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!("{windows}\\System32\\conhost.exe --headless \"{}\"", shell_dir().join(LAUNCHER_EXE).display())
     }
+
+    const SHELL_LIMIT: usize = 259;
 
     /// Point an account still set up with this portal's old script (exactly the
     /// one in its launcher folder) at the launcher; its program settings stay. A session already open keeps the script it runs.
@@ -650,6 +657,9 @@ mod imp {
         if !launcher.exists() {
             bail!("The launcher {} is missing.", launcher.display());
         }
+        if launcher_shell().encode_utf16().count() > SHELL_LIMIT {
+            bail!("The launcher's folder name is too long for Windows: {}", launcher.display());
+        }
         let m = root.create_sub(MARKER)?;
         m.set_string("Program", &program)?;
         m.set_string("Args", &args)?;
@@ -846,9 +856,107 @@ fn shell_dir() -> std::path::PathBuf {
         .join("AccessPortal-Shell")
 }
 
+/// The argument with which the launcher does nothing and exits at once.
+#[cfg(windows)]
+const SELF_CHECK: &str = "--self-check";
+
+/// Make sure the launcher can be started before a program account connects:
+/// it is there, it is ours, users may run it and it starts. One that fails is
+/// installed again, once. A good answer is remembered for a short while.
+pub async fn launcher_ready() -> Result<()> {
+    #[cfg(windows)]
+    {
+        blocking(|| ready_in(&shell_dir(), LAUNCHER, install_launcher_files)).await?
+    }
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ready_in(dir: &std::path::Path, bytes: &[u8], reinstall: impl FnOnce() -> Result<()>) -> Result<()> {
+    use std::time::{Instant, SystemTime};
+    type Good = (std::path::PathBuf, Instant, u64, SystemTime);
+    static GOOD: std::sync::Mutex<Option<Good>> = std::sync::Mutex::new(None);
+    const REMEMBERED: std::time::Duration = std::time::Duration::from_secs(30);
+    let exe = dir.join(LAUNCHER_EXE);
+    let stamp = || std::fs::metadata(&exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    // Permissions don't change a file's time, so they are read every time.
+    let runnable = || crate::win::users_may_run(&exe) == Some(true);
+    let good = GOOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let (Some((path, at, len, modified)), Some(now)) = (good, stamp()) {
+        if path == exe && at.elapsed() < REMEMBERED && (len, modified) == now && runnable() {
+            return Ok(());
+        }
+    }
+    let verify = || -> Result<()> {
+        // Compared first: a file that isn't ours is never run.
+        if !std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?.eq(bytes) {
+            bail!("{} is not this version's launcher", exe.display());
+        }
+        if !dir.join("app-close.ps1").exists() {
+            bail!("the launcher's closer is missing");
+        }
+        if !runnable() {
+            bail!("users are not allowed to run {}", exe.display());
+        }
+        self_check(&exe)
+    };
+    if let Err(first) = verify() {
+        tracing::warn!("the launcher failed its check ({first:#}); installing it again");
+        reinstall()?;
+        verify()?;
+    }
+    let found = stamp().map(|(len, modified)| (exe.clone(), Instant::now(), len, modified));
+    *GOOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    Ok(())
+}
+
+/// Start the launcher with [`SELF_CHECK`]: an antivirus that blocks it shows up
+/// here.
+#[cfg(windows)]
+fn self_check(exe: &std::path::Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(exe)
+        .arg(SELF_CHECK)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .with_context(|| format!("starting {}", exe.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("{} did not start properly ({status})", exe.display());
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            bail!("{} did not answer its check", exe.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 /// Write the launcher, its closer and the close-request folder.
 #[cfg(windows)]
 fn install_launcher_files() -> Result<()> {
+    write_launcher_files()?;
+    // Permissions set on the file itself (which would keep users from running
+    // it) are dropped, so it takes the folder's again.
+    let exe = shell_dir().join(LAUNCHER_EXE);
+    if crate::win::users_may_run(&exe) != Some(true) {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("icacls").arg(&exe).args(["/reset", "/Q"]).creation_flags(0x0800_0000).status();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn write_launcher_files() -> Result<()> {
     install_into(&shell_dir(), LAUNCHER, |dir| {
         use std::os::windows::process::CommandExt;
         // Users may read and run the launcher but never change it.
@@ -1762,5 +1870,65 @@ mod install_tests {
         install_into(&dir, b"new", |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ready_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn icacls(path: &std::path::Path, args: &[&str]) {
+        assert!(std::process::Command::new("icacls").arg(path).args(args).output().unwrap().status.success());
+    }
+
+    #[test]
+    fn a_launcher_that_cannot_start_is_installed_again_or_refused() {
+        let dir = std::env::temp_dir().join(format!("ap-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = dir.join(LAUNCHER_EXE);
+        let installs = std::cell::Cell::new(0);
+        let install = || {
+            installs.set(installs.get() + 1);
+            install_into(&dir, LAUNCHER, |dir| {
+                icacls(dir, &["/grant", "*S-1-5-32-545:(OI)(CI)RX"]);
+                Ok(())
+            })?;
+            icacls(&exe, &["/reset"]);
+            Ok(())
+        };
+        let check = || ready_in(&dir, LAUNCHER, install);
+        let timed = || {
+            let start = Instant::now();
+            check().unwrap();
+            start.elapsed()
+        };
+
+        println!("missing, installed: {:?}", timed());
+        assert_eq!(installs.get(), 1);
+        println!("remembered: {:?}", timed());
+        assert_eq!(installs.get(), 1);
+
+        std::fs::write(&exe, b"not a program").unwrap();
+        println!("replaced, installed again: {:?}", timed());
+        assert_eq!(installs.get(), 2);
+
+        std::fs::remove_file(&exe).unwrap();
+        check().unwrap();
+        assert_eq!(installs.get(), 3);
+
+        icacls(&exe, &["/deny", "*S-1-5-32-545:(X)"]);
+        check().unwrap();
+        assert_eq!(installs.get(), 4);
+        assert_eq!(crate::win::users_may_run(&exe), Some(true));
+
+        std::thread::sleep(std::time::Duration::from_secs(31));
+        println!("not remembered any more, unchanged: {:?}", timed());
+        assert_eq!(installs.get(), 4);
+
+        // It stays broken: refused, after one try.
+        std::fs::write(&exe, b"not a program").unwrap();
+        assert!(ready_in(&dir, LAUNCHER, || Ok(())).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
