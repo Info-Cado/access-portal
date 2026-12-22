@@ -11,15 +11,13 @@
 //!
 //! Wire format of one video packet (little endian), sent as a binary message:
 //!   [3][block:u8][gen:u8][flags:u8][seq:u32][len:u32][H.264 Annex-B bytes]
-//!   flags bit 0 = keyframe. seq orders a block's frames (the direct channel is
-//!   unordered, so the browser reassembles order from it). gen rises each time a
+//!   flags bit 0 = keyframe. seq orders a block's frames. gen rises each time a
 //!   block (re)starts video, so a stale packet from a previous run is ignored.
 //! Start/stop of a block are JSON text messages (`vstart` / `vstop`).
 
 use std::time::{Duration, Instant};
 
 use ironrdp_pdu::geometry::InclusiveRectangle;
-use ironrdp_session::image::DecodedImage;
 use openh264::encoder::{BitRate, Encoder, EncoderConfig, FrameRate, RateControlMode};
 use openh264::formats::{RgbSliceU8, YUVBuffer};
 use openh264::OpenH264API;
@@ -124,15 +122,12 @@ impl Video {
 
     /// Update motion state and produce encoder output. Runs at most every
     /// `MIN_INTERVAL`; between runs, `mark` keeps accumulating.
-    pub fn step(&mut self, image: &DecodedImage) -> Vec<VideoEvent> {
+    pub fn step(&mut self, data: &[u8], stride: usize, bpp: usize) -> Vec<VideoEvent> {
         if !self.enabled || self.last_encode.elapsed() < MIN_INTERVAL {
             return Vec::new();
         }
         self.last_encode = Instant::now();
 
-        let stride = image.stride();
-        let bpp = image.bytes_per_pixel();
-        let data = image.data();
         let mut events = Vec::new();
 
         for (i, b) in self.blocks.iter_mut().enumerate() {

@@ -23,7 +23,7 @@ use anyhow::{anyhow, bail, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
-    BitmapConfig, ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorExt as _,
+    ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorExt as _,
     ConnectorResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp_cliprdr::backend::CliprdrBackend;
@@ -40,7 +40,7 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
-use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, Codec, CodecProperty, MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode};
 use ironrdp_pdu::surface_commands::{FrameAction, SurfaceCommand};
@@ -598,6 +598,38 @@ impl NetworkClient for NoNetwork {
     }
 }
 
+/// Lossless EGFX handler for the tile path: negotiates MS-RDPEGFX with H.264
+/// disabled so Windows delivers atomic DWM-composited frames (`StartFrame` ..
+/// `EndFrame`) using lossless codecs (`ClearCodec`, `Planar`, `Uncompressed`,
+/// `SolidFill`, `SurfaceToSurface`), giving 0% tearing at full frame rate while
+/// our tile encoder (`Tiles`) handles compression, `FMT_COPY`, and caching.
+struct TileGfxHandler;
+
+impl ironrdp_egfx::client::GraphicsPipelineHandler for TileGfxHandler {
+    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
+        use ironrdp_egfx::pdu::{
+            CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV8Flags, CapabilitySet,
+        };
+        vec![
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::AVC_DISABLED
+                    | CapabilitiesV107Flags::SMALL_CACHE
+                    | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+            },
+            CapabilitySet::V10_4 {
+                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
+            },
+            CapabilitySet::V8 {
+                flags: CapabilitiesV8Flags::SMALL_CACHE,
+            },
+        ]
+    }
+
+    fn on_capabilities_confirmed(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
+        tracing::debug!("lossless EGFX active for atomic tile framing: {caps:?}");
+    }
+}
+
 fn config(target: &Target) -> Config {
     let scale = snap_scale_factor(target.scale.unwrap_or(100));
     Config {
@@ -628,14 +660,7 @@ fn config(target: &Target) -> Config {
         keyboard_layout: 0,
         connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
-        // Advertise SurfaceCommands + FrameMarker + FrameAcknowledge when not
-        // using EGFX so Windows sends complete DWM-bracketed frames (Begin/End
-        // markers) instead of unframed 64px legacy bitmap strips.
-        bitmap: (!target.egfx).then(|| BitmapConfig {
-            lossy_compression: false,
-            color_depth: 32,
-            codecs: BitmapCodecs(vec![Codec { id: 0, property: CodecProperty::Ignore }]),
-        }),
+        bitmap: None,
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         // A black-screen single-program session is done with the account's shell
@@ -662,7 +687,9 @@ fn config(target: &Target) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        support_dyn_vc_gfx_protocol: target.egfx,
+        // Always enable MS-RDPEGFX: passthrough H.264 when `target.egfx` is on,
+        // or lossless atomic-frame EGFX feeding `Tiles` when `target.egfx` is off.
+        support_dyn_vc_gfx_protocol: true,
     }
 }
 
@@ -710,6 +737,8 @@ async fn connect(
         let (gfx, shared) = crate::gfx::channel();
         dvc = dvc.with_dynamic_channel(gfx);
         gfx_shared = Some(shared);
+    } else {
+        dvc = dvc.with_dynamic_channel(ironrdp_egfx::client::GraphicsPipelineClient::new(Box::new(TileGfxHandler), None));
     }
     let mut connector = ClientConnector::new(config(target), client_addr)
         .with_static_channel(dvc)
@@ -1243,6 +1272,11 @@ async fn session(
     } = result;
 
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
+    // Atomic RGBA framebuffer populated by lossless MS-RDPEGFX (`GraphicsPipelineClient`)
+    // when active; falls back to `image` if the host sends legacy bitmaps instead.
+    let mut gfx_fb: Option<Vec<u8>> = None;
+    let mut fb_w = image.width();
+    let mut fb_h = image.height();
     let mut stage = ActiveStageBuilder {
         static_channels,
         user_channel_id,
@@ -1347,8 +1381,12 @@ async fn session(
 
     macro_rules! send_pending {
         () => {{
+            let (fb_data, fb_stride, fb_bpp) = match gfx_fb.as_deref() {
+                Some(fb) => (fb, usize::from(fb_w) * 4, 4usize),
+                None => (image.data(), image.stride(), image.bytes_per_pixel()),
+            };
             if let Some(vid) = video.as_mut() {
-                for event in vid.step(&image) {
+                for event in vid.step(fb_data, fb_stride, fb_bpp) {
                     match event {
                         VideoEvent::Start { block, gen, x, y, w, h } => {
                             tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
@@ -1373,9 +1411,9 @@ async fn session(
                 let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
                 if let Some(batch) = tiles.as_mut().and_then(|t| {
                     t.next_batch(
-                        image.data(),
-                        image.stride(),
-                        image.bytes_per_pixel(),
+                        fb_data,
+                        fb_stride,
+                        fb_bpp,
                         sent_seq.wrapping_add(1),
                         budget,
                         refine,
@@ -1386,7 +1424,7 @@ async fn session(
                         if let Some(t) = tiles.as_mut() {
                             let lossy_rects = t.take_lossy_rects();
                             if !lossy_rects.is_empty() {
-                                let v = video.get_or_insert_with(|| Video::new(image.width(), image.height(), true));
+                                let v = video.get_or_insert_with(|| Video::new(fb_w, fb_h, true));
                                 for r in lossy_rects {
                                     v.mark(&r);
                                 }
@@ -1752,7 +1790,7 @@ async fn session(
                         // The host answers with a Deactivation-Reactivation at the new size/scale.
                         let (w, h, sc) = sane_size_and_scale(w, h, sc.or(Some(current_scale)));
                         let scale = sc.unwrap_or(current_scale);
-                        if resizable && ((w, h) != (image.width(), image.height()) || scale != current_scale) {
+                        if resizable && ((w, h) != (fb_w, fb_h) || scale != current_scale) {
                             let phys = Some(physical_dims_mm(u32::from(w), u32::from(h), scale));
                             match stage.encode_resize(u32::from(w), u32::from(h), Some(scale), phys) {
                                 Some(frame) => {
@@ -1921,7 +1959,7 @@ async fn session(
                             last_input = std::time::Instant::now();
                         }
                         gfx_input_at.get_or_insert_with(std::time::Instant::now);
-                        input_events(&mut input, other, image.width(), image.height())
+                        input_events(&mut input, other, fb_w, fb_h)
                     }
                 };
                 if events.is_empty() {
@@ -2158,6 +2196,9 @@ async fn session(
                                 );
                                 send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
                                 // New framebuffer, blank on both sides: start over lazily.
+                                gfx_fb = None;
+                                fb_w = image.width();
+                                fb_h = image.height();
                                 tiles = None;
                                 video = None;
                                 in_frame = false;
@@ -2182,6 +2223,94 @@ async fn session(
         }
         if frame_end && sendable!() {
             flush_due = true;
+        }
+
+        // Lossless atomic-frame EGFX -> Tiles bridge: drain completed DWM frames
+        // committed on `EndFrame`, blit into `gfx_fb`, and mark `tiles` so every
+        // browser present is a whole Windows frame (0% tearing, 0 ms extra delay).
+        if gfx.is_none() {
+            let (egfx_reset, egfx_updates) = stage
+                .get_svc_processor_mut::<DrdynvcClient>()
+                .and_then(|dvc| dvc.get_dvc_mut::<ironrdp_egfx::client::GraphicsPipelineClient>())
+                .map(|mut ch| {
+                    let gpc = ch.processor_mut();
+                    (gpc.take_output_reset(), gpc.drain_output())
+                })
+                .unwrap_or((None, Vec::new()));
+
+            if let Some((rw, rh)) = egfx_reset {
+                if rw > 0 && rh > 0 {
+                    let changed = (rw, rh) != (fb_w, fb_h) || gfx_fb.is_some();
+                    fb_w = rw;
+                    fb_h = rh;
+                    gfx_fb = Some(vec![0u8; usize::from(rw) * usize::from(rh) * 4]);
+                    if changed {
+                        send_json(io, json!({"t": "size", "w": fb_w, "h": fb_h})).await?;
+                        tiles = None;
+                        video = None;
+                        strip_deadline = None;
+                        strip_burst_start = None;
+                        strip_wait = None;
+                        (sent_seq, acked_seq) = (0, 0);
+                        in_flight.clear();
+                    }
+                }
+            }
+
+            if !egfx_updates.is_empty() {
+                let fb = gfx_fb.get_or_insert_with(|| vec![0u8; usize::from(fb_w) * usize::from(fb_h) * 4]);
+                let stride = usize::from(fb_w) * 4;
+                let t = tiles.get_or_insert_with(|| {
+                    let mut t = Tiles::new(fb_w, fb_h, fb.len(), lan);
+                    t.set_lossless_link(link.lossless);
+                    t.set_slow_link(slow_wan);
+                    t
+                });
+                let mut any = false;
+                for upd in egfx_updates {
+                    let x0 = usize::from(upd.region.left);
+                    let y0 = usize::from(upd.region.top);
+                    let x1 = usize::from(upd.region.right).min(usize::from(fb_w));
+                    let y1 = usize::from(upd.region.bottom).min(usize::from(fb_h));
+                    let src_w = usize::from(upd.region.right.saturating_sub(upd.region.left));
+                    if x1 <= x0 || y1 <= y0 || src_w == 0 {
+                        continue;
+                    }
+                    let copy_bytes = (x1 - x0) * 4;
+                    let src_stride = src_w * 4;
+                    for row in 0..(y1 - y0) {
+                        let s0 = row * src_stride;
+                        let s1 = s0 + copy_bytes;
+                        if s1 > upd.data.len() {
+                            break;
+                        }
+                        let d0 = (y0 + row) * stride + x0 * 4;
+                        fb[d0..d0 + copy_bytes].copy_from_slice(&upd.data[s0..s1]);
+                    }
+                    let rect = ironrdp_pdu::geometry::InclusiveRectangle {
+                        left: x0 as u16,
+                        top: y0 as u16,
+                        right: (x1 - 1) as u16,
+                        bottom: (y1 - 1) as u16,
+                    };
+                    t.mark(&rect);
+                    if let Some(v) = video.as_mut() {
+                        if !v.active_rects().is_empty() {
+                            v.mark(&rect);
+                        }
+                    }
+                    tstat.updates += 1;
+                    any = true;
+                }
+                if any {
+                    last_update = std::time::Instant::now();
+                    flush_due = true;
+                    if let Some(ts) = input_at.take() {
+                        host_ms.push(ts.elapsed().as_secs_f32() * 1000.0);
+                        redraw_at = Some(std::time::Instant::now());
+                    }
+                }
+            }
         }
 
         // Flush any resize that arrived before DisplayControl capabilities were received.
