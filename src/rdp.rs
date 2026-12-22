@@ -1391,6 +1391,7 @@ async fn session(
     // Timing probes: input sent to host -> host's first redraw -> batch sent.
     let mut input_at: Option<std::time::Instant> = None;
     let mut redraw_at: Option<std::time::Instant> = None;
+    let mut key_trace: Option<(std::time::Instant, f32, f32, f32, f32)> = None;
     let (mut host_ms, mut portal_ms): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut last_cursor = String::new();
     let mut cursor_cache = CursorCache::new(32);
@@ -1506,7 +1507,7 @@ async fn session(
         () => {{
             let refine = refine_due!();
             let can_send = sendable!();
-            let (vid_events, tile_batch) = {
+            let (vid_events, tile_batch, pack_ms) = {
                 // Borrow the authoritative framebuffer synchronously (never across
                 // `.await`) from the lossless EGFX compositor when active, or from
                 // the legacy `DecodedImage` otherwise.
@@ -1532,6 +1533,7 @@ async fn session(
                     }
                 }
                 let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
+                let pack_t0 = std::time::Instant::now();
                 let tile_batch = if can_send || !vid_events.is_empty() && sendable!() {
                     let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
                     tiles.as_mut().and_then(|t| {
@@ -1548,6 +1550,7 @@ async fn session(
                 } else {
                     None
                 };
+                let pack_ms = pack_t0.elapsed().as_secs_f32() * 1000.0;
                 if tile_batch.is_some() && video_ok {
                     if let Some(t) = tiles.as_mut() {
                         let lossy_rects = t.take_lossy_rects();
@@ -1559,7 +1562,7 @@ async fn session(
                         }
                     }
                 }
-                (vid_events, tile_batch)
+                (vid_events, tile_batch, pack_ms)
             };
             for event in vid_events {
                 match event {
@@ -1581,13 +1584,22 @@ async fn session(
                 sent_seq = sent_seq.wrapping_add(1);
                 tstat.batches += 1;
                 tstat.bytes_out += batch.len();
+                let batch_len = batch.len();
                 let queued_bytes: usize =
-                    in_flight.iter().map(|&(_, _, b, _)| b).sum::<usize>() + batch.len();
-                in_flight.push_back((sent_seq, std::time::Instant::now(), batch.len(), queued_bytes));
+                    in_flight.iter().map(|&(_, _, b, _)| b).sum::<usize>() + batch_len;
+                let send_t0 = std::time::Instant::now();
+                in_flight.push_back((sent_seq, send_t0, batch_len, queued_bytes));
                 if let Some(t) = redraw_at.take() {
                     portal_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                 }
                 io.send_binary(batch).await?;
+                if let Some((kt0, k_to_win, sf_ms, ef_ms, dec_ms)) = key_trace.take() {
+                    let send_start_ms = send_t0.saturating_duration_since(kt0).as_secs_f32() * 1000.0;
+                    let send_done_ms = kt0.elapsed().as_secs_f32() * 1000.0;
+                    tracing::debug!(
+                        "key_trace: seq={sent_seq} bytes={batch_len} key_to_win={k_to_win:.1}ms start_frame={sf_ms:.1}ms end_frame={ef_ms:.1}ms decode={dec_ms:.1}ms pack={pack_ms:.1}ms send_start={send_start_ms:.1}ms send_done={send_done_ms:.1}ms"
+                    );
+                }
                 sent_batch = true;
             }
             // More to send (budget reached, or tiles to sharpen) and room for it:
@@ -2123,6 +2135,9 @@ async fn session(
                         if matches!(other, ClientMsg::Move { .. }) {
                             moves_in += 1;
                         }
+                        if matches!(other, ClientMsg::Key { d: true, .. }) {
+                            key_trace = Some((std::time::Instant::now(), -1.0, -1.0, -1.0, 0.0));
+                        }
                         if !matches!(other, ClientMsg::Sync { .. } | ClientMsg::ReleaseAll) {
                             last_input = std::time::Instant::now();
                         }
@@ -2137,6 +2152,11 @@ async fn session(
                 let out = stage
                     .process_fastpath_input(&mut image, &events)
                     .map_err(|e| anyhow!("RDP input error: {e:#}"))?;
+                if let Some((kt0, k_to_win, _, _, _)) = key_trace.as_mut() {
+                    if *k_to_win < 0.0 {
+                        *k_to_win = kt0.elapsed().as_secs_f32() * 1000.0;
+                    }
+                }
                 (false, false, false, None, out)
             }
             pdu = framed.read_pdu() => {
@@ -2506,6 +2526,15 @@ async fn session(
                         }
                         tstat.updates += 1;
                         last_update = now;
+                        if let Some((kt0, _, sf_ms, ef_ms, dec_ms)) = key_trace.as_mut() {
+                            if *ef_ms < 0.0 {
+                                *sf_ms = frame
+                                    .start_at
+                                    .map_or(-1.0, |t| t.saturating_duration_since(*kt0).as_secs_f32() * 1000.0);
+                                *ef_ms = frame.end_at.saturating_duration_since(*kt0).as_secs_f32() * 1000.0;
+                                *dec_ms = frame.decode_us as f32 / 1000.0;
+                            }
+                        }
                         if let Some(t) = input_at.take() {
                             host_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                             redraw_at = Some(now);

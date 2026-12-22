@@ -70,6 +70,8 @@ pub struct LosslessFrame {
     pub wire_ms: f32,
     /// Microseconds spent decoding Planar/ClearCodec/Uncompressed inside this frame.
     pub decode_us: u64,
+    /// Monotonic timestamp when `StartFrame` arrived.
+    pub start_at: Option<Instant>,
     /// Monotonic timestamp when `EndFrame` completed.
     pub end_at: Instant,
 }
@@ -482,7 +484,16 @@ impl LosslessCompositor {
         let dirty = std::mem::take(&mut self.dirty);
         let copy_hint = self.copy_hint.take();
         self.copy_hint_area = 0;
-        LosslessFrame { id, resized, dirty, copy_hint, wire_ms: 0.0, decode_us: 0, end_at: Instant::now() }
+        LosslessFrame {
+            id,
+            resized,
+            dirty,
+            copy_hint,
+            wire_ms: 0.0,
+            decode_us: 0,
+            start_at: None,
+            end_at: Instant::now(),
+        }
     }
 
     /// Borrow the authoritative RGBA32 output framebuffer (`(bytes, stride, w, h)`).
@@ -868,12 +879,14 @@ impl Channel {
                 if self.lossless {
                     self.progressive.end_frame();
                     let now = Instant::now();
-                    let wire_ms = self.frame_started.take().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+                    let start_at = self.frame_started.take();
+                    let wire_ms = start_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32() * 1000.0);
                     let decode_us = std::mem::replace(&mut self.frame_decode_us, 0);
                     let mut sh = self.shared.lock().unwrap();
                     let mut frame = sh.compositor.end_frame(p.frame_id);
                     frame.wire_ms = wire_ms;
                     frame.decode_us = decode_us;
+                    frame.start_at = start_at;
                     frame.end_at = now;
                     sh.frames.push(frame);
                 } else {

@@ -1083,6 +1083,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     return out;
   }
   window.__cells = cellsOf;
+  var r5Trace = { batches: [], lastFirstChunk: 0, lastChunks: 0 };
+  window.__r5_trace = r5Trace;
   function onBinary(buf) {
     bytesIn += buf.byteLength;
     var kind = new DataView(buf).getUint8(0);
@@ -1129,10 +1131,13 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       off += 9 + len;
     }
     var arrived = performance.now(), arrival = ++tileArrival;
+    var firstChunkAt = r5Trace.lastFirstChunk || arrived, chunkCount = r5Trace.lastChunks || 1;
+    r5Trace.lastFirstChunk = 0; r5Trace.lastChunks = 0;
     draw = draw.then(function () {
       return Promise.all(jobs.map(function (j) { return j.bmp ? j.bmp.catch(function () { return null; }) : null; }));
     }).then(function (bitmaps) {
-      lat.decodeMs += performance.now() - arrived; lat.batches++;
+      var decodedAt = performance.now();
+      lat.decodeMs += decodedAt - arrived; lat.batches++;
       if (repair) { clearTileCache(); tileDamaged = false; tileRepairSent = false; }
       var surf = tileSurface(), bad = false;
       jobs.forEach(function (j, i) {
@@ -1208,6 +1213,13 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       }
       if (present && !tileDamaged) {
         tilePresent();
+        var shownAt = performance.now();
+        r5Trace.batches.push({
+          seq: seq, bytes: buf.byteLength, count: count, chunks: chunkCount,
+          firstIn: +firstChunkAt.toFixed(1), lastIn: +arrived.toFixed(1),
+          decoded: +decodedAt.toFixed(1), shown: +shownAt.toFixed(1)
+        });
+        if (r5Trace.batches.length > 24) r5Trace.batches.shift();
         tilePresented = true;
         gstats.frames++;
         painted();
@@ -1321,6 +1333,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     dc.onmessage = function (ev) {
       var chunk = new Uint8Array(ev.data);
       if (!chunk.length) return;
+      if (!parts.length && !(chunk[0] & 2)) { r5Trace.lastFirstChunk = performance.now(); r5Trace.lastChunks = 0; }
+      if (!(chunk[0] & 2)) r5Trace.lastChunks++;
       parts.push(chunk.subarray(1));
       if (!(chunk[0] & 1)) return;
       var total = 0, i;
