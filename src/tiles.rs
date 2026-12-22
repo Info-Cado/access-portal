@@ -635,10 +635,11 @@ impl Tiles {
         // while keeping hashing and PNG/JPEG packing off the session thread.
         self.last_lossy_rects.clear();
         let allow_lossy = !self.lossless_link;
-        let comp = if self.lan && self.lossless_link {
+        // Local network always uses `Fast` (fdeflate, ~4x less CPU than zlib Balanced);
+        // Internet always uses `Balanced` (zlib level 6 + NoFilter on indexed palettes)
+        // because level-9 `High` burns ~4x CPU for only ~2-3% fewer bytes.
+        let comp = if self.lan {
             png::Compression::Fast
-        } else if !self.lan && self.slow_link {
-            png::Compression::High
         } else {
             png::Compression::Balanced
         };

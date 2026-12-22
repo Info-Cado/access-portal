@@ -1369,6 +1369,7 @@ async fn session(
     // from them, and when the host last drew something.
     let mut in_flight: std::collections::VecDeque<(u32, std::time::Instant, usize)> = Default::default();
     let mut link = LinkMeter::default();
+    let mut wan_rtt_s: Option<f64> = None;
     let mut last_update = std::time::Instant::now();
     let text_format = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
     let image_format = [ClipboardFormat::new(ClipboardFormatId::CF_DIB)];
@@ -1413,8 +1414,6 @@ async fn session(
             let need_present = tiles.as_ref().is_some_and(|t| t.needs_present());
             let limit = if frozen || need_present || inflight_bytes < 16 * 1024 {
                 MAX_IN_FLIGHT
-            } else if lan {
-                1
             } else if slow_wan {
                 1
             } else {
@@ -1795,22 +1794,36 @@ async fn session(
                                         if fast { "lossless at once" } else { "as JPEG first" }
                                     );
                                 }
-                            } else if bytes >= WAN_RATE_SAMPLE_BYTES && secs > 0.0 {
-                                let sample = bytes as f64 / secs;
-                                let rate = link.rate.map_or(sample, |r| r * 0.7 + sample * 0.3);
-                                link.rate = Some(rate);
-                                let next_slow = if slow_wan { rate < SLOW_OFF_RATE } else { rate < SLOW_ON_RATE };
-                                if next_slow != slow_wan {
-                                    slow_wan = next_slow;
-                                    batch_bytes = if slow_wan { SLOW_BATCH_BYTES } else { BATCH_BYTES };
-                                    if let Some(t) = tiles.as_mut() {
-                                        t.set_slow_link(slow_wan);
+                            } else if secs > 0.0 {
+                                // Track baseline round-trip time from small/minimum acks
+                                // so WAN throughput divides bytes by actual serialization
+                                // time rather than RTT + serialization (which otherwise
+                                // misclassifies a 5 Mbit/s 80 ms link as < 2 Mbit/s).
+                                wan_rtt_s = Some(match wan_rtt_s {
+                                    None => secs,
+                                    Some(r) if secs < r => secs,
+                                    Some(r) if bytes < 8 * 1024 => r * 0.9 + secs * 0.1,
+                                    Some(r) => r,
+                                });
+                                if bytes >= WAN_RATE_SAMPLE_BYTES {
+                                    let wire_s = (secs - wan_rtt_s.unwrap_or(0.0) * 0.85).max(0.005);
+                                    let sample = bytes as f64 / wire_s;
+                                    let rate = link.rate.map_or(sample, |r| r * 0.7 + sample * 0.3);
+                                    link.rate = Some(rate);
+                                    let next_slow = if slow_wan { rate < SLOW_OFF_RATE } else { rate < SLOW_ON_RATE };
+                                    if next_slow != slow_wan {
+                                        slow_wan = next_slow;
+                                        batch_bytes = if slow_wan { SLOW_BATCH_BYTES } else { BATCH_BYTES };
+                                        if let Some(t) = tiles.as_mut() {
+                                            t.set_slow_link(slow_wan);
+                                        }
+                                        tracing::debug!(
+                                            "internet link measured at {:.1} Mbit/s (rtt {:.0} ms): {}",
+                                            rate * 8.0 / 1e6,
+                                            wan_rtt_s.unwrap_or(0.0) * 1000.0,
+                                            if slow_wan { "slow link" } else { "normal link" }
+                                        );
                                     }
-                                    tracing::debug!(
-                                        "internet link measured at {:.1} Mbit/s: {} compression",
-                                        rate * 8.0 / 1e6,
-                                        if slow_wan { "high" } else { "balanced" }
-                                    );
                                 }
                             }
                         }
