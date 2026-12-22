@@ -814,9 +814,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
         sized = true; canvas.width = m.w; canvas.height = m.h; tileSurf = null; clearTileCache(); cellSeq = {}; fit(); });
     } else if (m.t === "cur") {
-      if (m.k === "png") canvas.style.cursor = "url(data:image/png;base64," + m.d + ") " + m.x + " " + m.y + ", default";
-      else canvas.style.cursor = m.k;
-      setPointerShape(m);
+      applyCursor(m);
     } else if (m.t === "clip") {
       remoteCopied(m.s);
     } else if (m.t === "vstart") {
@@ -973,6 +971,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     overlay.classList.remove("hidden");
     gotFrame = false;
     clearTileCache();
+    cursorCache = {};
     Object.keys(decoders).forEach(function (b) { vstop(+b); });
     setTimeout(function () { if (!closed) startLink(); }, wait);
   }
@@ -1310,8 +1309,24 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // picture (or scroll it when nothing is hidden), three fingers always scroll,
   // three-finger tap middle-clicks.
   var padMode = pref("mouse", true), ARROW = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="28"><path d="M1 1v22l5.5-5 3.6 8.5 3.2-1.4-3.6-8.3H17z" fill="#fff" stroke="#000" stroke-width="1.4"/></svg>');
-  var cursorImg = document.getElementById("cursorImg");
+  var cursorImg = document.getElementById("cursorImg"), cursorCache = {};
   cursorImg.src = ARROW;
+  function applyCursor(m) {
+    if (m.k === "png") {
+      var entry = { css: "url(data:image/png;base64," + m.d + ") " + m.x + " " + m.y + ", default", src: "data:image/png;base64," + m.d, x: m.x, y: m.y };
+      if (typeof m.id === "number") cursorCache[m.id] = entry;
+      canvas.style.cursor = entry.css;
+      setPointerShape(m);
+    } else if (m.k === "ref") {
+      var cached = cursorCache[m.id];
+      if (!cached) return;
+      canvas.style.cursor = cached.css;
+      cursorImg.src = cached.src; cursorImg.style.left = -cached.x + "px"; cursorImg.style.top = -cached.y + "px"; cursorImg.style.visibility = "visible";
+    } else {
+      canvas.style.cursor = m.k;
+      setPointerShape(m);
+    }
+  }
   function setPointerShape(m) {
     if (m.k === "png") { cursorImg.src = "data:image/png;base64," + m.d; cursorImg.style.left = -m.x + "px"; cursorImg.style.top = -m.y + "px"; cursorImg.style.visibility = "visible"; }
     else if (m.k === "none") { cursorImg.style.visibility = "hidden"; }

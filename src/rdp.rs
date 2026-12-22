@@ -1072,6 +1072,7 @@ async fn session(
     let mut redraw_at: Option<std::time::Instant> = None;
     let (mut host_ms, mut portal_ms): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut last_cursor = String::new();
+    let mut cursor_cache = CursorCache::new(32);
     // Diagnostics for the tile path, reported once a second.
     let mut tstat = TileStats::default();
     // Batches on their way (number, when sent, size), the link speed measured
@@ -1778,25 +1779,15 @@ async fn session(
                 | ActiveStageOutput::PointerHidden
                 | ActiveStageOutput::PointerBitmap(_) => {
                     let msg = match &output {
-                        ActiveStageOutput::PointerDefault => Some(json!({"t": "cur", "k": "default"})),
-                        ActiveStageOutput::PointerHidden => Some(json!({"t": "cur", "k": "none"})),
-                        ActiveStageOutput::PointerBitmap(p) if p.width > 0 && p.height > 0 => png(
-                            u32::from(p.width),
-                            u32::from(p.height),
-                            png::ColorType::Rgba,
-                            &p.bitmap_data,
-                        )
-                        .ok()
-                        .map(|data| {
-                            json!({
-                                "t": "cur", "k": "png", "d": STANDARD.encode(data),
-                                "x": p.hotspot_x, "y": p.hotspot_y,
-                            })
-                        }),
+                        ActiveStageOutput::PointerDefault => Some(json!({"t": "cur", "k": "default"}).to_string()),
+                        ActiveStageOutput::PointerHidden => Some(json!({"t": "cur", "k": "none"}).to_string()),
+                        ActiveStageOutput::PointerBitmap(p) if p.width > 0 && p.height > 0 => {
+                            cursor_cache.message(p.width, p.height, p.hotspot_x, p.hotspot_y, &p.bitmap_data)
+                        }
                         _ => None,
                     };
                     // The host re-sends the same shape constantly; only forward changes.
-                    if let Some(msg) = msg.map(|m| m.to_string()) {
+                    if let Some(msg) = msg {
                         if msg != last_cursor {
                             io.send_text(msg.clone()).await?;
                             last_cursor = msg;
@@ -1917,6 +1908,57 @@ async fn session(
                 gfx_report_at = std::time::Instant::now();
             }
         }
+    }
+}
+
+/// Exact SHA-256 cache of pointer shapes mirrored in the browser. Switching
+/// between arrow, I-beam and hand cursors while moving over text sends a 24-byte
+/// reference instead of re-encoding and sending a base64 PNG every time.
+struct CursorCache {
+    slots: Vec<Option<[u8; 32]>>,
+    by_hash: std::collections::HashMap<[u8; 32], u16>,
+    next_slot: usize,
+}
+
+impl CursorCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            slots: vec![None; capacity],
+            by_hash: std::collections::HashMap::with_capacity(capacity),
+            next_slot: 0,
+        }
+    }
+
+    fn key(w: u16, h: u16, hx: u16, hy: u16, rgba: &[u8]) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut hsh = Sha256::new();
+        for v in [w, h, hx, hy] {
+            hsh.update(v.to_le_bytes());
+        }
+        hsh.update(rgba);
+        hsh.finalize().into()
+    }
+
+    fn message(&mut self, w: u16, h: u16, hx: u16, hy: u16, rgba: &[u8]) -> Option<String> {
+        let key = Self::key(w, h, hx, hy, rgba);
+        if let Some(&id) = self.by_hash.get(&key) {
+            return Some(json!({"t": "cur", "k": "ref", "id": id}).to_string());
+        }
+        let data = png(u32::from(w), u32::from(h), png::ColorType::Rgba, rgba).ok()?;
+        let slot = self.next_slot;
+        self.next_slot = (self.next_slot + 1) % self.slots.len();
+        if let Some(old) = self.slots[slot].replace(key) {
+            self.by_hash.remove(&old);
+        }
+        let id = slot as u16;
+        self.by_hash.insert(key, id);
+        Some(
+            json!({
+                "t": "cur", "k": "png", "id": id, "d": STANDARD.encode(data),
+                "x": hx, "y": hy,
+            })
+            .to_string(),
+        )
     }
 }
 
@@ -2298,5 +2340,24 @@ mod tests {
         assert_eq!(device_scale_factor(200), 180);
         // 3840x2160 at 200% == 1920x1080 logical == ~508x286 mm
         assert_eq!(physical_dims_mm(3840, 2160, 200), (508, 286));
+    }
+
+    #[test]
+    fn cursor_cache_deduplicates_alternating_shapes() {
+        let mut cache = CursorCache::new(4);
+        let arrow = vec![255u8; 16 * 16 * 4];
+        let mut ibeam = vec![0u8; 16 * 16 * 4];
+        ibeam[0] = 128;
+
+        let m1 = cache.message(16, 16, 1, 1, &arrow).unwrap();
+        assert!(m1.contains("\"k\":\"png\"") && m1.contains("\"id\":0"));
+        let m2 = cache.message(16, 16, 8, 8, &ibeam).unwrap();
+        assert!(m2.contains("\"k\":\"png\"") && m2.contains("\"id\":1"));
+        // Switching back to arrow and ibeam sends tiny references instead of PNGs.
+        let m3 = cache.message(16, 16, 1, 1, &arrow).unwrap();
+        assert_eq!(m3, "{\"id\":0,\"k\":\"ref\",\"t\":\"cur\"}");
+        let m4 = cache.message(16, 16, 8, 8, &ibeam).unwrap();
+        assert_eq!(m4, "{\"id\":1,\"k\":\"ref\",\"t\":\"cur\"}");
+        assert!(m3.len() * 3 < m1.len());
     }
 }
