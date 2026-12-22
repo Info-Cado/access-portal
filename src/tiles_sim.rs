@@ -444,6 +444,16 @@ fn run_sim(
                 out.worst_visible_px = out.worst_visible_px.max(vb);
                 page.visible.copy_from_slice(&page.surf);
             }
+            if TRACE.with(|t| t.borrow().is_some()) {
+                let mut rgb = Vec::with_capacity(w * h * 3);
+                for px in frame.chunks_exact(4) {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                let mut h = Vec::with_capacity(64);
+                h.extend_from_slice(&Sha256::digest(&rgb));
+                h.extend_from_slice(&Sha256::digest(&page.visible));
+                trace_push(2, &h);
+            }
         }
     }
     out
@@ -530,12 +540,25 @@ fn review_copy_after_decode_failure_and_frame_markers() {
 #[test]
 fn review_random_lan_and_internet() {
     let steps = sim_steps(300);
-    for seed in 0..3u64 {
-        let o = run_sim(seed, true, steps, 64 * 1024 * 1024, 0, false);
-        assert_eq!(o.surf_bad + o.visible_bad, 0, "LAN seed {seed}: {o:?}");
+    let trace_path = std::env::var("REVIEW_TRACE").ok();
+    let mut all_trace = Vec::new();
+    for (lan, seeds, budget, skips) in [
+        (true, 0..3u64, 64 * 1024 * 1024, false),
+        (false, 100..103u64, 48 * 1024, true),
+    ] {
+        for seed in seeds {
+            if trace_path.is_some() {
+                TRACE.with(|t| *t.borrow_mut() = Some(Vec::new()));
+            }
+            let o = run_sim(seed, lan, steps, budget, 0, skips);
+            if let Some(chunk) = TRACE.with(|t| t.borrow_mut().take()) {
+                all_trace.extend_from_slice(&(chunk.len() as u64).to_le_bytes());
+                all_trace.extend_from_slice(&chunk);
+            }
+            assert_eq!(o.surf_bad + o.visible_bad, 0, "lan={lan} seed={seed}: {o:?}");
+        }
     }
-    for seed in 100..103u64 {
-        let o = run_sim(seed, false, steps, 48 * 1024, 0, true);
-        assert_eq!(o.surf_bad + o.visible_bad, 0, "Internet seed {seed}: {o:?}");
+    if let Some(path) = trace_path {
+        std::fs::write(path, all_trace).unwrap();
     }
 }

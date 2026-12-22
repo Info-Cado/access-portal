@@ -98,7 +98,7 @@
   function ok(cond, what) { if (!cond) throw new Error(what); }
   var tests = [];
   function test(name, fn) { tests.push({ name: name, fn: fn }); }
-  var desktop = { prefs: { fit2: "0" } };
+  var desktop = { prefs: { fit: "0" } };
 
   test("1 tap after panning a zoomed picture clicks what is on screen", async function () {
     var P = await open(desktop);
@@ -130,7 +130,7 @@
 
   ["true", "false"].forEach(function (mouse) {
     var mode = mouse === "1" || mouse === "true" ? "Mouse" : "Touch";
-    var prefs = { fit2: "0", mouse: mouse === "true" ? "1" : "0" };
+    var prefs = { fit: "0", mouse: mouse === "true" ? "1" : "0" };
     test("3 " + mode + " mode: tap then hold-and-slide is not a double-click", async function () {
       var P = await open({ prefs: prefs });
       P.clear(); await P.tap(150, 400);
@@ -150,7 +150,7 @@
   });
 
   test("3 Touch mode: a drag presses where the finger started", async function () {
-    var P = await open({ prefs: { fit2: "0", mouse: "0" } });
+    var P = await open({ prefs: { fit: "0", mouse: "0" } });
     var want = P.toSession(150, 400); P.clear();
     P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 230, 470); P.up(1); await sleep(100);
     var p = P.presses()[0];
@@ -251,7 +251,7 @@
   });
 
   test("8 Touch mode: a late second finger zooms, it does not drag", async function () {
-    var P = await open({ prefs: { fit2: "0", mouse: "0" } });
+    var P = await open({ prefs: { fit: "0", mouse: "0" } });
     P.clear(); var s = P.view().s;
     P.down(1, 120, 420); await sleep(30); await P.slide(1, 120, 420, 108, 420, 2);
     P.down(2, 270, 420); await sleep(20);
@@ -334,7 +334,7 @@
   });
 
   test("12 1:1 is one session pixel per screen pixel", async function () {
-    var P = await open({ dpr: 3, prefs: { fit2: "0", view: "one" } });
+    var P = await open({ dpr: 3, prefs: { fit: "0", view: "one" } });
     ok(Math.abs(P.view().s - 1 / 3) < 0.001, "scale " + P.view().s);
   });
 

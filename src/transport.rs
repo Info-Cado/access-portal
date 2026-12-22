@@ -166,34 +166,47 @@ pub type OnOpen = Box<dyn FnOnce(RtcTransport) + Send>;
 /// Events emitted while ICE candidate gathering is in progress.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IceGatherEvent {
-    Candidate,
+    Host,
+    Srflx,
+    Relay,
     Complete,
 }
 
-/// Wait for ICE gathering to finish, or finish shortly after the last candidate
-/// arrives so an unreachable STUN server does not stall connection setup.
+/// Wait for ICE gathering to finish, or finish shortly after the expected
+/// candidate types (`srflx` when STUN is configured, `relay` when TURN is
+/// configured) arrive so slow mobile STUN/TURN allocations are not cut off
+/// while an unreachable STUN server still cannot stall forever.
 async fn wait_for_ice_gathering(
     rx: &mut mpsc::Receiver<IceGatherEvent>,
-    quiet_after_candidate: std::time::Duration,
+    need_srflx: bool,
+    need_relay: bool,
+    quiet_after_ready: std::time::Duration,
     max_wait: std::time::Duration,
 ) {
     let deadline = tokio::time::Instant::now() + max_wait;
-    let mut got_candidate = false;
+    let mut got_any = false;
+    let mut got_srflx = false;
+    let mut got_relay = false;
     loop {
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return;
         }
+        let ready = got_any && (!need_srflx || got_srflx) && (!need_relay || got_relay);
         let remaining = deadline - now;
-        let wait = if got_candidate { remaining.min(quiet_after_candidate) } else { remaining };
+        let wait = if ready { remaining.min(quiet_after_ready) } else { remaining };
         match tokio::time::timeout(wait, rx.recv()).await {
             Ok(Some(IceGatherEvent::Complete)) | Ok(None) => return,
-            Ok(Some(IceGatherEvent::Candidate)) => got_candidate = true,
-            Err(_) => {
-                // Timed out: either max_wait elapsed or quiet_after_candidate
-                // elapsed after at least one candidate arrived.
-                return;
+            Ok(Some(IceGatherEvent::Host)) => got_any = true,
+            Ok(Some(IceGatherEvent::Srflx)) => {
+                got_any = true;
+                got_srflx = true;
             }
+            Ok(Some(IceGatherEvent::Relay)) => {
+                got_any = true;
+                got_relay = true;
+            }
+            Err(_) => return,
         }
     }
 }
@@ -208,8 +221,13 @@ struct Handler {
 
 #[async_trait]
 impl PeerConnectionEventHandler for Handler {
-    async fn on_ice_candidate(&self, _event: RTCPeerConnectionIceEvent) {
-        let _ = self.gathered.try_send(IceGatherEvent::Candidate);
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        let ev = match format!("{:?}", event.candidate.typ).as_str() {
+            "Srflx" => IceGatherEvent::Srflx,
+            "Relay" => IceGatherEvent::Relay,
+            _ => IceGatherEvent::Host,
+        };
+        let _ = self.gathered.try_send(ev);
     }
 
     async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
@@ -295,6 +313,19 @@ pub async fn answer_offer(
     let registry = register_default_interceptors(Registry::new(), &mut media)
         .map_err(|e| anyhow!("webrtc setup: {e}"))?;
 
+    let need_srflx = ice_servers.iter().any(|s| {
+        s.urls.iter().any(|u| {
+            let l = u.to_ascii_lowercase();
+            l.starts_with("stun:") || l.starts_with("stuns:") || l.starts_with("turn:") || l.starts_with("turns:")
+        })
+    });
+    let need_relay = ice_servers.iter().any(|s| {
+        s.urls.iter().any(|u| {
+            let l = u.to_ascii_lowercase();
+            l.starts_with("turn:") || l.starts_with("turns:")
+        })
+    });
+
     let pc = PeerConnectionBuilder::new()
         .with_configuration(RTCConfigurationBuilder::new().with_ice_servers(ice_servers).build())
         .with_media_engine(media)
@@ -315,13 +346,14 @@ pub async fn answer_offer(
     let answer = pc.create_answer(None).await.map_err(|e| anyhow!("creating answer: {e}"))?;
     pc.set_local_description(answer).await.map_err(|e| anyhow!("applying answer: {e}"))?;
 
-    // Non-trickle: wait for gathering to complete, or return 350 ms after the
-    // last candidate (1200 ms hard cap) so slow/blocked STUN does not add 3 s
-    // to every connection.
+    // Non-trickle: wait for gathering to complete, or return 400 ms after the
+    // expected candidate types arrive (2500 ms hard cap).
     wait_for_ice_gathering(
         &mut gathered_rx,
-        std::time::Duration::from_millis(350),
-        std::time::Duration::from_millis(1200),
+        need_srflx,
+        need_relay,
+        std::time::Duration::from_millis(400),
+        std::time::Duration::from_millis(2500),
     )
     .await;
     let local = pc.local_description().await.ok_or_else(|| anyhow!("no local description"))?;
@@ -419,15 +451,23 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         tx.send(IceGatherEvent::Complete).await.unwrap();
         let t0 = Instant::now();
-        wait_for_ice_gathering(&mut rx, Duration::from_millis(50), Duration::from_secs(2)).await;
+        wait_for_ice_gathering(&mut rx, true, true, Duration::from_millis(50), Duration::from_secs(2)).await;
         assert!(t0.elapsed() < Duration::from_millis(100));
 
-        // Case 2: Candidate arrives, then STUN stalls -> finishes at quiet window, not max_wait.
+        // Case 2: Expected srflx arrives -> finishes at quiet window, not max_wait.
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-        tx.send(IceGatherEvent::Candidate).await.unwrap();
+        tx.send(IceGatherEvent::Host).await.unwrap();
+        tx.send(IceGatherEvent::Srflx).await.unwrap();
         let t0 = Instant::now();
-        wait_for_ice_gathering(&mut rx, Duration::from_millis(60), Duration::from_secs(2)).await;
+        wait_for_ice_gathering(&mut rx, true, false, Duration::from_millis(60), Duration::from_secs(2)).await;
         let elapsed = t0.elapsed();
         assert!(elapsed >= Duration::from_millis(50) && elapsed < Duration::from_millis(500), "got {elapsed:?}");
+
+        // Case 3: Only Host arrives while Relay is still needed -> waits for Relay instead of cutting off early.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        tx.send(IceGatherEvent::Host).await.unwrap();
+        let t0 = Instant::now();
+        wait_for_ice_gathering(&mut rx, true, true, Duration::from_millis(30), Duration::from_millis(140)).await;
+        assert!(t0.elapsed() >= Duration::from_millis(120), "must not cut off TURN before max_wait");
     }
 }

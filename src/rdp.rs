@@ -151,9 +151,8 @@ const SLOW_OFF_RATE: f64 = 375_000.0; // 3 Mbit/s
 /// Batches smaller than this say more about the round trip than the speed.
 const RATE_SAMPLE_BYTES: usize = 128 * 1024;
 const WAN_RATE_SAMPLE_BYTES: usize = 32 * 1024;
-/// How many batches may be on their way to the browser at once. With the
-/// unordered direct channel, a lost batch is resent without blocking the others,
-/// so a few in flight keeps a high-latency link busy without bloating it.
+/// How many batches may be on their way to the browser at once. Keeping a few
+/// in flight keeps a high-latency link busy without bloating queues.
 const MAX_IN_FLIGHT: u32 = 4;
 
 /// Largest clipboard text carried in either direction.
@@ -166,11 +165,15 @@ const FILE_CHUNK: u32 = 256 * 1024;
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 /// Maximum single-session dimensions that stay within both MS-RDPEDISP and
-/// H.264 High Profile Level 5.2 (4096x2304 / 36,864 macroblocks, covering 4K
-/// 3840x2160, 4K 16:10 3840x2400, DCI 4K 4096x2160, and portrait phones).
+/// H.264 High Profile Level 5.2 (4096x2400 and <= 36,864 macroblocks, covering
+/// 4K 3840x2160, 4K 16:10 3840x2400, DCI 4K 4096x2160, and portrait phones).
 const MAX_WIDTH: u32 = 4096;
 const MAX_HEIGHT: u32 = 2400;
-const MAX_AREA: u64 = 4096 * 2304;
+const MAX_MACROBLOCKS: u64 = 36_864;
+const MAX_AREA: u64 = MAX_MACROBLOCKS * 256;
+/// Maximum combined multi-monitor desktop width and area (two 4K screens).
+const MAX_TOTAL_WIDTH: u32 = 8192;
+const MAX_TOTAL_AREA: u64 = 2 * MAX_AREA;
 const MIN_DIM: u32 = 320;
 
 /// Valid Windows Remote Desktop DPI scale steps (percent).
@@ -231,12 +234,70 @@ pub fn sane_size_and_scale(w: u32, h: u32, scale: Option<u32>) -> (u16, u16, Opt
     }
     fw *= ratio;
     fh *= ratio;
-    let cw = (fw.round() as u32).clamp(MIN_DIM, MAX_WIDTH) as u16;
-    let ch = (fh.round() as u32).clamp(MIN_DIM, MAX_HEIGHT) as u16;
-    let out_w = (cw & !3).max(MIN_DIM as u16);
-    let out_h = (ch & !1).max(MIN_DIM as u16);
-    let out_scale = scale.map(|s| snap_scale_factor((f64::from(s) * ratio).round() as u32));
-    (out_w, out_h, out_scale)
+    let cw = (fw.round() as u32).clamp(MIN_DIM, MAX_WIDTH);
+    let ch = (fh.round() as u32).clamp(MIN_DIM, MAX_HEIGHT);
+    let mut out_w = (cw & !3).max(MIN_DIM);
+    let mut out_h = (ch & !1).max(MIN_DIM);
+    let mut mb_ratio = ratio;
+    while u64::from(out_w.div_ceil(16)) * u64::from(out_h.div_ceil(16)) > MAX_MACROBLOCKS {
+        let mbs = u64::from(out_w.div_ceil(16)) * u64::from(out_h.div_ceil(16));
+        let shrink = (MAX_MACROBLOCKS as f64 / mbs as f64).sqrt();
+        let mut nw = ((f64::from(out_w) * shrink).floor() as u32 & !3).max(MIN_DIM);
+        let mut nh = ((f64::from(out_h) * shrink).floor() as u32 & !1).max(MIN_DIM);
+        if nw == out_w && nh == out_h {
+            if out_w >= out_h && out_w > MIN_DIM {
+                nw -= 4;
+            } else if out_h > MIN_DIM {
+                nh -= 2;
+            } else {
+                break;
+            }
+        }
+        out_w = nw;
+        out_h = nh;
+        mb_ratio *= shrink;
+    }
+    let out_scale = scale.map(|s| snap_scale_factor((f64::from(s) * mb_ratio).round() as u32));
+    (out_w as u16, out_h as u16, out_scale)
+}
+
+/// Clamp a list of side-by-side monitors so each stays within Level 5.2
+/// macroblocks and the combined desktop fits within `MAX_TOTAL_WIDTH` and
+/// `MAX_TOTAL_AREA`.
+fn clamp_monitors(raw: Vec<(u32, u32)>, scales: &[u32], default_scale: u32) -> Vec<(u32, u32, u32)> {
+    let mut monitors: Vec<(u32, u32, u32)> = raw
+        .into_iter()
+        .take(4)
+        .enumerate()
+        .map(|(i, (w, h))| {
+            let req_sc = scales.get(i).copied().unwrap_or(default_scale);
+            let (w, h, out_sc) = sane_size_and_scale(w, h, Some(req_sc));
+            (u32::from(w), u32::from(h), out_sc.unwrap_or(100))
+        })
+        .collect();
+    if monitors.len() <= 1 {
+        return monitors;
+    }
+    let tot_w: u32 = monitors.iter().map(|m| m.0).sum();
+    let tot_h: u32 = monitors.iter().map(|m| m.1).max().unwrap_or(MIN_DIM);
+    let mut cap = 1.0f64;
+    if tot_w > MAX_TOTAL_WIDTH {
+        cap = cap.min(f64::from(MAX_TOTAL_WIDTH) / f64::from(tot_w));
+    }
+    let area = u64::from(tot_w) * u64::from(tot_h);
+    if area > MAX_TOTAL_AREA {
+        cap = cap.min((MAX_TOTAL_AREA as f64 / area as f64).sqrt());
+    }
+    if cap < 1.0 {
+        for m in &mut monitors {
+            let nw = ((f64::from(m.0) * cap).floor() as u32).max(MIN_DIM);
+            let nh = ((f64::from(m.1) * cap).floor() as u32).max(MIN_DIM);
+            let nsc = (f64::from(m.2) * cap).round() as u32;
+            let (w, h, s) = sane_size_and_scale(nw, nh, Some(nsc));
+            *m = (u32::from(w), u32::from(h), s.unwrap_or(100));
+        }
+    }
+    monitors
 }
 
 #[derive(Deserialize)]
@@ -1757,11 +1818,7 @@ async fn session(
                     Some(ClientMsg::Monitors { m, sc }) => {
                         // Two (or more) monitors side by side; one goes back to a plain resize.
                         let scales = sc.unwrap_or_default();
-                        let monitors: Vec<(u32, u32, u32)> = m.into_iter().take(4).enumerate().map(|(i, (w, h))| {
-                            let req_sc = scales.get(i).copied().unwrap_or(current_scale);
-                            let (w, h, out_sc) = sane_size_and_scale(w, h, Some(req_sc));
-                            (u32::from(w), u32::from(h), out_sc.unwrap_or(100))
-                        }).collect();
+                        let monitors = clamp_monitors(m, &scales, current_scale);
                         let frame = if monitors.len() <= 1 {
                             let (w, h, s) = monitors
                                 .first()
@@ -2509,10 +2566,18 @@ mod tests {
         // and adjusts scale factor proportionally so UI keeps the same physical size.
         let (w, h, sc) = sane_size_and_scale(5120, 2880, Some(200));
         assert!(u32::from(w) <= MAX_WIDTH && u32::from(h) <= MAX_HEIGHT);
-        assert!(u64::from(w) * u64::from(h) <= MAX_AREA);
+        assert!(u64::from(w.div_ceil(16)) * u64::from(h.div_ceil(16)) <= MAX_MACROBLOCKS);
+        // Edge case that used to exceed 36,864 MBs despite pixel area <= 4096*2304.
+        let (ew, eh) = sane_size(3924, 2397);
+        assert!(u64::from(ew.div_ceil(16)) * u64::from(eh.div_ceil(16)) <= MAX_MACROBLOCKS);
         // Aspect ratio preserved (16:9 within rounding).
         assert!(((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() < 0.02);
         assert_eq!(sc, Some(150));
+        // Multi-monitor total area cap: four 4K screens scale down cleanly.
+        let m4 = clamp_monitors(vec![(3840, 2160); 4], &[200; 4], 200);
+        let tw: u32 = m4.iter().map(|m| m.0).sum();
+        let th: u32 = m4.iter().map(|m| m.1).max().unwrap();
+        assert!(tw <= MAX_TOTAL_WIDTH && u64::from(tw) * u64::from(th) <= MAX_TOTAL_AREA);
     }
 
     #[test]
