@@ -588,6 +588,19 @@ fn encode(rgb: &[u8], w: usize, h: usize, allow_lossy: bool) -> Option<(u8, Vec<
     png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Balanced).map(|d| (FMT_PNG, d))
 }
 
+/// Losslessly encode a 24-bit RGB rectangle as a PNG, using an indexed palette
+/// with `NoFilter` whenever the rectangle has at most 256 colours (typical for
+/// UI, text, and ClearCodec/Planar EGFX regions) and fast RGB PNG otherwise.
+pub fn encode_lossless_png(rgb: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || rgb.len() != w * h * 3 {
+        return None;
+    }
+    if let Some((palette, indices)) = extract_palette(rgb, w, h) {
+        return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), png::Compression::Fast);
+    }
+    png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)
+}
+
 fn png_image(
     w: usize,
     h: usize,
@@ -967,5 +980,34 @@ mod tests {
         assert!(!tiles.has_lossy());
         browser.apply_batch(&b3);
         browser.assert_matches_rgba(&frame);
+    }
+
+    #[test]
+    fn encode_lossless_png_round_trips_ui_and_photo_exact() {
+        // UI palette case (<=256 colours)
+        let (w, h) = (128usize, 64usize);
+        let mut ui_rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let c = if (x + y) % 13 == 0 { [20u8, 30, 40] } else { [255, 255, 255] };
+                ui_rgb.extend_from_slice(&c);
+            }
+        }
+        let ui_png = encode_lossless_png(&ui_rgb, w, h).unwrap();
+        let (dw, dh, decoded) = decode_png_rgb(&ui_png);
+        assert_eq!((dw, dh), (w, h));
+        assert_eq!(decoded, ui_rgb);
+
+        // Full-colour (>256 colours) case
+        let mut photo_rgb = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                photo_rgb.extend_from_slice(&[((x * 3) & 0xff) as u8, ((y * 5) & 0xff) as u8, (((x + y) * 7) & 0xff) as u8]);
+            }
+        }
+        let photo_png = encode_lossless_png(&photo_rgb, w, h).unwrap();
+        let (pw, ph, pdecoded) = decode_png_rgb(&photo_png);
+        assert_eq!((pw, ph), (w, h));
+        assert_eq!(pdecoded, photo_rgb);
     }
 }

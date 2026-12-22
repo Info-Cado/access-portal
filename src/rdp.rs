@@ -742,18 +742,59 @@ fn png(width: u32, height: u32, color: png::ColorType, data: &[u8]) -> anyhow::R
     Ok(out)
 }
 
+/// Encode one graphics-pipeline H.264 picture message (binary kind `5`).
+///
+/// Format (little endian):
+///   `[5][surface u16][flags u8][rects u16][frame_id u32 if flags & 4]`
+///   `[x, y, w, h u16 each rect][Annex B bytes]`
+///   flags: `1` = draw, `2` = keyframe, `4` = fused EndFrame follows immediately
+fn encode_gfx_video(
+    surface: u16,
+    draw: bool,
+    key: bool,
+    rects: &[crate::gfx::Rect],
+    data: &[u8],
+    end_frame: Option<u32>,
+) -> Vec<u8> {
+    let mut flags = u8::from(draw) | (u8::from(key) << 1);
+    let extra = if end_frame.is_some() {
+        flags |= 4;
+        4
+    } else {
+        0
+    };
+    let mut msg = Vec::with_capacity(6 + extra + rects.len() * 8 + data.len());
+    msg.push(5);
+    msg.extend_from_slice(&surface.to_le_bytes());
+    msg.push(flags);
+    msg.extend_from_slice(&(rects.len() as u16).to_le_bytes());
+    if let Some(id) = end_frame {
+        msg.extend_from_slice(&id.to_le_bytes());
+    }
+    for &(x, y, w, h) in rects {
+        for v in [x, y, w, h] {
+            msg.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    msg.extend_from_slice(data);
+    msg
+}
+
 /// Graphics-pipeline operations to the browser. Consecutive commands go as one
 /// JSON message; pictures and pixels as binary messages between them, so the
-/// browser sees everything in Windows' order.
+/// browser sees everything in Windows' order. When an `EndFrame` immediately
+/// follows a video picture, its frame id is fused into the binary header so
+/// every video frame saves one JSON message and transport round-trip.
 ///
 /// Binary formats (little endian):
-///   H.264 picture: [5][surface u16][flags u8: 1 = draw, 2 = keyframe][rects u16]
-///                  [x, y, w, h u16 each rect][Annex B bytes]
-///   pixels:        [6][surface u16][x u16][y u16][w u16][h u16][PNG]
+///   H.264 picture: `[5][surface u16][flags u8: 1 = draw, 2 = keyframe, 4 = fused EndFrame]`
+///                  `[rects u16][frame_id u32 if flags & 4][x, y, w, h u16 each rect][Annex B bytes]`
+///   pixels:        `[6][surface u16][x u16][y u16][w u16][h u16][PNG]`
 async fn send_gfx_ops(io: &mut dyn Transport, ops: Vec<crate::gfx::Op>) -> anyhow::Result<()> {
     use crate::gfx::Op;
     let mut batch: Vec<serde_json::Value> = Vec::new();
-    for op in ops {
+    let mut iter = ops.into_iter().peekable();
+    while let Some(op) = iter.next() {
         let json = match op {
             Op::Reset { width, height } => json!({"o": "reset", "w": width, "h": height}),
             Op::CreateSurface { id, width, height } => json!({"o": "cs", "id": id, "w": width, "h": height}),
@@ -772,28 +813,28 @@ async fn send_gfx_ops(io: &mut dyn Transport, ops: Vec<crate::gfx::Op>) -> anyho
                 if !batch.is_empty() {
                     send_json(io, json!({"t": "g", "ops": std::mem::take(&mut batch)})).await?;
                 }
-                let mut msg = Vec::with_capacity(6 + rects.len() * 8 + data.len());
-                msg.push(5);
-                msg.extend_from_slice(&surface.to_le_bytes());
-                msg.push(u8::from(draw) | (u8::from(key) << 1));
-                msg.extend_from_slice(&(rects.len() as u16).to_le_bytes());
-                for (x, y, w, h) in rects {
-                    for v in [x, y, w, h] {
-                        msg.extend_from_slice(&v.to_le_bytes());
+                let fused_end = if matches!(iter.peek(), Some(Op::EndFrame { .. })) {
+                    match iter.next() {
+                        Some(Op::EndFrame { id }) => Some(id),
+                        _ => None,
                     }
-                }
-                msg.extend_from_slice(&data);
+                } else {
+                    None
+                };
+                let msg = encode_gfx_video(surface, draw, key, &rects, &data, fused_end);
                 io.send_binary(msg).await?;
                 continue;
             }
-            Op::Pixels { surface, rect: (x, y, w, h), rgba } => {
+            Op::Pixels { surface, rect: (x, y, w, h), rgb } => {
                 if !batch.is_empty() {
                     send_json(io, json!({"t": "g", "ops": std::mem::take(&mut batch)})).await?;
                 }
                 if w == 0 || h == 0 {
                     continue;
                 }
-                let image = png(u32::from(w), u32::from(h), png::ColorType::Rgba, &rgba)?;
+                let Some(image) = crate::tiles::encode_lossless_png(&rgb, usize::from(w), usize::from(h)) else {
+                    continue;
+                };
                 let mut msg = Vec::with_capacity(11 + image.len());
                 msg.push(6);
                 for v in [surface, x, y, w, h] {
@@ -1894,12 +1935,17 @@ async fn session(
                 send_gfx_ops(io, ops).await?;
             }
             if gfx_report_at.elapsed() >= Duration::from_secs(1) {
+                let s = std::mem::take(&mut shared.lock().unwrap().stats);
                 if gfx_in > 0 {
                     gfx_react.sort_by(f64::total_cmp);
                     tracing::debug!(
-                        "graphics: {gfx_in} frames from Windows, {gfx_acked} drawn, browser draw+ack {:.1} ms avg, {} KB video, {moves_in} mouse moves in, input -> next frame median {:.0} ms",
+                        "graphics: {gfx_in} frames from Windows, {gfx_acked} drawn, browser draw+ack {:.1} ms avg, {} KB video (420:{} main:{} aux:{} pix:{} KB), {moves_in} mouse moves in, input -> next frame median {:.0} ms",
                         if gfx_acked > 0 { gfx_ack_ms / f64::from(gfx_acked) } else { 0.0 },
                         gfx_bytes / 1024,
+                        s.avc420_bytes / 1024,
+                        s.avc444_main_bytes / 1024,
+                        s.avc444_aux_bytes / 1024,
+                        s.pixels_bytes / 1024,
                         gfx_react.get(gfx_react.len() / 2).copied().unwrap_or(0.0)
                     );
                     gfx_react.clear();
@@ -2359,5 +2405,74 @@ mod tests {
         let m4 = cache.message(16, 16, 8, 8, &ibeam).unwrap();
         assert_eq!(m4, "{\"id\":1,\"k\":\"ref\",\"t\":\"cur\"}");
         assert!(m3.len() * 3 < m1.len());
+    }
+
+    #[test]
+    fn gfx_video_fuses_end_frame_cleanly() {
+        let rects = vec![(0u16, 0u16, 1920u16, 1080u16)];
+        let nal = vec![0u8, 0, 0, 1, 0x65, 0x88];
+
+        let unfused = encode_gfx_video(7, true, true, &rects, &nal, None);
+        assert_eq!(unfused[0], 5);
+        assert_eq!(u16::from_le_bytes([unfused[1], unfused[2]]), 7);
+        assert_eq!(unfused[3], 3); // draw (1) | key (2)
+        assert_eq!(u16::from_le_bytes([unfused[4], unfused[5]]), 1);
+        assert_eq!(&unfused[6 + 8..], &nal[..]);
+
+        let fused = encode_gfx_video(7, true, false, &rects, &nal, Some(42));
+        assert_eq!(fused[0], 5);
+        assert_eq!(fused[3], 5); // draw (1) | fused EndFrame (4)
+        assert_eq!(u16::from_le_bytes([fused[4], fused[5]]), 1);
+        assert_eq!(u32::from_le_bytes([fused[6], fused[7], fused[8], fused[9]]), 42);
+        assert_eq!(&fused[10 + 8..], &nal[..]);
+    }
+
+    #[tokio::test]
+    async fn send_gfx_ops_fuses_adjacent_video_and_end_frame() {
+        struct RecordingTransport {
+            texts: Vec<String>,
+            bins: Vec<Vec<u8>>,
+        }
+        #[async_trait::async_trait]
+        impl Transport for RecordingTransport {
+            async fn recv(&mut self) -> Incoming {
+                Incoming::Closed
+            }
+            async fn send_text(&mut self, text: String) -> anyhow::Result<()> {
+                self.texts.push(text);
+                Ok(())
+            }
+            async fn send_binary(&mut self, data: Vec<u8>) -> anyhow::Result<()> {
+                self.bins.push(data);
+                Ok(())
+            }
+            async fn close(&mut self) {}
+        }
+
+        let mut io = RecordingTransport { texts: Vec::new(), bins: Vec::new() };
+        let ops = vec![
+            crate::gfx::Op::Video {
+                surface: 1,
+                draw: true,
+                key: true,
+                rects: vec![(0, 0, 1280, 720)],
+                data: vec![0, 0, 0, 1, 0x65],
+            },
+            crate::gfx::Op::Video {
+                surface: 1,
+                draw: false,
+                key: false,
+                rects: vec![],
+                data: vec![0, 0, 0, 1, 0x41],
+            },
+            crate::gfx::Op::EndFrame { id: 99 },
+        ];
+        send_gfx_ops(&mut io, ops).await.unwrap();
+        // Zero JSON messages needed: stream1 is unfused, stream2 fuses EndFrame(99).
+        assert!(io.texts.is_empty(), "expected no separate ef JSON message, got {:?}", io.texts);
+        assert_eq!(io.bins.len(), 2);
+        assert_eq!(io.bins[0][3] & 4, 0, "first video op is not fused");
+        assert_eq!(io.bins[1][3] & 4, 4, "second video op fuses EndFrame");
+        assert_eq!(u32::from_le_bytes(io.bins[1][6..10].try_into().unwrap()), 99);
     }
 }

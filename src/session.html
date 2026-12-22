@@ -665,7 +665,20 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function gsurface(id, w, h) {
     var c = document.createElement("canvas");
     c.width = w; c.height = h;
-    return { w: w, h: h, canvas: c, ctx: c.getContext("2d", { alpha: false }), mapped: false, x: 0, y: 0 };
+    return { w: w, h: h, canvas: c, ctx: c.getContext("2d", { alpha: false }), mapped: false, x: 0, y: 0, dirty: null };
+  }
+  function markGfxDirty(s, x, y, w, h) {
+    if (!s || w <= 0 || h <= 0) return;
+    var x0 = Math.max(0, Math.floor(x)), y0 = Math.max(0, Math.floor(y));
+    var x1 = Math.min(s.w, Math.ceil(x + w)), y1 = Math.min(s.h, Math.ceil(y + h));
+    if (x1 <= x0 || y1 <= y0) return;
+    if (!s.dirty) s.dirty = [x0, y0, x1, y1];
+    else {
+      if (x0 < s.dirty[0]) s.dirty[0] = x0;
+      if (y0 < s.dirty[1]) s.dirty[1] = y0;
+      if (x1 > s.dirty[2]) s.dirty[2] = x1;
+      if (y1 > s.dirty[3]) s.dirty[3] = y1;
+    }
   }
   function gdecoder(sid) {
     var d = gdec[sid];
@@ -686,7 +699,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
           c.beginPath();
           for (var i = 0; i < w.rects.length; i++) {
             var r = w.rects[i];
-            if (r[2] > 0 && r[3] > 0) c.rect(r[0], r[1], r[2], r[3]);
+            if (r[2] > 0 && r[3] > 0) {
+              c.rect(r[0], r[1], r[2], r[3]);
+              markGfxDirty(s, r[0], r[1], r[2], r[3]);
+            }
           }
           c.clip();
           c.drawImage(frame, 0, 0);
@@ -709,29 +725,50 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     gdec[sid] = d;
     return d;
   }
+  function gfinishFrame(id) {
+    gpresent();
+    send({ t: "fa", id: id });
+    gstats.frames++; gstats.lastFrameAt = performance.now();
+    if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+  }
   function gvideo(buf) {
-    var v = new DataView(buf), sid = v.getUint16(1, true), flags = v.getUint8(3), n = v.getUint16(4, true), off = 6, rects = [];
+    var v = new DataView(buf), sid = v.getUint16(1, true), flags = v.getUint8(3), n = v.getUint16(4, true);
+    var endFrame = (flags & 4) !== 0 ? v.getUint32(6, true) : null;
+    var off = endFrame !== null ? 10 : 6, rects = [];
     for (var i = 0; i < n; i++, off += 8) rects.push([v.getUint16(off, true), v.getUint16(off + 2, true), v.getUint16(off + 4, true), v.getUint16(off + 6, true)]);
     var data = new Uint8Array(buf, off), key = (flags & 2) !== 0, draw = (flags & 1) !== 0, arrived = performance.now();
     gqueue(function () {
       gstats.queueMs += performance.now() - arrived; gstats.queued++;
       var d = gdecoder(sid);
-      if (!d.started && !key) return;     // a decoder must begin at a keyframe
+      if (!d.started && !key) {
+        if (endFrame !== null) gfinishFrame(endFrame);
+        return;                           // a decoder must begin at a keyframe
+      }
       d.started = true;
       // Decoders may hold a picture back until the next one arrives. Pictures that
       // are not drawn (AVC444 auxiliary views) never hold the queue; a drawn one
-      // holds it briefly so later commands paint over it in the right order.
+      // holds it so later commands paint over it in the right order and the frame
+      // is presented whole.
       gstats.maxDecoderQueue = Math.max(gstats.maxDecoderQueue, d.dec.decodeQueueSize, d.waiting.length);
       var entry = { draw: draw, rects: rects, done: function () {}, at: performance.now() };
       d.waiting.push(entry);
       try {
         d.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: (gts += 16667), data: data }));
-      } catch (e) { d.waiting.splice(d.waiting.indexOf(entry), 1); return; }
-      if (!draw) return;
+      } catch (e) {
+        d.waiting.splice(d.waiting.indexOf(entry), 1);
+        if (endFrame !== null) gfinishFrame(endFrame);
+        return;
+      }
+      if (!draw) {
+        if (endFrame !== null) gfinishFrame(endFrame);
+        return;
+      }
       return new Promise(function (resolve) {
         var settled = false;
         entry.done = function () { if (!settled) { settled = true; resolve(); } };
-        setTimeout(function () { if (!settled) { gstats.timeouts++; entry.late = true; entry.done(); } }, 40);
+        setTimeout(function () { if (!settled) { gstats.timeouts++; entry.late = true; entry.done(); } }, 250);
+      }).then(function () {
+        if (endFrame !== null) gfinishFrame(endFrame);
       });
     });
   }
@@ -740,16 +777,34 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var blob = new Blob([new Uint8Array(buf, 11)], { type: "image/png" });
     var bmp = createImageBitmap(blob);   // decode starts now, drawing waits its turn
     gqueue(function () {
-      return bmp.then(function (b) { var s = gsurf[sid]; if (s) s.ctx.drawImage(b, x, y); if (b.close) b.close(); });
+      return bmp.then(function (b) {
+        var s = gsurf[sid];
+        if (s) { s.ctx.drawImage(b, x, y); markGfxDirty(s, x, y, b.width, b.height); }
+        if (b.close) b.close();
+      });
     });
   }
-  // Show the finished frame: copy every mapped surface to the visible canvas.
-  function gpresent() {
-    for (var id in gsurf) {
-      var s = gsurf[id];
+  // Show the finished frame: copy mapped surfaces to the visible canvas.
+  // When a single unscaled surface is mapped (the standard desktop case), copy
+  // only its dirty bounding box to avoid redundant full-4K GPU blits.
+  function gpresent(full) {
+    var mappedCount = 0;
+    for (var id in gsurf) { if (gsurf[id].mapped) mappedCount++; }
+    var useDirty = !full && mappedCount === 1;
+    for (var sid in gsurf) {
+      var s = gsurf[sid];
       if (!s.mapped) continue;
-      if (s.tw && s.th && (s.tw !== s.w || s.th !== s.h)) ctx.drawImage(s.canvas, 0, 0, s.w, s.h, s.x, s.y, s.tw, s.th);
-      else ctx.drawImage(s.canvas, s.x, s.y);
+      if (s.tw && s.th && (s.tw !== s.w || s.th !== s.h)) {
+        ctx.drawImage(s.canvas, 0, 0, s.w, s.h, s.x, s.y, s.tw, s.th);
+      } else if (useDirty) {
+        if (s.dirty) {
+          var d = s.dirty, dw = d[2] - d[0], dh = d[3] - d[1];
+          if (dw > 0 && dh > 0) ctx.drawImage(s.canvas, d[0], d[1], dw, dh, s.x + d[0], s.y + d[1], dw, dh);
+        }
+      } else {
+        ctx.drawImage(s.canvas, s.x, s.y);
+      }
+      s.dirty = null;
     }
     painted();
   }
@@ -768,15 +823,19 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         // (see gpresent), so a half-drawn frame is never on screen.
         s = gsurf[o.id]; if (!s) return;
         s.mapped = true; s.x = o.x; s.y = o.y; s.tw = o.tw || 0; s.th = o.th || 0;
+        markGfxDirty(s, 0, 0, s.w, s.h);
         return;
       case "fill":
         s = gsurf[o.s]; if (!s) return;
         s.ctx.fillStyle = "rgb(" + o.c[0] + "," + o.c[1] + "," + o.c[2] + ")";
-        o.r.forEach(function (r) { s.ctx.fillRect(r[0], r[1], r[2], r[3]); });
+        o.r.forEach(function (r) { s.ctx.fillRect(r[0], r[1], r[2], r[3]); markGfxDirty(s, r[0], r[1], r[2], r[3]); });
         return;
       case "copy":
         var src = gsurf[o.f]; s = gsurf[o.s]; if (!src || !s || !o.r[2] || !o.r[3]) return;
-        o.p.forEach(function (p) { s.ctx.drawImage(src.canvas, o.r[0], o.r[1], o.r[2], o.r[3], p[0], p[1], o.r[2], o.r[3]); });
+        o.p.forEach(function (p) {
+          s.ctx.drawImage(src.canvas, o.r[0], o.r[1], o.r[2], o.r[3], p[0], p[1], o.r[2], o.r[3]);
+          markGfxDirty(s, p[0], p[1], o.r[2], o.r[3]);
+        });
         return;
       case "tc":
         s = gsurf[o.s]; if (!s || !o.r[2] || !o.r[3]) return;
@@ -786,17 +845,14 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         });
       case "fc":
         s = gsurf[o.s]; var b = gcache[o.slot]; if (!s || !b) return;
-        o.p.forEach(function (p) { s.ctx.drawImage(b, p[0], p[1]); });
+        o.p.forEach(function (p) { s.ctx.drawImage(b, p[0], p[1]); markGfxDirty(s, p[0], p[1], b.width, b.height); });
         return;
       case "ev":
         if (gcache[o.slot] && gcache[o.slot].close) gcache[o.slot].close();
         delete gcache[o.slot];
         return;
       case "ef":
-        gpresent();
-        send({ t: "fa", id: o.id });
-        gstats.frames++; gstats.lastFrameAt = performance.now();
-        if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+        gfinishFrame(o.id);
         return;
     }
   }
@@ -2277,7 +2333,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       fit();
       // Repaint the visible canvas from the authoritative offscreen surface so no stale pixels linger.
       if (tileSurf) tilePresent();
-      else if (Object.keys(gsurf).length) gpresent();
+      else if (Object.keys(gsurf).length) gpresent(true);
     }
   });
   setInterval(function () {
