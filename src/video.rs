@@ -256,12 +256,19 @@ impl Video {
             .map_or(BITRATE_BPS, |r| ((r * 8.0 * 0.65) as u32).clamp(MIN_BITRATE_BPS, BITRATE_BPS));
         let mut events = Vec::new();
 
+        // Count how many blocks are expected to advance in this snapshot so that
+        // if OpenH264's rate controller skips one block out of a multi-block
+        // group, the browser still decodes the remaining P-frames (keeping the
+        // H.264 reference chain intact) but discards the incomplete group
+        // instead of presenting a half-group tear.
+        let mut expected_blocks = 0usize;
         for (i, b) in self.blocks.iter_mut().enumerate() {
             let block = i as u8;
             if !b.video {
                 if b.should_promote(now, link_rate_bps) {
                     match make_encoder(target_bps) {
                         Some(mut enc) => {
+                            expected_blocks += 1;
                             enc.force_intra_frame();
                             b.encoder = Some(enc);
                             b.video = true;
@@ -302,6 +309,7 @@ impl Video {
                 b.recent_tile_bytes = 0;
                 events.push(VideoEvent::Stop { block, rect: b.rect() });
             } else if b.dirty {
+                expected_blocks += 1;
                 // Encode a frame only when the block actually changed, so a video
                 // block that briefly stops moving sends nothing.
                 if let Some(data) = encode_block(b, data, stride, bpp) {
@@ -321,13 +329,14 @@ impl Video {
             b.dirty = false;
         }
         let pkt_count = events.iter().filter(|e| matches!(e, VideoEvent::Packet { .. })).count();
-        if pkt_count > 1 {
+        let group_expected = expected_blocks.max(pkt_count);
+        if group_expected > 1 && pkt_count > 0 {
             self.frame_id = self.frame_id.wrapping_add(1);
             if self.frame_id == 0 {
                 self.frame_id = 1;
             }
             let gid = self.frame_id;
-            let gcount = pkt_count.min(63) as u8;
+            let gcount = group_expected.min(63) as u8;
             for ev in &mut events {
                 if let VideoEvent::Packet { group_id, group_count, .. } = ev {
                     *group_id = gid;

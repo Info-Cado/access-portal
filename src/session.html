@@ -604,6 +604,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   var VCODEC = "avc1.42E01E";
   var decoders = {}; // block index -> decoder state
   var vgroups = {};  // group_id -> { expected, items: [{b, d, frame}], timer }
+  function vgroupWaitMs() {
+    var base = rtt !== null ? Math.round(rtt * 2.5) : 250;
+    return Math.max(150, Math.min(800, base));
+  }
   function vgroupDiscard(gid) {
     var g = vgroups[gid];
     if (!g) return;
@@ -657,15 +661,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
       delete decoders[b];
       for (var k in vgroups) {
-        var g = vgroups[k];
-        for (var i = g.items.length - 1; i >= 0; i--) {
-          if (g.items[i].d === d) {
-            try { g.items[i].frame.close(); } catch (e) {}
-            g.items.splice(i, 1);
-          }
-        }
-        if (g.expected > 1) g.expected--;
-        if (g.items.length >= g.expected) vgroupFlush(+k);
+        // A stopping block will be repainted crisply by tiles; discard any
+        // incomplete multi-block group instead of presenting a half-group tear.
+        vgroupDiscard(+k);
       }
     }
   }
@@ -680,7 +678,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
           if (meta.expected > 1 && meta.gid) {
             var grp = vgroups[meta.gid];
             if (!grp) {
-              grp = { expected: meta.expected, items: [], timer: setTimeout(function () { vgroupFlush(meta.gid); }, 35) };
+              grp = { expected: meta.expected, items: [], timer: setTimeout(function () { vgroupDiscard(meta.gid); }, vgroupWaitMs()) };
               vgroups[meta.gid] = grp;
             }
             grp.items.push({ b: b, d: d, frame: frame });
