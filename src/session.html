@@ -571,6 +571,22 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   // ---- H.264 motion layer: moving areas arrive as video, decoded per block ----
+  // Offscreen backing canvas for the tile + motion-hybrid paths: multi-batch
+  // frames are assembled off screen and presented whole, so the visible canvas
+  // never tears strip-by-strip.
+  var tileSurf = null;
+  function tileSurface() {
+    if (!tileSurf || tileSurf.w !== canvas.width || tileSurf.h !== canvas.height) {
+      var c = document.createElement("canvas");
+      c.width = canvas.width; c.height = canvas.height;
+      tileSurf = { w: canvas.width, h: canvas.height, canvas: c, ctx: c.getContext("2d", { alpha: false }) };
+    }
+    return tileSurf;
+  }
+  function tilePresent() {
+    if (!tileSurf) return;
+    ctx.drawImage(tileSurf.canvas, 0, 0);
+  }
   var VCODEC = "avc1.42E01E";
   var decoders = {};                     // block index -> decoder state
   function vstop(b) {
@@ -584,7 +600,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       d.dec = new VideoDecoder({
         output: function (frame) {
           try {
-            ctx.drawImage(frame, d.x, d.y);
+            tileSurface().ctx.drawImage(frame, d.x, d.y);
+            ctx.drawImage(tileSurf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
+            painted();
             if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
           } catch (e) {}
           frame.close();
@@ -790,7 +808,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (m.t === "size") {
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
-        sized = true; canvas.width = m.w; canvas.height = m.h; cellSeq = {}; fit(); });
+        sized = true; canvas.width = m.w; canvas.height = m.h; tileSurf = null; cellSeq = {}; fit(); });
     } else if (m.t === "cur") {
       if (m.k === "png") canvas.style.cursor = "url(data:image/png;base64," + m.d + ") " + m.x + " " + m.y + ", default";
       else canvas.style.cursor = m.k;
@@ -851,10 +869,11 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (kind === 6) { gpixels(buf); return; }       // pixels the portal decoded
     if (kind === 3) { videoPacket(buf); return; }   // one H.264 frame for a block
     if (kind !== 2) return;
-    // A batch of changed tiles: decode them all, then paint them together so a
-    // partly updated screen is never shown, then tell the server we are ready for more.
+    // A batch of changed tiles: decode them all, draw onto the offscreen surface,
+    // and present the finished frame whole when the batch marks the frame complete.
     var view = new DataView(buf);
-    var seq = view.getUint32(1, true), count = view.getUint16(5, true), off = 7, jobs = [];
+    var seq = view.getUint32(1, true), count = view.getUint16(5, true), flags = view.getUint8(7), off = 8, jobs = [];
+    var present = (flags & 1) !== 0;
     for (var i = 0; i < count; i++) {
       var x = view.getUint16(off, true), y = view.getUint16(off + 2, true), fmt = view.getUint8(off + 4), len = view.getUint32(off + 5, true);
       var blob = new Blob([new Uint8Array(buf, off + 9, len)], { type: fmt === 1 ? "image/jpeg" : "image/png" });
@@ -866,21 +885,25 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       return Promise.all(jobs.map(function (j) { return j.bmp.catch(function () { return null; }); }));
     }).then(function (bitmaps) {
       lat.decodeMs += performance.now() - arrived; lat.batches++;
+      var surf = tileSurface();
       bitmaps.forEach(function (bmp, i) {
         if (!bmp) return;
         var cs = cellsOf(jobs[i].x, jobs[i].y, bmp.width, bmp.height);
         var stale = cs.every(function (c) { return (cellSeq[c] || 0) > seq; });
         if (!stale) {
           tilePaintedAt(jobs[i].x, jobs[i].y, bmp.width, bmp.height);
-          ctx.drawImage(bmp, jobs[i].x, jobs[i].y);
+          surf.ctx.drawImage(bmp, jobs[i].x, jobs[i].y);
           cs.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
         }
         if (bmp.close) bmp.close();
       });
+      if (present) {
+        tilePresent();
+        gstats.frames++;
+        painted();
+        if (!gotFrame) { gotFrame = true; overlay.classList.add("hidden"); canvas.focus(); }
+      }
       send({ t: "ack", n: seq });
-      gstats.frames++;
-      painted();
-      if (!gotFrame) { gotFrame = true; overlay.classList.add("hidden"); canvas.focus(); }
     }).catch(function () { send({ t: "ack", n: seq }); });
   }
 
@@ -2189,6 +2212,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       // Returning from a hidden tab where timers were throttled must not look like a dead link.
       lastPong = performance.now(); poorSince = 0; poorStreak = 0;
       fit();
+      // Repaint the visible canvas from the authoritative offscreen surface so no stale pixels linger.
+      if (tileSurf) tilePresent();
+      else if (Object.keys(gsurf).length) gpresent();
     }
   });
   setInterval(function () {

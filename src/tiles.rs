@@ -20,7 +20,8 @@
 //! bytes, and the newest pixels are what gets sent next.
 //!
 //! Wire format of one batch (little endian):
-//!   [2][seq:u32][count:u16] then per tile [x:u16][y:u16][fmt:u8][len:u32][bytes]
+//!   [2][seq:u32][count:u16][flags:u8] then per tile [x:u16][y:u16][fmt:u8][len:u32][bytes]
+//!   flags bit 0 = present (this batch completes the current frame; show whole offscreen surface)
 //!   fmt 0 = PNG, 1 = JPEG
 
 use std::collections::HashMap;
@@ -30,6 +31,9 @@ use ironrdp_pdu::geometry::InclusiveRectangle;
 const TILE: usize = 256;
 const FMT_PNG: u8 = 0;
 const FMT_JPEG: u8 = 1;
+/// Batch flag: this batch completes all pending dirty tiles for the current frame,
+/// so the browser presents the offscreen backing canvas whole (zero tearing).
+pub const BATCH_FLAG_PRESENT: u8 = 1;
 /// Many-colour regions smaller than this are not worth a lossy pass.
 const MIN_LOSSY_PIXELS: usize = 64 * 64;
 const JPEG_QUALITY: u8 = 90;
@@ -168,6 +172,7 @@ impl Tiles {
         out.push(2);
         out.extend_from_slice(&seq.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
+        out.push(0); // flags (filled in once we know whether dirty tiles remain)
         let mut count: u16 = 0;
         // Local network: areas are collected first and packed together on
         // several cores. Their packed size is not known yet, so the budget is
@@ -258,6 +263,10 @@ impl Tiles {
             return None;
         }
         out[5..7].copy_from_slice(&count.to_le_bytes());
+        // Present once no dirty tiles remain (so a multi-batch screen update
+        // never tears strip-by-strip). Sharpening-only passes always present.
+        let present = refine || !self.has_dirty();
+        out[7] = if present { BATCH_FLAG_PRESENT } else { 0 };
         Some(out)
     }
 
@@ -528,7 +537,7 @@ mod tests {
     fn tiles_of(batch: &[u8]) -> Vec<(u16, u16, u8, Vec<u8>)> {
         assert_eq!(batch[0], 2);
         let count = u16::from_le_bytes([batch[5], batch[6]]) as usize;
-        let mut off = 7;
+        let mut off = 8;
         let mut out = Vec::new();
         for _ in 0..count {
             let x = u16::from_le_bytes([batch[off], batch[off + 1]]);
@@ -632,7 +641,17 @@ mod tests {
         tiles.mark(&whole(w, h));
         let batch = tiles.next_batch(&frame, usize::from(w) * 4, 4, 1, 48 * 1024, false, &[]).unwrap();
         assert!(tiles.has_work(), "a small budget leaves the rest for later batches");
+        assert_eq!(batch[7] & BATCH_FLAG_PRESENT, 0, "mid-frame batch holds presentation to prevent tearing");
         assert!(tiles_of(&batch).len() < 15);
+        // Drain remaining dirty tiles: the final batch sets BATCH_FLAG_PRESENT.
+        let mut last_flags = 0;
+        let mut seq = 2;
+        while tiles.has_dirty() {
+            let b = tiles.next_batch(&frame, usize::from(w) * 4, 4, seq, 48 * 1024, false, &[]).unwrap();
+            last_flags = b[7];
+            seq += 1;
+        }
+        assert_eq!(last_flags & BATCH_FLAG_PRESENT, BATCH_FLAG_PRESENT, "final batch presents the frame whole");
     }
 
     #[test]

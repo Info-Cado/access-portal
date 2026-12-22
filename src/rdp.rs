@@ -1042,11 +1042,14 @@ async fn session(
     send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
 
     let mut input = Database::new();
-    let mut tiles = Tiles::new(image.width(), image.height(), image.data().len(), lan);
+    // Allocate the tile shadow framebuffer and motion-hybrid encoders lazily,
+    // only when legacy GraphicsUpdate bitmaps actually arrive (EGFX sessions
+    // never use them, saving ~33 MB RAM at 4K on connect and resize).
+    let mut tiles: Option<Tiles> = None;
+    let mut video: Option<Video> = None;
     // A whole screen change goes as one batch on the local network.
     let batch_bytes = if lan { LAN_BATCH_BYTES } else { BATCH_BYTES };
     tracing::debug!("session start: video_ok={video_ok}");
-    let mut video = Video::new(image.width(), image.height(), video_ok);
     // Graphics pipeline: frames Windows sent so far, acknowledged as the browser draws them.
     let mut gfx_frames_drawn: u32 = 0;
     // Diagnostics: when each frame's end reached the browser, and per-second counts.
@@ -1093,47 +1096,56 @@ async fn session(
     // network the screen has been still for a moment and no batch is on its way.
     macro_rules! refine_due {
         () => {
-            refine_due(lan, tiles.has_dirty(), tiles.has_lossy(), last_update.elapsed(), sent_seq.wrapping_sub(acked_seq))
+            tiles.as_ref().is_some_and(|t| {
+                refine_due(lan, t.has_dirty(), t.has_lossy(), last_update.elapsed(), sent_seq.wrapping_sub(acked_seq))
+            })
         };
     }
     // Whether a batch can go right now.
     macro_rules! sendable {
         () => {
-            sent_seq.wrapping_sub(acked_seq) < MAX_IN_FLIGHT && (tiles.has_dirty() || refine_due!())
+            sent_seq.wrapping_sub(acked_seq) < MAX_IN_FLIGHT
+                && (tiles.as_ref().is_some_and(|t| t.has_dirty()) || refine_due!())
         };
     }
 
     macro_rules! send_pending {
         () => {{
-            for event in video.step(&image) {
-                match event {
-                    VideoEvent::Start { block, gen, x, y, w, h } => {
-                        tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
-                        send_json(io, json!({"t": "vstart", "b": block, "g": gen, "x": x, "y": y, "w": w, "h": h})).await?;
-                    }
-                    VideoEvent::Packet { block, gen, keyframe, seq, data } => {
-                        io.send_binary(packet_message(block, gen, keyframe, seq, &data)).await?;
-                    }
-                    VideoEvent::Stop { block, rect } => {
-                        // The browser's video pixels linger there; redraw it crisply.
-                        tiles.invalidate(&rect);
-                        send_json(io, json!({"t": "vstop", "b": block})).await?;
+            if let Some(vid) = video.as_mut() {
+                for event in vid.step(&image) {
+                    match event {
+                        VideoEvent::Start { block, gen, x, y, w, h } => {
+                            tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
+                            send_json(io, json!({"t": "vstart", "b": block, "g": gen, "x": x, "y": y, "w": w, "h": h})).await?;
+                        }
+                        VideoEvent::Packet { block, gen, keyframe, seq, data } => {
+                            io.send_binary(packet_message(block, gen, keyframe, seq, &data)).await?;
+                        }
+                        VideoEvent::Stop { block, rect } => {
+                            // The browser's video pixels linger there; redraw it crisply.
+                            if let Some(t) = tiles.as_mut() {
+                                t.invalidate(&rect);
+                            }
+                            send_json(io, json!({"t": "vstop", "b": block})).await?;
+                        }
                     }
                 }
             }
-            let skip = video.active_rects();
+            let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
             let refine = refine_due!();
             if sendable!() {
                 let budget = if refine && lan { LAN_REFINE_BYTES } else { batch_bytes };
-                if let Some(batch) = tiles.next_batch(
-                    image.data(),
-                    image.stride(),
-                    image.bytes_per_pixel(),
-                    sent_seq.wrapping_add(1),
-                    budget,
-                    refine,
-                    &skip,
-                ) {
+                if let Some(batch) = tiles.as_mut().and_then(|t| {
+                    t.next_batch(
+                        image.data(),
+                        image.stride(),
+                        image.bytes_per_pixel(),
+                        sent_seq.wrapping_add(1),
+                        budget,
+                        refine,
+                        &skip,
+                    )
+                }) {
                     sent_seq = sent_seq.wrapping_add(1);
                     tstat.batches += 1;
                     tstat.bytes_out += batch.len();
@@ -1446,7 +1458,9 @@ async fn session(
                             // to arrive and be unpacked (smoothed).
                             if lan {
                                 if let Some(fast) = link.sample(bytes, secs) {
-                                    tiles.set_lossless_link(fast);
+                                    if let Some(t) = tiles.as_mut() {
+                                        t.set_lossless_link(fast);
+                                    }
                                     tracing::debug!(
                                         "local link measured at {:.0} Mbit/s: photo areas {}",
                                         link.rate.unwrap_or(0.0) * 8.0 / 1e6,
@@ -1744,8 +1758,16 @@ async fn session(
                 ActiveStageOutput::GraphicsUpdate(rect) => {
                     tstat.updates += 1;
                     last_update = std::time::Instant::now();
-                    tiles.mark(&rect);
-                    video.mark(&rect);
+                    let t = tiles.get_or_insert_with(|| {
+                        let mut t = Tiles::new(image.width(), image.height(), image.data().len(), lan);
+                        t.set_lossless_link(link.lossless);
+                        t
+                    });
+                    t.mark(&rect);
+                    if video_ok {
+                        let v = video.get_or_insert_with(|| Video::new(image.width(), image.height(), true));
+                        v.mark(&rect);
+                    }
                     flush_due = true;
                     if let Some(t) = input_at.take() {
                         host_ms.push(t.elapsed().as_secs_f32() * 1000.0);
@@ -1813,10 +1835,9 @@ async fn session(
                                     static_channel_chunk_size,
                                 );
                                 send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
-                                // New framebuffer, blank on both sides: start over.
-                                tiles = Tiles::new(image.width(), image.height(), image.data().len(), lan);
-                                tiles.set_lossless_link(link.lossless);
-                                video = Video::new(image.width(), image.height(), video_ok);
+                                // New framebuffer, blank on both sides: start over lazily.
+                                tiles = None;
+                                video = None;
                                 (sent_seq, acked_seq) = (0, 0);
                                 // Numbering starts over: batches still on their way are forgotten.
                                 in_flight.clear();
