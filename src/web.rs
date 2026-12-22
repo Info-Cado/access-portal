@@ -648,7 +648,10 @@ async fn watch_sign_in(
         if let Some(a) = &actor {
             a.log(
                 "restriction",
-                &format!("Signed {account} out of Windows: the sign-in did not have the account's restricted settings"),
+                &format!(
+                    "Signed {account} out of Windows: the sign-in did not have the account's restricted settings. If it happens \
+                     again, open {account} in the portal and switch Full desktop on and then off."
+                ),
             )
             .await;
         }

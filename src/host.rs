@@ -292,9 +292,9 @@ impl Ace<'_> {
         !self.flags.contains("IO")
     }
 
-    fn keeps_system_out(&self) -> bool {
-        // Reading or writing the data.
-        self.kind.ends_with('D') && self.here() && SYSTEM_IS.contains(&self.who) && self.bits() & 0x3 != 0
+    /// A refusal to read or write the data that hits one of `these`.
+    fn refuses(&self, these: &[&str]) -> bool {
+        self.kind.ends_with('D') && self.here() && these.contains(&self.who) && self.bits() & 0x3 != 0
     }
 
     fn gives(&self, who: &str) -> bool {
@@ -302,34 +302,42 @@ impl Ace<'_> {
     }
 }
 
-/// Whether Windows (SYSTEM) cannot read and write an object with these rights,
-/// so it could not load a profile that needs it.
+/// Everyone, signed-in users and the Users group: an account is one of each.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn system_is_shut_out(sddl: &str) -> bool {
+const EVERYONE: [&str; 3] = ["WD", "AU", "BU"];
+
+/// Whether Windows cannot load a profile that needs an object with these
+/// rights: SYSTEM, or the account `sid` itself, cannot read and write it. It
+/// then gives the account a temporary profile.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn profile_is_shut_out(sddl: &str, sid: &str) -> bool {
     let (head, aces) = aces(sddl);
     // No list at all lets everyone in.
     if !head.contains("D:") || head.contains("NO_ACCESS_CONTROL") {
         return false;
     }
-    aces.iter().any(Ace::keeps_system_out) || !aces.iter().any(|a| SYSTEM_IS.iter().any(|who| a.gives(who)))
+    let reaches = |these: &[&str]| aces.iter().any(|a| these.iter().any(|who| a.gives(who)));
+    aces.iter().any(|a| a.refuses(&SYSTEM_IS) || a.refuses(&[sid, "WD", "AU", "BU"]))
+        || !reaches(&SYSTEM_IS)
+        || !(reaches(&[sid]) || reaches(&EVERYONE))
 }
 
-/// The permission list with SYSTEM and Administrators let in again, and only
-/// that: nothing else is added. `None` when SYSTEM is not shut out.
+/// The permission list with SYSTEM, Administrators and the account let in
+/// again. `None` when nothing keeps the profile from loading.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn repaired_rights(sddl: &str, container: bool) -> Option<String> {
-    if !system_is_shut_out(sddl) {
+pub(crate) fn repaired_rights(sddl: &str, sid: &str, container: bool) -> Option<String> {
+    if !profile_is_shut_out(sddl, sid) {
         return None;
     }
     let (head, all) = aces(sddl);
-    let kept: Vec<&Ace> = all.iter().filter(|a| !a.keeps_system_out()).collect();
+    let kept: Vec<&Ace> = all.iter().filter(|a| !a.refuses(&SYSTEM_IS) && !a.refuses(&[sid, "BU"])).collect();
     let flags = if container { "OICI" } else { "" };
-    let added: String = ["SY", "BA"]
+    let added: String = ["SY", "BA", sid]
         .into_iter()
         .filter(|who| !kept.iter().any(|a| a.gives(who)))
         .map(|who| format!("(A;{flags};FA;;;{who})"))
         .collect();
-    // After the account's own refusals, which come first in a list.
+    // After the refusals that stay, which come first in a list.
     let refusals = kept.iter().take_while(|a| a.kind.ends_with('D')).count();
     let text = |part: &[&Ace]| part.iter().map(|a| a.text).collect::<String>();
     // The owner is not set here.
@@ -971,7 +979,7 @@ mod imp {
             };
             if matches!(action, "app" | "full") && signed_in_before {
                 // Or the settings below may not open.
-                repair_profile(&profile_dir);
+                repair_profile(&profile_dir, sid);
             }
             Hive::open(sid, &profile_dir)?.ok_or_else(|| anyhow!("Could not open the settings of {name}."))
         };
@@ -1019,10 +1027,10 @@ mod imp {
     ];
 
     /// Put those rights back: only when an administrator saves the account.
-    fn repair_profile(dir: &std::path::Path) {
+    fn repair_profile(dir: &std::path::Path, sid: &str) {
         // Top down: each folder before what is in it.
         for relative in ALSO_REPAIRED[..1].iter().chain(&PROFILE_NEEDS).chain(&ALSO_REPAIRED[1..]) {
-            match win::repair_access(dir, relative) {
+            match win::repair_access(dir, relative, sid) {
                 Ok(win::Repair::Fine) => {}
                 Ok(win::Repair::Done) => tracing::warn!("put back the rights Windows needs on {}", dir.join(relative).display()),
                 Ok(win::Repair::Stuck(why)) => tracing::warn!("{why}"),
@@ -1032,11 +1040,11 @@ mod imp {
     }
 
     /// What would make Windows give the account a temporary profile. Only reads.
-    fn check_profile(name: &str, dir: &std::path::Path, out: &mut super::Prepared) {
+    fn check_profile(name: &str, dir: &std::path::Path, sid: &str, out: &mut super::Prepared) {
         for relative in PROFILE_NEEDS {
             let path = dir.join(relative);
             match win::security_of(&path) {
-                Ok(Some((rights, read_only))) if super::system_is_shut_out(&rights) || (read_only && relative == "NTUSER.DAT") => {
+                Ok(Some((rights, read_only))) if super::profile_is_shut_out(&rights, sid) || (read_only && relative == "NTUSER.DAT") => {
                     out.refused.push(format!(
                         "Windows can no longer use {}: the account changed its rights. To put them back, open {name} in the portal \
                          and switch Full desktop on and then off again.",
@@ -1081,7 +1089,7 @@ mod imp {
         }
         let dir = win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
         if loaded.is_none() && record.as_deref() == Some("app") {
-            check_profile(name, &dir, out);
+            check_profile(name, &dir, sid, out);
             if !out.refused.is_empty() {
                 out.restricted = true;
                 return Ok(());
@@ -1879,7 +1887,7 @@ mod imp {
         }
 
         fn is_shut_out(path: &std::path::Path) -> bool {
-            crate::host::system_is_shut_out(&win::security_of(path).unwrap().unwrap().0)
+            crate::host::profile_is_shut_out(&win::security_of(path).unwrap().unwrap().0, &win::my_sid().unwrap())
         }
 
         // With the privileges off, as the portal runs: a remote sign-in, in
@@ -1887,11 +1895,12 @@ mod imp {
         #[test]
         fn rights_taken_off_a_settings_file_are_put_back() {
             win::drop_backup_rights();
+            let me = win::my_sid().unwrap();
             let dir = folder("rights");
             let file = dir.join("NTUSER.DAT");
             std::fs::write(&file, "settings").unwrap();
-            assert_eq!(win::repair_access(&dir, "NTUSER.DAT").unwrap(), win::Repair::Fine);
-            assert_eq!(win::repair_access(&dir, "missing").unwrap(), win::Repair::Fine);
+            assert_eq!(win::repair_access(&dir, "NTUSER.DAT", &me).unwrap(), win::Repair::Fine);
+            assert_eq!(win::repair_access(&dir, "missing", &me).unwrap(), win::Repair::Fine);
             assert_eq!(win::security_of(&dir.join("missing")).unwrap(), None);
 
             cmd(&format!(r#"attrib +r "{}""#, file.display()));
@@ -1899,9 +1908,9 @@ mod imp {
             assert!(std::fs::read_to_string(&file).is_err());
             assert!(is_shut_out(&file));
             assert!(win::security_of(&file).unwrap().unwrap().1, "read-only");
-            assert_eq!(win::repair_access(&dir, "NTUSER.DAT").unwrap(), win::Repair::Done);
+            assert_eq!(win::repair_access(&dir, "NTUSER.DAT", &me).unwrap(), win::Repair::Done);
             assert!(!is_shut_out(&file) && !win::security_of(&file).unwrap().unwrap().1);
-            assert_eq!(win::repair_access(&dir, "NTUSER.DAT").unwrap(), win::Repair::Fine);
+            assert_eq!(win::repair_access(&dir, "NTUSER.DAT", &me).unwrap(), win::Repair::Fine);
             cmd(&format!(r#"icacls "{}" /reset"#, file.display()));
             std::fs::remove_dir_all(dir).unwrap();
         }
@@ -1923,8 +1932,9 @@ mod imp {
             shut_out(&file);
             shut_out(&outside.join("Local"));
             for name in ["NTUSER.DAT", r"AppData\Local"] {
+                let me = win::my_sid().unwrap();
                 let before = win::security_of(&profile.join(name)).unwrap();
-                assert!(matches!(win::repair_access(&profile, name).unwrap(), win::Repair::Stuck(_)), "{name}");
+                assert!(matches!(win::repair_access(&profile, name, &me).unwrap(), win::Repair::Stuck(_)), "{name}");
                 assert_eq!(win::security_of(&profile.join(name)).unwrap(), before, "{name}");
             }
             assert!(is_shut_out(&file) && is_shut_out(&outside.join("Local")));
@@ -3721,36 +3731,38 @@ mod start_settings_tests {
     use super::*;
 
     #[test]
-    fn rights_are_put_back_only_where_windows_is_shut_out() {
+    fn rights_are_put_back_only_where_the_profile_cannot_load() {
         let user = "S-1-5-21-1-2-3-1001";
         for fine in [
-            format!("O:{user}D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user})"),
-            // Through the administrators only, or by a mask; the account's own
-            // rights are its own business.
-            "D:P(A;;FA;;;BA)".to_string(),
-            "D:(A;;0x1f01ff;;;SY)(D;;FA;;;S-1-5-21-1-2-3-1001)".to_string(),
-            // A refusal to delete is no hindrance to loading.
-            "D:(D;;SD;;;WD)(A;;FA;;;SY)".to_string(),
+            format!("O:SYD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user})"),
+            // Through groups only, or by a mask.
+            "D:P(A;;FA;;;BA)(A;;FA;;;BU)".to_string(),
+            format!("D:(A;;0x1f01ff;;;SY)(A;;0x1f01ff;;;{user})"),
+            // A refusal to delete is no hindrance, nor one for somebody else.
+            format!("D:(D;;SD;;;WD)(D;;FA;;;S-1-5-21-9-9-9-1)(A;;FA;;;SY)(A;;FA;;;{user})"),
             "O:SYG:SY".to_string(),
         ] {
-            assert!(!system_is_shut_out(&fine), "{fine}");
-            assert_eq!(repaired_rights(&fine, false), None);
+            assert!(!profile_is_shut_out(&fine, user), "{fine}");
+            assert_eq!(repaired_rights(&fine, user, false), None);
         }
         // As `icacls /inheritance:r /grant Everyone:R /deny SYSTEM:F` leaves it.
-        let broken = format!("O:{user}D:PAI(D;;FA;;;SY)(D;;FA;;;BA)(D;;FA;;;{user})(A;;FR;;;WD)");
-        assert!(system_is_shut_out(&broken));
+        let broken = format!("O:{user}D:PAI(D;;FA;;;SY)(D;;FA;;;BA)(D;;FA;;;S-1-5-21-9-9-9-1)(A;;FR;;;WD)");
+        assert!(profile_is_shut_out(&broken, user));
         assert_eq!(
-            repaired_rights(&broken, false),
-            Some(format!("D:PAI(D;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;WD)"))
+            repaired_rights(&broken, user, false),
+            Some(format!("D:PAI(D;;FA;;;S-1-5-21-9-9-9-1)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user})(A;;FR;;;WD)"))
         );
-        // Merely left out; an entry for children only does not count. The
-        // account is not added.
+        // Only the account's own rights gone: a temporary profile all the same.
+        let own = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
+        assert!(profile_is_shut_out(own, user));
+        assert_eq!(repaired_rights(own, user, false), Some(format!("D:P(A;;FA;;;{user})(A;;FA;;;SY)(A;;FA;;;BA)")));
+        // An entry for children only does not count.
         let left_out = format!("D:P(A;OICIIO;FA;;;SY)(A;OICI;FA;;;{user})");
-        let repaired = repaired_rights(&left_out, true).unwrap();
+        let repaired = repaired_rights(&left_out, user, true).unwrap();
         assert!(repaired.starts_with("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"), "{repaired}");
         assert_eq!(repaired.matches(user).count(), 1);
-        assert_eq!(repaired_rights(&repaired, true), None);
-        assert!(system_is_shut_out("D:(A;;FA;;;SY)(D;;DC;;;WD)"));
+        assert_eq!(repaired_rights(&repaired, user, true), None);
+        assert!(profile_is_shut_out(&format!("D:(A;;FA;;;SY)(A;;FA;;;{user})(D;;DC;;;WD)"), user));
     }
 
     #[test]

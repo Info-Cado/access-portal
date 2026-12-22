@@ -1234,11 +1234,11 @@ fn handle_path(item: &std::fs::File) -> Result<String> {
     Ok(String::from_utf16_lossy(&buffer[..n as usize]))
 }
 
-/// Give SYSTEM and Administrators their rights on `relative` in the profile
+/// Give SYSTEM, Administrators and the account `sid` their rights on `relative` in the profile
 /// folder again, and take "read only" off a file. Only the very object Windows
 /// uses is changed: a link, a junction on the way or a file with a second name
 /// could lead these rights anywhere on the computer, so they are left alone.
-pub fn repair_access(profile: &Path, relative: &str) -> Result<Repair> {
+pub fn repair_access(profile: &Path, relative: &str, sid: &str) -> Result<Repair> {
     use std::os::windows::fs::MetadataExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
@@ -1257,7 +1257,7 @@ pub fn repair_access(profile: &Path, relative: &str) -> Result<Repair> {
     let meta = item.metadata().with_context(cannot)?;
     let sddl = sddl_of(&item).with_context(cannot)?;
     let read_only = !meta.is_dir() && meta.file_attributes() & READONLY != 0;
-    let after = crate::host::repaired_rights(&sddl, meta.is_dir());
+    let after = crate::host::repaired_rights(&sddl, sid, meta.is_dir());
     if !read_only && after.is_none() {
         return Ok(Repair::Fine);
     }
