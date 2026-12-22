@@ -396,7 +396,7 @@
       await P.tap(150, 400);
       P.down(1, 150, 400); await sleep(20); await P.slide(1, 150, 400, 150 + way[0], 400 + way[1]); P.up(1); await sleep(100);
       var p = P.presses(), dx = p[1].x - p[0].x, dy = p[1].y - p[0].y;
-      ok(way[0] ? dx === 0 && Math.abs(dy) === 4 : dy === 0 && Math.abs(dx) === 4, "moved " + dx + "," + dy);
+      ok(way[0] ? dx === 0 && Math.abs(dy) === 3 : dy === 0 && Math.abs(dx) === 3, "moved " + dx + "," + dy);
     }
   });
 

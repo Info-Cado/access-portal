@@ -1200,10 +1200,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // double-click (maximise, select a word): a drag must not start like that.
   function wouldDouble(p) {
     // The double-click rectangle reaches 2 px to each side of the first press.
-    return !!lastTap && performance.now() - lastTap.t < 550 && Math.abs(p.x - lastTap.p.x) <= 3 && Math.abs(p.y - lastTap.p.y) <= 3;
+    return !!lastTap && performance.now() - lastTap.t < 550 && Math.abs(p.x - lastTap.p.x) <= 2 && Math.abs(p.y - lastTap.p.y) <= 2;
   }
   // Where a drag presses (the spot first touched) and where it is now. Just
-  // after a tap on that spot, the press moves 4 px across the drag, which is
+  // after a tap on that spot, the press moves 3 px across the drag, which is
   // enough not to be a double-click. Across, not along: a column divider or a
   // scroll thumb is thin the way it is dragged and long the other way.
   function dragEnds() {
@@ -1212,8 +1212,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       var dx = to.x - from.x, dy = to.y - from.y;
       if (Math.abs(dx) < 3 && Math.abs(dy) < 3) return null;   // no direction yet
       from = Math.abs(dx) >= Math.abs(dy)
-        ? { x: from.x, y: from.y + (dy < 0 ? -4 : 4) }
-        : { x: from.x + (dx < 0 ? -4 : 4), y: from.y };
+        ? { x: from.x, y: from.y + (dy < 0 ? -3 : 3) }
+        : { x: from.x + (dx < 0 ? -3 : 3), y: from.y };
     }
     return { from: from, to: to };
   }
