@@ -607,22 +607,13 @@ struct TileGfxHandler;
 
 impl ironrdp_egfx::client::GraphicsPipelineHandler for TileGfxHandler {
     fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
-        use ironrdp_egfx::pdu::{
-            CapabilitiesV104Flags, CapabilitiesV107Flags, CapabilitiesV8Flags, CapabilitySet,
-        };
-        vec![
-            CapabilitySet::V10_7 {
-                flags: CapabilitiesV107Flags::AVC_DISABLED
-                    | CapabilitiesV107Flags::SMALL_CACHE
-                    | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
-            },
-            CapabilitySet::V10_4 {
-                flags: CapabilitiesV104Flags::AVC_DISABLED | CapabilitiesV104Flags::SMALL_CACHE,
-            },
-            CapabilitySet::V8 {
-                flags: CapabilitiesV8Flags::SMALL_CACHE,
-            },
-        ]
+        use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitySet};
+        // V8 THIN_CLIENT disables H.264 AND RFX Progressive (MS-RDPEGFX 2.2.3.1),
+        // so Windows sends bit-exact lossless ClearCodec/Planar/Uncompressed +
+        // SolidFill/SurfaceToSurface inside atomic DWM StartFrame..EndFrame bounds.
+        vec![CapabilitySet::V8 {
+            flags: CapabilitiesV8Flags::THIN_CLIENT,
+        }]
     }
 
     fn on_capabilities_confirmed(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
