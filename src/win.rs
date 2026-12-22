@@ -605,12 +605,13 @@ impl Key {
 }
 
 /// The current thread acting with SeBackupPrivilege and SeRestorePrivilege
-/// switched on (needed to load and unload another account's settings file).
+/// switched on: to load and unload another account's settings file, and to
+/// read and change a backup folder's contents however their lists are written.
 /// Only this thread gets them, and only until this is dropped.
-struct BackupRestore;
+pub struct BackupRestore;
 
 impl BackupRestore {
-    fn begin() -> Result<Self> {
+    pub fn begin() -> Result<Self> {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
         unsafe {
             if sec::ImpersonateSelf(sec::SecurityImpersonation) == 0 {
@@ -634,10 +635,28 @@ impl BackupRestore {
                 let ok = sec::AdjustTokenPrivileges(token.0, 0, &tp, 0, null_mut(), null_mut());
                 let err = GetLastError();
                 if ok == 0 || err == ERROR_NOT_ALL_ASSIGNED {
-                    bail!("The portal lacks the backup and restore rights needed to open another account's settings.");
+                    bail!("The portal lacks the backup and restore rights.");
                 }
             }
             Ok(me)
+        }
+    }
+}
+
+/// Switch the two privileges off for this test program: a remote sign-in has
+/// them on, the portal does not, so a test must not lean on them.
+#[cfg(test)]
+pub fn drop_backup_rights() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = null_mut();
+        assert!(OpenProcessToken(GetCurrentProcess(), sec::TOKEN_ADJUST_PRIVILEGES, &mut token) != 0);
+        let token = OwnedHandle(token);
+        for privilege in [sec::SE_BACKUP_NAME, sec::SE_RESTORE_NAME] {
+            let mut luid = LUID { LowPart: 0, HighPart: 0 };
+            assert!(sec::LookupPrivilegeValueW(null(), privilege, &mut luid) != 0);
+            let tp = sec::TOKEN_PRIVILEGES { PrivilegeCount: 1, Privileges: [sec::LUID_AND_ATTRIBUTES { Luid: luid, Attributes: 0 }] };
+            sec::AdjustTokenPrivileges(token.0, 0, &tp, 0, null_mut(), null_mut());
         }
     }
 }
@@ -1001,17 +1020,33 @@ pub fn folder_access(path: &Path) -> Option<FolderAccess> {
     Some(FolderAccess { protected, full })
 }
 
-/// A file or folder's permission list in Windows' text form (SDDL, `D:...`).
-pub fn dacl_sddl(path: &Path) -> Result<String> {
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+/// A file or folder's permission list, or owner, read through a handle so that
+/// [`BackupRestore`] reaches it however the list is written.
+fn read_security(path: &Path, what: u32) -> Result<(sec::PSECURITY_DESCRIPTOR, sec::PSID)> {
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const READ_CONTROL: u32 = 0x2_0000;
     let w = wide_path(path);
+    let share = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+    let flags = fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS;
+    let h = unsafe { fs::CreateFileW(w.as_ptr(), READ_CONTROL, share, null(), fs::OPEN_EXISTING, flags, null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        bail!("opening {}: {}", path.display(), error_text(unsafe { GetLastError() }));
+    }
+    let h = OwnedHandle(h);
     let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    let mut owner: sec::PSID = null_mut();
     let rc = unsafe {
-        GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, sec::DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd)
+        GetSecurityInfo(h.0, SE_FILE_OBJECT, what, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd)
     };
     if rc != 0 {
         bail!("reading the permissions of {}: {}", path.display(), error_text(rc));
     }
+    Ok((sd, owner))
+}
+
+pub fn dacl_sddl(path: &Path) -> Result<String> {
+    let (sd, _) = read_security(path, sec::DACL_SECURITY_INFORMATION)?;
     let text = sd_to_sddl(sd);
     unsafe { LocalFree(sd) };
     text
@@ -1157,13 +1192,6 @@ pub fn pin_folder(path: &Path) -> Result<PinnedFolder> {
     Ok(PinnedFolder(h))
 }
 
-/// Which file or folder a path leads to: (disk, number on that disk).
-pub fn file_id(path: &Path) -> Result<(u32, u64)> {
-    use windows_sys::Win32::Storage::FileSystem as fs;
-    let h = open_for_query(path, fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS, true)?;
-    Ok(id_of(&handle_info(&h, path)?))
-}
-
 fn id_of(info: &windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION) -> (u32, u64) {
     (info.dwVolumeSerialNumber, u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow))
 }
@@ -1199,7 +1227,8 @@ pub fn file_names(path: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-/// Which file a path leads to (see [`file_id`]) and how many names it has.
+/// Which file a path leads to, as (disk, number on that disk), and how many
+/// names it has.
 pub fn file_info(path: &Path) -> Result<((u32, u64), u32)> {
     use windows_sys::Win32::Storage::FileSystem as fs;
     let h = open_for_query(path, fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS, true)?;
@@ -1232,7 +1261,52 @@ pub fn hold(path: &Path, id: (u32, u64)) -> Result<Option<Held>> {
     Ok((!link && id_of(&info) == id).then_some(Held(h)))
 }
 
+/// Hold the file `id` open wherever its names are now; `None` when it no longer
+/// exists. `volume` is any folder on its disk.
+pub fn hold_id(volume: &Path, id: (u32, u64)) -> Result<Option<Held>> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const READ_CONTROL: u32 = 0x2_0000;
+    const WRITE_DAC: u32 = 0x4_0000;
+    const INVALID_PARAMETER: u32 = 87;
+    let hint = open_for_query(volume, fs::FILE_FLAG_BACKUP_SEMANTICS, true)?;
+    let mut which: fs::FILE_ID_DESCRIPTOR = unsafe { std::mem::zeroed() };
+    which.dwSize = std::mem::size_of::<fs::FILE_ID_DESCRIPTOR>() as u32;
+    which.Type = fs::FileIdType;
+    which.Anonymous.FileId = id.1 as i64;
+    let share = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE;
+    let flags = fs::FILE_FLAG_OPEN_REPARSE_POINT | fs::FILE_FLAG_BACKUP_SEMANTICS;
+    let h = unsafe { fs::OpenFileById(hint.0, &which, READ_CONTROL | WRITE_DAC | fs::FILE_READ_ATTRIBUTES, share, null(), flags) };
+    if h == INVALID_HANDLE_VALUE {
+        let error = unsafe { GetLastError() };
+        if error == INVALID_PARAMETER {
+            return Ok(None);
+        }
+        bail!("opening a file by its number: {}", error_text(error));
+    }
+    let h = OwnedHandle(h);
+    let info = handle_info(&h, volume)?;
+    Ok((id_of(&info) == id).then_some(Held(h)))
+}
+
 impl Held {
+    /// Which file this is and how many names it has.
+    pub fn info(&self) -> Result<((u32, u64), u32)> {
+        let info = handle_info(&self.0, Path::new("a held file"))?;
+        Ok((id_of(&info), info.nNumberOfLinks))
+    }
+
+    /// One of the file's names, as a full path.
+    pub fn path(&self) -> Result<String> {
+        use windows_sys::Win32::Storage::FileSystem as fs;
+        let mut buf = vec![0u16; 32_768];
+        let len = unsafe { fs::GetFinalPathNameByHandleW(self.0 .0, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+        if len == 0 || len >= buf.len() {
+            bail!("finding a held file: {}", error_text(unsafe { GetLastError() }));
+        }
+        let path = String::from_utf16_lossy(&buf[..len]);
+        Ok(path.strip_prefix(r"\\?\").unwrap_or(&path).to_string())
+    }
+
     /// The held file's permission list, as [`dacl_sddl`] gives it.
     pub fn dacl_sddl(&self) -> Result<String> {
         use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
@@ -1282,16 +1356,7 @@ impl Held {
 
 /// The SID of a file or folder's owner.
 pub fn owner_sid(path: &Path) -> Result<String> {
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
-    let w = wide_path(path);
-    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
-    let mut owner: sec::PSID = null_mut();
-    let rc = unsafe {
-        GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, sec::OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd)
-    };
-    if rc != 0 {
-        bail!("reading the owner of {}: {}", path.display(), error_text(rc));
-    }
+    let (sd, owner) = read_security(path, sec::OWNER_SECURITY_INFORMATION)?;
     let text = unsafe { sid_to_string(owner) };
     unsafe { LocalFree(sd) };
     text.context("reading an owner's SID")
