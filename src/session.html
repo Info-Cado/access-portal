@@ -574,7 +574,11 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // Offscreen backing canvas for the tile + motion-hybrid paths: multi-batch
   // frames are assembled off screen and presented whole, so the visible canvas
   // never tears strip-by-strip.
-  var tileSurf = null;
+  var tileSurf = null, tileCache = {};
+  function clearTileCache() {
+    for (var k in tileCache) { if (tileCache[k] && tileCache[k].close) tileCache[k].close(); }
+    tileCache = {};
+  }
   function tileSurface() {
     if (!tileSurf || tileSurf.w !== canvas.width || tileSurf.h !== canvas.height) {
       var c = document.createElement("canvas");
@@ -808,7 +812,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (m.t === "size") {
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
-        sized = true; canvas.width = m.w; canvas.height = m.h; tileSurf = null; cellSeq = {}; fit(); });
+        sized = true; canvas.width = m.w; canvas.height = m.h; tileSurf = null; clearTileCache(); cellSeq = {}; fit(); });
     } else if (m.t === "cur") {
       if (m.k === "png") canvas.style.cursor = "url(data:image/png;base64," + m.d + ") " + m.x + " " + m.y + ", default";
       else canvas.style.cursor = m.k;
@@ -871,31 +875,74 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (kind !== 2) return;
     // A batch of changed tiles: decode them all, draw onto the offscreen surface,
     // and present the finished frame whole when the batch marks the frame complete.
+    // Formats: 0 = PNG, 1 = JPEG, 2 = solid RGB fill, 3 = PNG + store in cache slot,
+    // 4 = draw from cache slot.
     var view = new DataView(buf);
     var seq = view.getUint32(1, true), count = view.getUint16(5, true), flags = view.getUint8(7), off = 8, jobs = [];
     var present = (flags & 1) !== 0;
     for (var i = 0; i < count; i++) {
       var x = view.getUint16(off, true), y = view.getUint16(off + 2, true), fmt = view.getUint8(off + 4), len = view.getUint32(off + 5, true);
-      var blob = new Blob([new Uint8Array(buf, off + 9, len)], { type: fmt === 1 ? "image/jpeg" : "image/png" });
-      jobs.push({ x: x, y: y, bmp: createImageBitmap(blob) });
+      var pOff = off + 9;
+      if (fmt === 2 && len >= 7) {
+        jobs.push({
+          x: x, y: y, fmt: 2,
+          w: view.getUint16(pOff, true), h: view.getUint16(pOff + 2, true),
+          rgb: "rgb(" + view.getUint8(pOff + 4) + "," + view.getUint8(pOff + 5) + "," + view.getUint8(pOff + 6) + ")"
+        });
+      } else if (fmt === 4 && len >= 2) {
+        jobs.push({ x: x, y: y, fmt: 4, slot: view.getUint16(pOff, true) });
+      } else if (fmt === 3 && len > 2) {
+        var slot = view.getUint16(pOff, true);
+        var blob3 = new Blob([new Uint8Array(buf, pOff + 2, len - 2)], { type: "image/png" });
+        jobs.push({ x: x, y: y, fmt: 3, slot: slot, bmp: createImageBitmap(blob3) });
+      } else {
+        var blob = new Blob([new Uint8Array(buf, pOff, len)], { type: fmt === 1 ? "image/jpeg" : "image/png" });
+        jobs.push({ x: x, y: y, fmt: fmt, bmp: createImageBitmap(blob) });
+      }
       off += 9 + len;
     }
     var arrived = performance.now();
     draw = draw.then(function () {
-      return Promise.all(jobs.map(function (j) { return j.bmp.catch(function () { return null; }); }));
+      return Promise.all(jobs.map(function (j) { return j.bmp ? j.bmp.catch(function () { return null; }) : null; }));
     }).then(function (bitmaps) {
       lat.decodeMs += performance.now() - arrived; lat.batches++;
       var surf = tileSurface();
-      bitmaps.forEach(function (bmp, i) {
+      jobs.forEach(function (j, i) {
+        if (j.fmt === 2) {
+          var cs2 = cellsOf(j.x, j.y, j.w, j.h);
+          if (!cs2.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
+            tilePaintedAt(j.x, j.y, j.w, j.h);
+            surf.ctx.fillStyle = j.rgb;
+            surf.ctx.fillRect(j.x, j.y, j.w, j.h);
+            cs2.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
+          }
+          return;
+        }
+        if (j.fmt === 4) {
+          var cached = tileCache[j.slot];
+          if (!cached) return;
+          var cs4 = cellsOf(j.x, j.y, cached.width, cached.height);
+          if (!cs4.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
+            tilePaintedAt(j.x, j.y, cached.width, cached.height);
+            surf.ctx.drawImage(cached, j.x, j.y);
+            cs4.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
+          }
+          return;
+        }
+        var bmp = bitmaps[i];
         if (!bmp) return;
-        var cs = cellsOf(jobs[i].x, jobs[i].y, bmp.width, bmp.height);
+        if (j.fmt === 3) {
+          if (tileCache[j.slot] && tileCache[j.slot].close) tileCache[j.slot].close();
+          tileCache[j.slot] = bmp;
+        }
+        var cs = cellsOf(j.x, j.y, bmp.width, bmp.height);
         var stale = cs.every(function (c) { return (cellSeq[c] || 0) > seq; });
         if (!stale) {
-          tilePaintedAt(jobs[i].x, jobs[i].y, bmp.width, bmp.height);
-          surf.ctx.drawImage(bmp, jobs[i].x, jobs[i].y);
+          tilePaintedAt(j.x, j.y, bmp.width, bmp.height);
+          surf.ctx.drawImage(bmp, j.x, j.y);
           cs.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
         }
-        if (bmp.close) bmp.close();
+        if (j.fmt !== 3 && bmp.close) bmp.close();
       });
       if (present) {
         tilePresent();
@@ -925,6 +972,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     $("actions").innerHTML = "";
     overlay.classList.remove("hidden");
     gotFrame = false;
+    clearTileCache();
     Object.keys(decoders).forEach(function (b) { vstop(+b); });
     setTimeout(function () { if (!closed) startLink(); }, wait);
   }
