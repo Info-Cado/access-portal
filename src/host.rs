@@ -1198,16 +1198,26 @@ fn sync_image_quality_policy() {
             }
         }
         ImageQualityAction::SetLosslessAndMark => {
-            match Key::create(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY)
-                .and_then(|k| k.set_dword(IMAGE_QUALITY_VALUE, 1))
+            // Write the ownership marker FIRST so we never create ImageQuality=1
+            // without recording that the portal owns it.
+            match Key::create(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY)
+                .and_then(|k| k.set_dword(IMAGE_QUALITY_MANAGED, 1))
             {
-                Ok(()) => {
-                    let _ = Key::create(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY)
-                        .and_then(|k| k.set_dword(IMAGE_QUALITY_MANAGED, 1));
-                    tracing::info!("remote desktop tuned: ImageQuality = 1 (Lossless)");
-                }
+                Ok(()) => match Key::create(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY)
+                    .and_then(|k| k.set_dword(IMAGE_QUALITY_VALUE, 1))
+                {
+                    Ok(()) => {
+                        tracing::info!("remote desktop tuned: ImageQuality = 1 (Lossless)");
+                    }
+                    Err(e) => {
+                        if let Ok(Some(k)) = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, true) {
+                            let _ = k.delete_value(IMAGE_QUALITY_MANAGED);
+                        }
+                        tracing::warn!("could not set ImageQuality (needs administrator rights): {e:#}");
+                    }
+                },
                 Err(e) => {
-                    tracing::warn!("could not set ImageQuality (needs administrator rights): {e:#}");
+                    tracing::warn!("could not record ImageQualityManaged marker (skipping ImageQuality): {e:#}");
                 }
             }
         }

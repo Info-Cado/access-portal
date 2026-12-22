@@ -773,15 +773,6 @@ function Fix-Now($id) {
         if (-not (Test-Path $w[0])) { New-Item -Path $w[0] -Force | Out-Null }
         Set-ItemProperty $w[0] $w[1] $w[2] -Type DWord
       }
-      # Only set ImageQuality=1 (Lossless) when absent; never overwrite an
-      # administrator's policy, and mark it so EGFX_LOSSLESS=off can remove it.
-      if ($null -eq (PolicyValue $policies 'ImageQuality')) {
-        if (-not (Test-Path $policies)) { New-Item -Path $policies -Force | Out-Null }
-        Set-ItemProperty $policies 'ImageQuality' 1 -Type DWord
-        $portalState = 'HKLM:\SOFTWARE\Access Portal'
-        if (-not (Test-Path $portalState)) { New-Item -Path $portalState -Force | Out-Null }
-        Set-ItemProperty $portalState 'ImageQualityManaged' 1 -Type DWord
-      }
     }
   }
 }

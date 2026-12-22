@@ -56,21 +56,27 @@ bit-exact `Planar` updates plus copy, fill and cache commands bracketed by real
 (`LosslessCompositor`) and hands whole frames to the tile encoder, with
 `FrameAcknowledge` backpressure so Windows paces itself to the browser link.
 
-- **Policy rule:** On start (`tune_remote_desktop` in `src/host.rs`) and during
-  host setup (`src/host_setup.ps1`), the portal sets `ImageQuality = 1` only if
-  the value is absent, and records `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1`.
-  It never overwrites an existing administrator or Group Policy value. Setting
-  `EGFX_LOSSLESS=off` in `portal.env` removes `ImageQuality` only if the portal
-  set it, and falls back to classic bitmaps with strip coalescing.
-- **No restart needed:** `ImageQuality = 1` applies to new RDP sessions at once;
-  already-running sessions keep their negotiated codec until reconnect.
+- **Policy rule:** On start (`tune_remote_desktop` in `src/host.rs`), the portal
+  records `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1` first and only
+  then sets `ImageQuality = 1` if absent. It never overwrites an existing
+  administrator or Group Policy value. Setting `EGFX_LOSSLESS=off` in
+  `portal.env` removes `ImageQuality` only if the portal set it, and falls back
+  to classic bitmaps with strip coalescing. Before removing the portal from a
+  host, set `EGFX_LOSSLESS=off` in `portal.env` and start the portal once so it
+  removes its `ImageQuality = 1` value cleanly.
+- **When settings take effect:** `ImageQuality = 1` applies to new RDP sessions
+  once set (sessions already open keep their old setup until their user signs
+  out), and the 60 fps frame rate (`DWMFRAMEINTERVAL`) applies after a reboot.
 - **Host graphics & sign-in defaults:** On start (`tune_remote_desktop` in
   `src/host.rs`), the app also configures Windows for GPU session rendering,
-  H.264 encoding (used when `EGFX=on`), and 60 frames a second (the frame rate
-  applies after a reboot). It also turns off Windows' "Don't display last
-  signed-in" setting, so after a restart the sign-in screen shows the last
-  account that signed in instead of an empty "Other user" box asking for a name
-  (no automatic sign-in, and no account, password or Remote Desktop change).
+  H.264 encoding (used when `EGFX=on`), and 60 frames a second. It also turns
+  off Windows' "Don't display last signed-in" setting, so after a restart the
+  sign-in screen shows the last account that signed in instead of an empty
+  "Other user" box asking for a name (no automatic sign-in, and no account,
+  password or Remote Desktop change).
+- **Session responsiveness:** The session loop serves the browser before the
+  host, so input and acknowledgements never queue behind screen data. An idle
+  screen sends nothing.
 - **Optional GPU H.264 passthrough (`EGFX=on`):** Forwards Windows' AVC444 H.264
   stream directly to WebCodecs instead of using tiles (useful if smooth
   full-screen photo/video motion matters more than exact ClearType text).
@@ -86,9 +92,11 @@ they go lossless at once (`LAN_MODE=off` forces internet mode).
 
 ### Tile encoder (`src/tiles.rs`)
 
-The screen is a 256-pixel grid. Only pixels that differ from what the browser
-already shows are sent, packed in parallel on a persistent worker pool (up to 8
-cores):
+The screen is a 256-pixel grid. An idle screen sends nothing. Only pixels that
+differ from what the browser already shows are sent, packed in parallel on a
+shared bounded worker pool (up to 8 cores across sessions). Tiles carry a batch
+sequence number so a tile that arrives late is skipped rather than overwriting
+fresher pixels:
 
 - **Solid regions:** 16-byte fill command (`FMT_SOLID`).
 - **Scrolled lists and dragged windows:** exact, byte-for-byte verified 17-byte
@@ -114,10 +122,14 @@ By default (`SESSION_SIZE=auto`), sessions match the viewer's native pixel area
 ### Motion hybrid (`src/video.rs`)
 
 On internet links, 512-pixel photographic blocks that stay busy promote to
-parallel `openh264` H.264 streams (decoded by WebCodecs `VideoDecoder`).
-Multi-block frames are grouped (`kind 10`) and presented atomically on the
-browser (incomplete groups are discarded rather than half-shown). When motion
-stops, the block stops and tiles repaint it bit-exact. Set `VIDEO=off` to
+parallel `openh264` H.264 streams (decoded by WebCodecs `VideoDecoder`; a
+browser without WebCodecs H.264 simply gets the tile stream). Each packet
+carries the block, a generation (so stale packets from an earlier run are
+ignored), and a sequence number. Multi-block frames are grouped (`kind 10`) and
+presented per block without exposing unpresented tiles between them (incomplete
+groups are discarded rather than half-shown, and completed frames are merged per
+block behind the browser's draw chain so one block never drops another). When
+motion stops, the block stops and tiles repaint it bit-exact. Set `VIDEO=off` to
 disable it.
 
 ### Peer-to-peer link (`src/transport.rs`)
@@ -536,7 +548,7 @@ something plays. Browsers start audio after the first click or key press.
 **Size and quality.** By default *Fit to window* is on (unless a fixed
 `SESSION_SIZE` is configured): the Windows session matches the real physical
 pixels of the browser window (CSS size × `devicePixelRatio`, capped at 36,864
-macroblocks across all monitors) with the matching Windows DPI scale factor,
+macroblocks per monitor, or 2× across two monitors) with the matching Windows DPI scale factor,
 drawn 1:1 with no resampling, and follows window resizes, monitor changes,
 browser zoom and full screen. On portrait phones, requesting native physical
 pixels with the matching scale factor stays above Windows' minimum session

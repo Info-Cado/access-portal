@@ -187,7 +187,7 @@ function pxAt(canvas, x, y) {
     ctx.vstart(3, 1, 0, 0, 512, 512);
     assert.strictEqual(createdDecoders.length, 1);
     createdDecoders[0].cb.error(new Error("GPU reset"));
-    assert.strictEqual(JSON.stringify(sent), JSON.stringify([{ t: "vfail", b: 3 }]), "server notified of decoder failure");
+    assert.strictEqual(JSON.stringify(sent), JSON.stringify([{ t: "vfail", b: 3, g: 1 }]), "server notified of decoder failure with generation");
     assert.strictEqual(ctx.decoders[3], undefined, "failed decoder removed");
   }
 
@@ -252,5 +252,59 @@ function pxAt(canvas, x, y) {
     assert.deepStrictEqual(pxAt(screen, 600, 600), [44, 55, 66], "sibling block 1 still drawn");
   }
 
-  console.log("video_group_tear: 5/5 passed");
+  // Test 6 (D-A1): A newer completed group for disjoint blocks {2, 3} must NOT
+  // discard an older INCOMPLETE group waiting for blocks {0, 1}.
+  {
+    const { ctx, screen } = createHarness();
+    const surf = ctx.tileSurface();
+    surf.ctx.fillStyle = "rgb(255,255,255)";
+    surf.ctx.fillRect(0, 0, 1024, 1024);
+    ctx.tilePresent();
+    ctx.tilePresented = true;
+    ctx.vstart(0, 1, 0, 0, 512, 512);
+    ctx.vstart(1, 1, 512, 0, 512, 512);
+    ctx.vstart(2, 1, 0, 512, 512, 512);
+    ctx.vstart(3, 1, 512, 512, 512, 512);
+
+    // Older group 10 (blocks 0 and 1): only block 0 has arrived so far.
+    ctx.videoPacket(groupedPkt(0, 1, 0, 10, 2, [10, 20, 200]), true);
+    // Newer group 11 (blocks 2 and 3) completes while group 10 is still incomplete.
+    ctx.videoPacket(groupedPkt(2, 1, 0, 11, 2, [200, 20, 10]), true);
+    ctx.videoPacket(groupedPkt(3, 1, 0, 11, 2, [200, 20, 10]), true);
+    await ctx.draw;
+
+    // Now block 1 of older group 10 arrives and completes group 10.
+    ctx.videoPacket(groupedPkt(1, 1, 0, 10, 2, [10, 20, 200]), true);
+    await ctx.draw;
+
+    assert.deepStrictEqual(pxAt(screen, 10, 10), [10, 20, 200], "block 0 from older incomplete group drawn");
+    assert.deepStrictEqual(pxAt(screen, 600, 10), [10, 20, 200], "block 1 from older incomplete group drawn");
+    assert.deepStrictEqual(pxAt(screen, 10, 600), [200, 20, 10], "block 2 from newer group drawn");
+    assert.deepStrictEqual(pxAt(screen, 600, 600), [200, 20, 10], "block 3 from newer group drawn");
+  }
+
+  // Test 7 (D-A2): `vstop` on an unrelated block 3 must NOT discard an incomplete
+  // multi-block group for {0, 1}; and `vstop` on block 1 inside {0, 1} must still
+  // flush block 0's already-decoded frame.
+  {
+    const { ctx, screen } = createHarness();
+    const surf = ctx.tileSurface();
+    surf.ctx.fillStyle = "rgb(255,255,255)";
+    surf.ctx.fillRect(0, 0, 1024, 1024);
+    ctx.tilePresent();
+    ctx.tilePresented = true;
+    ctx.vstart(0, 1, 0, 0, 512, 512);
+    ctx.vstart(1, 1, 512, 0, 512, 512);
+    ctx.vstart(3, 1, 512, 512, 512, 512);
+
+    ctx.videoPacket(groupedPkt(0, 1, 0, 30, 2, [30, 180, 30]), true);
+    // Unrelated block 3 stops: group 30 ({0, 1}) must stay intact.
+    ctx.vstop(3);
+    ctx.videoPacket(groupedPkt(1, 1, 0, 30, 2, [30, 180, 30]), true);
+    await ctx.draw;
+    assert.deepStrictEqual(pxAt(screen, 10, 10), [30, 180, 30], "group 30 survived unrelated vstop(3)");
+    assert.deepStrictEqual(pxAt(screen, 600, 10), [30, 180, 30], "block 1 of group 30 drawn");
+  }
+
+  console.log("video_group_tear: 7/7 passed");
 })();

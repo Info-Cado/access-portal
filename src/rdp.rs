@@ -346,7 +346,7 @@ enum ClientMsg {
     FrameAck { id: u32 },
     /// a motion-hybrid video block decoder failed at runtime; stop it and repaint crisp tiles
     #[serde(rename = "vfail")]
-    VFail { b: u8 },
+    VFail { b: u8, g: Option<u8> },
     /// the user chose "Sign out of Windows" (closes their apps)
     #[serde(rename = "signout")]
     SignOut,
@@ -1327,9 +1327,14 @@ async fn session(
         ..
     } = result;
 
-    let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-    let mut fb_w = image.width();
-    let mut fb_h = image.height();
+    let gfx_lossless = gfx.as_ref().is_some_and(|g| g.lock().unwrap().lossless);
+    // In lossless EGFX mode, `LosslessCompositor` owns the authoritative output
+    // framebuffer; keep the legacy `DecodedImage` at 1x1 (4 bytes instead of
+    // 8–33 MB) so it never wastes RAM per session.
+    let (legacy_w, legacy_h) = if gfx_lossless { (1, 1) } else { (desktop_size.width, desktop_size.height) };
+    let mut image = DecodedImage::new(PixelFormat::RgbA32, legacy_w, legacy_h);
+    let mut fb_w = desktop_size.width;
+    let mut fb_h = desktop_size.height;
     let mut stage = ActiveStageBuilder {
         static_channels,
         user_channel_id,
@@ -1342,7 +1347,7 @@ async fn session(
     }
     .build();
 
-    send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
+    send_json(io, json!({"t": "size", "w": fb_w, "h": fb_h})).await?;
 
     let mut input = Database::new();
     // Allocate the tile shadow framebuffer and motion-hybrid encoders lazily,
@@ -1356,9 +1361,8 @@ async fn session(
     let mut slow_wan = false;
     tracing::debug!("session start: video_ok={video_ok}");
     // Graphics pipeline: frames Windows sent so far, acknowledged as the browser draws them.
-    let gfx_lossless = gfx.as_ref().is_some_and(|g| g.lock().unwrap().lossless);
     let mut unacked_gfx_ids: std::collections::VecDeque<(u32, std::time::Instant)> = Default::default();
-    let mut last_gfx_refresh: Option<std::time::Instant> = None;
+    let mut gfx_refresh = GfxRefreshBackoff::default();
     let mut gfx_frames_drawn: u32 = 0;
     let (mut gfx_wire_ms, mut gfx_decode_us, mut gfx_ack_wait_ms, mut gfx_ack_n) = (0.0f64, 0u64, 0.0f64, 0u32);
     // Diagnostics: when each frame's end reached the browser, and per-second counts.
@@ -1892,8 +1896,8 @@ async fn session(
                         }
                         continue;
                     }
-                    Some(ClientMsg::VFail { b }) => {
-                        if let Some(rect) = video.as_mut().and_then(|v| v.stop_block(b)) {
+                    Some(ClientMsg::VFail { b, g }) => {
+                        if let Some(rect) = video.as_mut().and_then(|v| v.stop_block(b, g)) {
                             tracing::warn!("browser video decoder failed on block {b}; repainting crisp tiles");
                             if let Some(t) = tiles.as_mut() {
                                 t.invalidate(&rect);
@@ -2119,7 +2123,7 @@ async fn session(
                             let (w, h, s) = monitors
                                 .first()
                                 .copied()
-                                .unwrap_or((u32::from(image.width()), u32::from(image.height()), current_scale));
+                                .unwrap_or((u32::from(fb_w), u32::from(fb_h), current_scale));
                             current_scale = s;
                             stage.encode_resize(w, h, Some(s), Some(physical_dims_mm(w, h, s)))
                         } else {
@@ -2421,11 +2425,12 @@ async fn session(
                                 pointer_software_rendering,
                                 ..
                             } => {
-                                image = DecodedImage::new(
-                                    PixelFormat::RgbA32,
-                                    desktop_size.width,
-                                    desktop_size.height,
-                                );
+                                let (lw, lh) = if gfx_lossless {
+                                    (1, 1)
+                                } else {
+                                    (desktop_size.width, desktop_size.height)
+                                };
+                                image = DecodedImage::new(PixelFormat::RgbA32, lw, lh);
                                 stage.reactivate(
                                     io_channel_id,
                                     user_channel_id,
@@ -2434,10 +2439,10 @@ async fn session(
                                     pointer_software_rendering,
                                     static_channel_chunk_size,
                                 );
-                                send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
+                                fb_w = desktop_size.width;
+                                fb_h = desktop_size.height;
+                                send_json(io, json!({"t": "size", "w": fb_w, "h": fb_h})).await?;
                                 // New framebuffer, blank on both sides: start over lazily.
-                                fb_w = image.width();
-                                fb_h = image.height();
                                 tiles = None;
                                 video = None;
                                 in_frame = false;
@@ -2508,19 +2513,18 @@ async fn session(
         // pass Windows' H.264 ops straight through to the browser.
         if let Some(shared) = &gfx {
             if gfx_lossless {
-                let (frames, frame_dims, needs_refresh) = {
+                let (frames, frame_dims, send_refresh, had_error) = {
                     let mut sh = shared.lock().unwrap();
                     let frames = std::mem::take(&mut sh.frames);
                     let dims = sh.compositor.frame_slice().map(|(d, _, w, h)| (w, h, d.len()));
-                    let needs_refresh = std::mem::take(&mut sh.needs_refresh);
-                    (frames, dims, needs_refresh)
+                    let now = std::time::Instant::now();
+                    let had_error = sh.needs_refresh;
+                    // Check the backoff timer BEFORE taking `needs_refresh` so a
+                    // failure within the cooldown stays pending until the next tick.
+                    let send_refresh = fb_w > 0 && fb_h > 0 && gfx_refresh.try_take(&mut sh.needs_refresh, now);
+                    (frames, dims, send_refresh, had_error)
                 };
-                if needs_refresh
-                    && fb_w > 0
-                    && fb_h > 0
-                    && last_gfx_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
-                {
-                    last_gfx_refresh = Some(std::time::Instant::now());
+                if send_refresh {
                     match stage.request_full_redraw(fb_w, fb_h, true, true) {
                         Ok(pkts) => {
                             for pkt in pkts {
@@ -2532,6 +2536,9 @@ async fn session(
                     }
                 }
                 if !frames.is_empty() {
+                    if !had_error {
+                        gfx_refresh.note_clean_frame();
+                    }
                     let now = std::time::Instant::now();
                     for frame in frames {
                         gfx_in += 1;
@@ -2729,6 +2736,52 @@ impl LinkMeter {
 /// still in flight (prevents wasting bandwidth sharpening during motion).
 fn refine_due(_lan: bool, dirty: bool, lossy: bool, still: Duration, in_flight: u32) -> bool {
     !dirty && lossy && still >= REFINE_AFTER && in_flight == 0
+}
+
+/// Backoff state for lossless EGFX full-redraw recovery requests after decode errors.
+///
+/// Starts at 500 ms and doubles on repeated failures (capped at 10 s) so a
+/// persistently failing codec cannot spam Windows twice a second, while
+/// resetting immediately once a clean frame arrives.
+struct GfxRefreshBackoff {
+    last_sent: Option<std::time::Instant>,
+    delay: Duration,
+}
+
+impl Default for GfxRefreshBackoff {
+    fn default() -> Self {
+        Self { last_sent: None, delay: Duration::from_millis(500) }
+    }
+}
+
+impl GfxRefreshBackoff {
+    const MIN_DELAY: Duration = Duration::from_millis(500);
+    const MAX_DELAY: Duration = Duration::from_secs(10);
+
+    fn can_send(&self, now: std::time::Instant) -> bool {
+        self.last_sent.is_none_or(|t| now.saturating_duration_since(t) >= self.delay)
+    }
+
+    fn try_take(&mut self, flag: &mut bool, now: std::time::Instant) -> bool {
+        if *flag && self.can_send(now) {
+            *flag = false;
+            self.note_sent(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn note_sent(&mut self, now: std::time::Instant) {
+        if self.last_sent.is_some() {
+            self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        }
+        self.last_sent = Some(now);
+    }
+
+    fn note_clean_frame(&mut self) {
+        self.delay = Self::MIN_DELAY;
+    }
 }
 
 /// Per-second counters for the tile path (diagnostics only).
@@ -3212,5 +3265,41 @@ mod tests {
         assert!(is_likely_strip(&InclusiveRectangle { left: 400, top: 192, right: 700, bottom: 255 }));
         // Top piece of a tall dialog ending cleanly on a 64-pixel band boundary: coalesce.
         assert!(is_likely_strip(&InclusiveRectangle { left: 400, top: 224, right: 700, bottom: 255 }));
+    }
+
+    #[test]
+    fn gfx_refresh_keeps_pending_failure_and_backs_off() {
+        let mut backoff = GfxRefreshBackoff::default();
+        let mut needs_refresh = true;
+        let t0 = std::time::Instant::now();
+
+        // First failure sends immediately and clears the flag.
+        assert!(backoff.try_take(&mut needs_refresh, t0));
+        assert!(!needs_refresh);
+
+        // Second failure within 500 ms: blocked, flag MUST stay set.
+        needs_refresh = true;
+        let t1 = t0 + Duration::from_millis(200);
+        assert!(!backoff.try_take(&mut needs_refresh, t1));
+        assert!(needs_refresh, "deferred refresh flag must not be cleared while rate-limited");
+
+        // Once 500 ms has elapsed, the pending failure fires and backoff doubles to 1 s.
+        let t2 = t0 + Duration::from_millis(500);
+        assert!(backoff.try_take(&mut needs_refresh, t2));
+        assert!(!needs_refresh);
+        assert_eq!(backoff.delay, Duration::from_secs(1));
+
+        // Repeated failures back off exponentially up to 10 s.
+        let mut cur = t2;
+        for expected in [Duration::from_secs(2), Duration::from_secs(4), Duration::from_secs(8), Duration::from_secs(10), Duration::from_secs(10)] {
+            cur += backoff.delay;
+            needs_refresh = true;
+            assert!(backoff.try_take(&mut needs_refresh, cur));
+            assert_eq!(backoff.delay, expected);
+        }
+
+        // A clean frame resets the delay back to 500 ms.
+        backoff.note_clean_frame();
+        assert_eq!(backoff.delay, Duration::from_millis(500));
     }
 }

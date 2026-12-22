@@ -240,9 +240,15 @@ impl Video {
 
     /// Force-stop H.264 on a single block (for example after a runtime browser
     /// `VideoDecoder` failure) and return its rectangle so the tile layer can
-    /// immediately repaint crisp lossless pixels.
-    pub fn stop_block(&mut self, block: u8) -> Option<InclusiveRectangle> {
+    /// immediately repaint crisp lossless pixels. When `gen` is provided, a
+    /// stale failure from an older generation is ignored.
+    pub fn stop_block(&mut self, block: u8, gen: Option<u8>) -> Option<InclusiveRectangle> {
         let b = self.blocks.get_mut(usize::from(block))?;
+        if let Some(g) = gen {
+            if g != b.gen {
+                return None;
+            }
+        }
         b.encoder = None;
         b.video = false;
         b.dirty = false;
@@ -540,10 +546,19 @@ mod tests {
         let t1 = t0 + Duration::from_millis(100);
         vid.mark_host_update_at(&rect, t1);
         let evs = vid.step_at(&frame, usize::from(w) * 4, 4, slow_rate, t1 + Duration::from_millis(25));
-        assert!(evs.iter().any(|e| matches!(e, VideoEvent::Start { block: 0, .. })));
+        let start_gen = evs
+            .iter()
+            .find_map(|e| match e {
+                VideoEvent::Start { block: 0, gen, .. } => Some(*gen),
+                _ => None,
+            })
+            .expect("block 0 started");
+        assert!(vid.has_active());
+        // Stale generation vfail must be ignored.
+        assert!(vid.stop_block(0, Some(start_gen.wrapping_sub(1))).is_none());
         assert!(vid.has_active());
 
-        let repair_rect = vid.stop_block(0).expect("repair rect");
+        let repair_rect = vid.stop_block(0, Some(start_gen)).expect("repair rect");
         assert_eq!(repair_rect, InclusiveRectangle { left: 0, top: 0, right: 511, bottom: 511 });
         assert!(!vid.has_active());
     }

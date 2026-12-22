@@ -150,6 +150,17 @@ impl LosslessCompositor {
             tracing::warn!("graphics pipeline: ignoring oversized surface {id} ({width}x{height})");
             return;
         }
+        // If this surface id was already mapped, mark its old output footprint dirty
+        // before replacing it so uncovered surfaces underneath are resent.
+        if let Some(prev) = self.surfaces.remove(&id) {
+            if self.last_direct == Some(id) {
+                self.last_direct = None;
+            }
+            if let Some((ox, oy, target)) = prev.mapped {
+                let (rw, rh) = target.unwrap_or((u32::from(prev.w), u32::from(prev.h)));
+                self.mark_output_dirty(ox, oy, rw, rh);
+            }
+        }
         let len = usize::from(width) * usize::from(height) * 4;
         let mut rgba = vec![0u8; len];
         for px in rgba.chunks_exact_mut(4) {
@@ -171,14 +182,24 @@ impl LosslessCompositor {
     }
 
     pub fn map_surface(&mut self, id: u16, x: u32, y: u32, target: Option<(u32, u32)>) {
-        let rect = if let Some(s) = self.surfaces.get_mut(&id) {
+        let (old_rect, new_rect) = if let Some(s) = self.surfaces.get_mut(&id) {
+            let old = s.mapped.map(|(ox, oy, old_t)| {
+                let (rw, rh) = old_t.unwrap_or((u32::from(s.w), u32::from(s.h)));
+                (ox, oy, rw, rh)
+            });
             s.mapped = Some((x, y, target));
             let (rw, rh) = target.unwrap_or((u32::from(s.w), u32::from(s.h)));
-            Some((x, y, rw, rh))
+            (old, Some((x, y, rw, rh)))
         } else {
-            None
+            (None, None)
         };
-        if let Some((ox, oy, rw, rh)) = rect {
+        if let Some((ox, oy, rw, rh)) = old_rect {
+            if self.last_direct == Some(id) {
+                self.last_direct = None;
+            }
+            self.mark_output_dirty(ox, oy, rw, rh);
+        }
+        if let Some((ox, oy, rw, rh)) = new_rect {
             self.mark_output_dirty(ox, oy, rw, rh);
         }
     }
@@ -747,6 +768,7 @@ impl Channel {
             Codec1Type::Avc420 => {
                 if self.lossless {
                     tracing::warn!("lossless graphics pipeline: unexpected Avc420 update ignored");
+                    self.shared.lock().unwrap().needs_refresh = true;
                     return Ok(());
                 }
                 let mut cursor = ReadCursor::new(&pdu.bitmap_data);
@@ -757,6 +779,7 @@ impl Channel {
             Codec1Type::Avc444 | Codec1Type::Avc444v2 => {
                 if self.lossless {
                     tracing::warn!("lossless graphics pipeline: unexpected Avc444 update ignored");
+                    self.shared.lock().unwrap().needs_refresh = true;
                     return Ok(());
                 }
                 let mut cursor = ReadCursor::new(&pdu.bitmap_data);
@@ -1499,5 +1522,33 @@ mod tests {
                 prev = Some(cur);
             }
         }
+    }
+
+    #[test]
+    fn lossless_compositor_marks_old_rect_dirty_on_remap_and_id_reuse() {
+        let mut c = LosslessCompositor::default();
+        c.reset(64, 64);
+        c.create_surface(1, 64, 64);
+        c.map_surface(1, 0, 0, None);
+        c.apply_fill(1, [255, 255, 255], &[(0, 0, 64, 64)]);
+        c.create_surface(2, 16, 16);
+        c.map_surface(2, 0, 0, None);
+        c.apply_fill(2, [200, 0, 0], &[(0, 0, 16, 16)]);
+        let _ = c.end_frame(1);
+
+        // Move mapped surface 2 from (0,0) to (32,32): old (0,0..16,16) MUST be dirty.
+        c.map_surface(2, 32, 32, None);
+        let f2 = c.end_frame(2);
+        let covers_old = f2.dirty.iter().any(|d| d.left == 0 && d.top == 0 && d.right >= 15 && d.bottom >= 15);
+        assert!(covers_old, "remapping a surface must mark its old footprint dirty: {:?}", f2.dirty);
+        let (data, stride, _, _) = c.frame_slice().unwrap();
+        let p = 4 * stride + 4 * 4;
+        assert_eq!([data[p], data[p + 1], data[p + 2]], [255, 255, 255], "old area restored to underlying white");
+
+        // Reusing mapped surface id 2 via create_surface must also mark its old (32,32..48,48) dirty.
+        c.create_surface(2, 8, 8);
+        let f3 = c.end_frame(3);
+        let covers_reused = f3.dirty.iter().any(|d| d.left <= 32 && d.top <= 32 && d.right >= 47 && d.bottom >= 47);
+        assert!(covers_reused, "reusing a mapped surface id must mark its old footprint dirty: {:?}", f3.dirty);
     }
 }

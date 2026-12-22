@@ -677,9 +677,28 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (!g) return;
     if (g.timer) clearTimeout(g.timer);
     delete vgroups[gid];
-    // Drop any older incomplete groups so frames never jump backwards.
+    var newBlocks = {};
+    for (var ni = 0; ni < g.items.length; ni++) newBlocks[g.items[ni].b] = true;
+    // Only touch older incomplete groups that overlap with blocks in this newer
+    // group (leaving disjoint incomplete groups intact). For overlapping ones,
+    // preserve any already-decoded frames for blocks NOT in the newer group.
     for (var k in vgroups) {
-      if (((gid - (+k)) | 0) > 0) vgroupDiscard(+k);
+      if (((gid - (+k)) | 0) > 0) {
+        var og = vgroups[k], overlaps = false;
+        for (var oi = 0; oi < og.items.length; oi++) {
+          if (newBlocks[og.items[oi].b]) { overlaps = true; break; }
+        }
+        if (!overlaps) continue;
+        if (og.timer) clearTimeout(og.timer);
+        delete vgroups[k];
+        var keep = [];
+        for (var oj = 0; oj < og.items.length; oj++) {
+          var oit = og.items[oj];
+          if (newBlocks[oit.b]) { try { oit.frame.close(); } catch (e) {} }
+          else keep.push(oit);
+        }
+        if (keep.length) queueVframes(keep);
+      }
     }
     queueVframes(g.items);
   }
@@ -694,19 +713,34 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         try { pendingVframes[b].frame.close(); } catch (e) {}
         delete pendingVframes[b];
       }
+      // Leave incomplete groups for other blocks untouched; if a group already
+      // holds a frame for `b`, remove only `b` and flush if the rest is complete.
       for (var k in vgroups) {
-        var vg = vgroups[k], hasB = false;
+        var vg = vgroups[k], kept = [], hadB = false;
         for (var vi = 0; vi < vg.items.length; vi++) {
-          if (vg.items[vi].b === +b) { hasB = true; break; }
+          if (vg.items[vi].b === +b) {
+            hadB = true;
+            try { vg.items[vi].frame.close(); } catch (e) {}
+          } else {
+            kept.push(vg.items[vi]);
+          }
         }
-        if (hasB || vg.expected > 1) vgroupDiscard(+k);
+        if (!hadB) continue;
+        vg.items = kept;
+        vg.expected = Math.max(0, vg.expected - 1);
+        if (!vg.items.length || vg.expected === 0) {
+          vgroupDiscard(+k);
+        } else if (vg.items.length >= vg.expected) {
+          vgroupFlush(+k);
+        }
       }
     }
   }
   function vfail(b, d) {
     if (d && (d.closed || decoders[b] !== d)) return;
+    var gen = d ? d.gen : undefined;
     vstop(b);
-    send({ t: "vfail", b: +b });
+    send(gen === undefined ? { t: "vfail", b: +b } : { t: "vfail", b: +b, g: gen });
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
