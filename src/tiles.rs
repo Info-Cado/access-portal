@@ -61,6 +61,9 @@ const TILE_CACHE_MIN_PIXELS: usize = 16 * 16;
 /// Many-colour regions smaller than this are not worth a lossy pass.
 const MIN_LOSSY_PIXELS: usize = 64 * 64;
 const JPEG_QUALITY: u8 = 90;
+/// Smaller temporary JPEG for moving photos on slow links (< 2 Mbit/s);
+/// always refined to 100% lossless PNG 150 ms after motion stops.
+const SLOW_JPEG_QUALITY: u8 = 72;
 /// Tiles packed on at most this many cores at once.
 const MAX_THREADS: usize = 8;
 
@@ -194,6 +197,7 @@ impl TileCache {
 struct PackBatch {
     jobs: Vec<Job>,
     allow_lossy: bool,
+    slow_jpeg: bool,
     comp: png::Compression,
     cache: Arc<HashMap<TileKey, u16>>,
     next: AtomicUsize,
@@ -261,6 +265,7 @@ impl PackPool {
         &self,
         jobs: Vec<Job>,
         allow_lossy: bool,
+        slow_jpeg: bool,
         comp: png::Compression,
         cache: Arc<HashMap<TileKey, u16>>,
     ) -> (Vec<Job>, Vec<Option<PackResult>>) {
@@ -268,6 +273,7 @@ impl PackPool {
         let batch = Arc::new(PackBatch {
             jobs,
             allow_lossy,
+            slow_jpeg,
             comp,
             cache,
             next: AtomicUsize::new(0),
@@ -315,7 +321,7 @@ fn run_pack_worker(batch: &PackBatch) {
         if i >= batch.jobs.len() {
             break;
         }
-        let res = pack_tile(&batch.jobs[i], batch.allow_lossy, batch.comp, &batch.cache);
+        let res = pack_tile(&batch.jobs[i], batch.allow_lossy, batch.slow_jpeg, batch.comp, &batch.cache);
         local.push((i, res));
     }
     if !local.is_empty() {
@@ -1431,18 +1437,19 @@ impl Tiles {
         allow_lossy: bool,
         comp: png::Compression,
     ) -> (Vec<Job>, Vec<Option<PackResult>>) {
+        let slow_jpeg = !self.lan && self.slow_link;
         let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
         if jobs.len() <= 1 || pixels < 128 * 128 || cores <= 1 {
             let res = jobs
                 .iter()
-                .map(|j| pack_tile(j, allow_lossy, comp, &self.cache.by_hash))
+                .map(|j| pack_tile(j, allow_lossy, slow_jpeg, comp, &self.cache.by_hash))
                 .collect();
             return (jobs, res);
         }
         let cache = self.cache.snapshot();
         let pool = self.pool.get_or_insert_with(|| PackPool::new(cores - 1));
-        pool.run(jobs, allow_lossy, comp, cache)
+        pool.run(jobs, allow_lossy, slow_jpeg, comp, cache)
     }
 
     /// Remember whether the browser now has an exact tile or a JPEG to refine.
@@ -1617,6 +1624,7 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
 fn pack_tile(
     job: &Job,
     allow_lossy: bool,
+    slow_jpeg: bool,
     comp: png::Compression,
     cache: &HashMap<TileKey, u16>,
 ) -> Option<PackResult> {
@@ -1645,7 +1653,7 @@ fn pack_tile(
     }
     if allow_lossy && !job.lossless_only && w * h >= MIN_LOSSY_PIXELS {
         let t_e = Instant::now();
-        if let Some(lossy) = jpeg(rgb, w, h) {
+        if let Some(lossy) = jpeg(rgb, w, h, slow_jpeg) {
             // Clearly photographic (JPEG is under 1/6 of raw RGB): skip hashing
             // and the slow throwaway RGB PNG encode; sharpening replaces it once still.
             if lossy.len() * 6 < rgb.len() {
@@ -1708,14 +1716,21 @@ fn pack_tile(
     Some(PackResult { packed: Packed::Encoded { fmt: FMT_PNG, data, hash }, pal_us, hash_us, enc_us })
 }
 
-/// JPEG without chroma subsampling, so coloured edges (text on photos) stay sharp.
-fn jpeg(rgb: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
+/// JPEG for moving photographic areas (`> 256` colours): 4:4:4 Q90 on normal
+/// links, and smaller 4:2:0 Q72 on slow internet links (`< 2 Mbit/s`) so the
+/// first photo frame crosses the pipe quickly before refining to exact PNG.
+fn jpeg(rgb: &[u8], w: usize, h: usize, slow: bool) -> Option<Vec<u8>> {
     if w > 65535 || h > 65535 {
         return None;
     }
     let mut out = Vec::with_capacity(w * h / 4);
-    let mut encoder = jpeg_encoder::Encoder::new(&mut out, JPEG_QUALITY);
-    encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+    let q = if slow { SLOW_JPEG_QUALITY } else { JPEG_QUALITY };
+    let mut encoder = jpeg_encoder::Encoder::new(&mut out, q);
+    encoder.set_sampling_factor(if slow {
+        jpeg_encoder::SamplingFactor::R_4_2_0
+    } else {
+        jpeg_encoder::SamplingFactor::R_4_4_4
+    });
     encoder.encode(rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb).ok()?;
     Some(out)
 }
@@ -2060,6 +2075,36 @@ mod tests {
         let sent = tiles_of(&batch);
         assert_eq!(sent.len(), 1);
         assert_eq!((sent[0].0, sent[0].1), (600, 300));
+    }
+
+    #[test]
+    fn slow_link_uses_smaller_temp_jpeg_then_refines_exact() {
+        let (w, h) = (512u16, 512u16);
+        let frame = noisy_frame(w.into(), h.into(), 42);
+        let mut normal = Tiles::new(w, h, frame.len(), false);
+        normal.mark(&whole(w, h));
+        let b_norm = normal.next_batch(&frame, usize::from(w) * 4, 4, 1, 2 * 1024 * 1024, false, &[]).unwrap();
+
+        let mut slow = Tiles::new(w, h, frame.len(), false);
+        slow.set_slow_link(true);
+        slow.mark(&whole(w, h));
+        let b_slow = slow.next_batch(&frame, usize::from(w) * 4, 4, 1, 2 * 1024 * 1024, false, &[]).unwrap();
+        assert!(
+            b_slow.len() * 2 < b_norm.len(),
+            "slow link first photo pass ({}) should be under half of normal Q90 4:4:4 ({})",
+            b_slow.len(),
+            b_norm.len()
+        );
+        assert!(slow.has_lossy(), "slow JPEG pass must remain marked for lossless refinement");
+        let mut canvas = VirtualBrowser::new(w.into(), h.into());
+        canvas.apply_batch(&b_slow);
+        let mut seq = 2;
+        while slow.has_lossy() {
+            let r = slow.next_batch(&frame, usize::from(w) * 4, 4, seq, 2 * 1024 * 1024, true, &[]).unwrap();
+            canvas.apply_batch(&r);
+            seq += 1;
+        }
+        canvas.assert_matches_rgba(&frame);
     }
 
     #[test]
