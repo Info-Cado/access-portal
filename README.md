@@ -433,12 +433,37 @@ good one; *Sharp* never lowers it; *Fast* always does.
 the other screen once the browser's window-management permission is allowed;
 its *Full screen* button fills that screen.
 
-**Phones and tablets.** The screen works as a trackpad: slide to move the
-pointer, tap to click, tap twice to double-click, tap then hold and slide to
-drag, hold still for a right-click, two fingers to scroll (up, down and
-sideways), pinch to zoom, two-finger tap to right-click. *Direct* mode (in the
-key bar) clicks where the finger is. The key bar has the keyboard, Esc, Tab,
-arrows, Ctrl/Alt/Shift and F1–F12.
+**Phones and tablets.** The session fills the whole screen (inside the notch and
+home bar). A round button, which can be dragged anywhere, opens an arc of six
+icons around it, with the session still in view:
+
+- **Keyboard** opens at once.
+- **Input**: Mouse or Touch.
+- **Screen**: View, Size, Full screen, Screen 2.
+- **Actions**: Files, Ctrl+Alt+Del.
+- **Settings**: Quality, Sound, Printing, Mic, Camera.
+- **Close**: Disconnect, Sign out of Windows, Log out.
+
+Android's Back closes the open choices, menu, keys or files before it leaves.
+
+- **Mouse** (default): the screen is a trackpad. Slide to move the pointer, tap
+  to click, tap twice to double-click, tap then hold and slide to drag, hold
+  still to right-click.
+- **Touch**: tap to click where the finger is, slide to drag, hold to
+  right-click.
+- **Both**: two-finger tap right-clicks, pinch zooms, two fingers pan a zoomed
+  picture (and scroll when nothing is hidden), three fingers scroll, three-finger
+  tap middle-clicks.
+
+**View** is Fit, Fill (no empty borders, pan to see the rest) or 1:1. **Size** is
+the phone's own screen or the fixed desktop size. 1:1 is one session pixel
+per screen pixel. A pinch does not change the chosen view: rotating the phone
+goes back to it. The keyboard comes with a row
+of Esc, Tab, Ctrl, Alt, Shift, Win, arrows, F1–F12 and Ctrl+Alt+Del; the picture
+moves so the pointer stays above the keyboard.
+
+The gesture tests for this view are in `tests/`: run
+`python3 tests/touch_page.py out`, serve `out` and open `run.html`.
 
 **Microphone and camera.** When an app in the session starts recording or opens
 the camera, the browser asks the user once and then sends its microphone (as
