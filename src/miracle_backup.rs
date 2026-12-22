@@ -220,7 +220,8 @@ fn apply(wanted_apps: &[(String, Vec<App>)], all_apps: &[App], recorded: &[Grant
             [a.work_dir.clone().map(|w| w.replace('/', "\\")), program_dir]
         })
         .flatten()
-        .filter(|d| !d.trim().is_empty())
+        // A drive root holds everything, backup folder included: not a clash.
+        .filter(|d| d.trim_end_matches('\\').len() > 2)
         .collect();
 
     let mut out = Outcome::default();
@@ -269,10 +270,16 @@ fn apply(wanted_apps: &[(String, Vec<App>)], all_apps: &[App], recorded: &[Grant
             out.errors.push(format!("Could not remove {}'s access to {} (icacls {code}).", old.account, old.folder));
         }
     }
-    let mut locked = HashSet::new();
+    // Lock each folder once; no account is added to one that couldn't be.
+    let mut locked: HashMap<String, bool> = HashMap::new();
     for grant in wanted.into_values() {
-        let done = if locked.insert(grant.folder.to_lowercase()) { lock(&grant.folder, &admins) } else { Ok(()) };
-        match done.and_then(|()| add(&grant)) {
+        let ready = *locked.entry(grant.folder.to_lowercase()).or_insert_with(|| {
+            lock(&grant.folder, &admins).map_err(|e| out.errors.push(format!("{e:#}"))).is_ok()
+        });
+        if !ready {
+            continue;
+        }
+        match add(&grant) {
             Ok(()) => out.granted.push(grant),
             Err(e) => out.errors.push(format!("{e:#}")),
         }
@@ -300,6 +307,8 @@ fn lock(folder: &str, admins: &[String]) -> anyhow::Result<()> {
             code => anyhow::bail!("Could not set the permissions of {folder} (icacls {code})."),
         }
     };
+    // Someone else may have made the folder first, and owners can change permissions.
+    run(&["/setowner", "*S-1-5-32-544"])?;
     let mut full: Vec<String> = vec!["*S-1-5-32-544:(OI)(CI)F".into(), "*S-1-5-18:(OI)(CI)F".into()];
     full.extend(admins.iter().map(|sid| format!("*{sid}:(OI)(CI)F")));
     // Without this, whoever made a file could give themselves the right to read it.
