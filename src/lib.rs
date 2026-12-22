@@ -174,6 +174,8 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
     let backups = pool.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(10));
+        // Which accounts are restricted must be on record before the first look.
+        host::fill_account_record().await;
         for tick in 0u64.. {
             every.tick().await;
             if tick % 30 == 0 {

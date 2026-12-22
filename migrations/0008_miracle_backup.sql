@@ -25,3 +25,21 @@ CREATE TABLE backup_grants (
     folder  TEXT NOT NULL COLLATE NOCASE,
     PRIMARY KEY (sid, folder)
 );
+-- Files seen in a backup folder with one name only: backups made there. Only
+-- these are closed again when they get a second name.
+CREATE TABLE backup_own (
+    folder TEXT NOT NULL COLLATE NOCASE,
+    volume INTEGER NOT NULL,
+    file   INTEGER NOT NULL,
+    PRIMARY KEY (volume, file)
+);
+-- Files of someone else that were linked into a backup folder: the permissions
+-- each had, kept on the file itself so the folder's never reach it.
+CREATE TABLE backup_kept (
+    folder   TEXT NOT NULL COLLATE NOCASE,
+    path     TEXT NOT NULL,
+    original TEXT NOT NULL,
+    volume   INTEGER NOT NULL,
+    file     INTEGER NOT NULL,
+    PRIMARY KEY (volume, file)
+);

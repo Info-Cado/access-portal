@@ -1176,11 +1176,14 @@ async fn health(State(state): State<AppState>, _: Admin) -> ApiResult {
 }
 
 /// What this computer needs to serve portal sessions, and whether it has it.
-async fn setup_check(_: Admin) -> ApiResult {
-    let checks = tokio::task::spawn_blocking(|| host::setup_blocking(&[]))
+async fn setup_check(State(state): State<AppState>, _: Admin) -> ApiResult {
+    let mut checks = tokio::task::spawn_blocking(|| host::setup_blocking(&[]))
         .await
         .map_err(anyhow::Error::from)?
         .map_err(host_error)?;
+    if let Some(detail) = miracle_backup::warning(&state.pool).await {
+        checks.push(json!({ "id": "miracle-backup", "label": "Miracle backup folder", "ok": false, "warn": true, "detail": detail }));
+    }
     Ok(Json(json!({ "checks": checks })))
 }
 

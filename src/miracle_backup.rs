@@ -418,6 +418,17 @@ fn issuer(sid: &str) -> &str {
     sid.rsplit_once('-').map_or(sid, |(issuer, _)| issuer)
 }
 
+/// What the portal warns an administrator about, when there is anything.
+pub async fn warning(pool: &sqlx::SqlitePool) -> Option<String> {
+    let paths = crate::db::backup_kept_paths(pool).await.unwrap_or_default();
+    let first = paths.first()?;
+    let more = match paths.len() - 1 {
+        0 => String::new(),
+        n => format!(" (and {n} more)"),
+    };
+    Some(format!("{first}{more} is also linked elsewhere, so it was left as it was"))
+}
+
 /// Delete Miracle's test file from `folder` if it was left there.
 fn remove_stale_probe(folder: &std::path::Path) -> std::io::Result<bool> {
     let probe = folder.join(PROBE);
@@ -497,7 +508,6 @@ pub async fn sync(pool: &sqlx::SqlitePool, repair: bool) -> anyhow::Result<()> {
         let mine: Vec<App> = db::apps_for_user(pool, user.id).await?.into_iter().filter(is_miracle).collect();
         users.push((user.win_username.clone(), mine));
     }
-    let names: Vec<String> = users.iter().map(|(name, _)| name.clone()).collect();
     let grants = db::backup_grants(pool).await?;
     let folders = db::backup_folders(pool).await?;
     // Nothing to do, and no need to look at any account.
@@ -506,9 +516,7 @@ pub async fn sync(pool: &sqlx::SqlitePool, repair: bool) -> anyhow::Result<()> {
     }
 
     let plan = tokio::task::spawn_blocking(move || plan(&users, &apps, &grants, folders)).await?;
-    // Only the portal restricts accounts, so only its own are asked.
-    let portals: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
-    let restricted = restricted_accounts(&plan.others, &portals).await;
+    let restricted = restricted_accounts(&plan.others).await?;
     let mut errors = plan.errors.clone();
     for job in plan.jobs {
         if let Err(e) = run_job(pool, &job, &plan.others, &restricted, repair).await {
@@ -539,8 +547,9 @@ async fn run_job(
     if job.writers.is_empty() {
         let original = job.original.clone().unwrap_or_default();
         let children = db::backup_children(pool, &folder).await?;
+        let kept = db::backup_kept(pool, &folder).await?;
         let path = folder.clone();
-        tokio::task::spawn_blocking(move || give_back(&path, &original, &children)).await??;
+        tokio::task::spawn_blocking(move || give_back(&path, &original, &children, &kept)).await??;
         db::remove_backup_grants(pool, &folder).await?;
         db::remove_backup_folder(pool, &folder).await?;
         tracing::info!("gave the Miracle backup folder {folder} its permissions back");
@@ -548,11 +557,11 @@ async fn run_job(
     }
     let mut who = Who { writers: job.writers.iter().map(|g| g.sid.clone()).collect(), ..Who::default() };
     who.admins = host::admin_accounts();
-    for (name, sid) in others {
+    for (_, sid) in others {
         if who.writers.contains(sid) || who.admins.contains(sid) {
             continue;
         }
-        match restricted.contains(name) {
+        match restricted.contains(sid) {
             true => who.shut_out.push(sid.clone()),
             false => who.keepers.push(sid.clone()),
         }
@@ -564,8 +573,10 @@ async fn run_job(
     if job.original.is_none() {
         db::add_backup_folder(pool, &folder, &closing.original).await?;
     }
+    // Before anything is passed down: files of others that were linked in.
+    let own = keep_strangers(pool, &folder).await?;
     let (path, writers) = (folder.clone(), closing.writers.clone());
-    let open = tokio::task::spawn_blocking(move || write(&path, closing)).await??;
+    let open = tokio::task::spawn_blocking(move || write(&path, closing, &own)).await??;
     for child in &open {
         db::add_backup_child(pool, &folder, child).await?;
     }
@@ -699,27 +710,13 @@ fn other_accounts(errors: &mut Vec<String>) -> Vec<(String, String)> {
     accounts
 }
 
-/// The accounts the portal restricts to one program: they can't use Miracle
-/// outside it, so they need nothing the folder used to give everyone.
-///
-/// Reading this opens the account's settings, which can get in the way of its
-/// sign-in, so only the portal's accounts are asked: those of its users
-/// (`portal_users`, in small letters) and of its Remote Desktop group.
+/// The accounts (by SID) the portal restricts to one program: they can't use
+/// Miracle outside it, so they need nothing the folder used to give everyone.
+/// Read from the portal's own record; no account's settings file is opened.
 #[cfg(windows)]
-async fn restricted_accounts(accounts: &[(String, String)], portal_users: &[String]) -> HashSet<String> {
-    let mut restricted = HashSet::new();
-    let group = host::portal_group_sids();
-    let ours = |name: &str, sid: &String| portal_users.contains(&name.to_lowercase()) || group.contains(sid);
-    for (name, _) in accounts.iter().filter(|(name, sid)| !name.is_empty() && ours(name, sid)) {
-        match host::desktop_mode_cached(name).await {
-            Ok(mode) if mode != "app" => {}
-            // Unknown counts as restricted: never open the folder on a guess.
-            _ => {
-                restricted.insert(name.clone());
-            }
-        }
-    }
-    restricted
+async fn restricted_accounts(accounts: &[(String, String)]) -> anyhow::Result<HashSet<String>> {
+    let sids: Vec<String> = accounts.iter().map(|(_, sid)| sid.clone()).collect();
+    Ok(tokio::task::spawn_blocking(move || sids.into_iter().filter(|sid| host::is_restricted(sid)).collect()).await?)
 }
 
 #[cfg(windows)]
@@ -795,19 +792,23 @@ fn verify(next: &Acl, who: &Who) -> anyhow::Result<()> {
 }
 
 /// Everything inside `folder` as (path, is a folder), without going through
-/// links: Windows does not pass rights down through them either.
-///
-/// A file may have more names (hard links). It has one set of permissions, so
-/// it follows the folder under all of them; one with a name outside is named
-/// in the log.
+/// links: Windows does not pass rights down through them either. What cannot
+/// be looked into is named in the log and passed over.
 #[cfg(windows)]
 fn inside(folder: &std::path::Path) -> anyhow::Result<Vec<(std::path::PathBuf, bool)>> {
     use std::os::windows::fs::MetadataExt;
     const REPARSE_POINT: u32 = 0x400;
     let (mut found, mut todo) = (Vec::new(), vec![folder.to_path_buf()]);
     while let Some(dir) = todo.pop() {
-        for entry in std::fs::read_dir(&dir).map_err(|e| anyhow::anyhow!("Could not look into {}: {e}", dir.display()))? {
-            let entry = entry?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir == folder => anyhow::bail!("Could not look into {}: {e}", dir.display()),
+            Err(e) => {
+                tracing::warn!("could not look into {}; passed over: {e}", dir.display());
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
             // Miracle's test file comes and goes.
             let Ok(meta) = entry.metadata() else { continue };
@@ -831,20 +832,127 @@ fn name_outside(file: &std::path::Path, folder: &str) -> anyhow::Result<Option<S
     Ok(crate::win::file_names(file)?.into_iter().find(|name| !within(name, folder)))
 }
 
-/// Say which files have a name outside the folder.
+/// A file as the database names it.
 #[cfg(windows)]
-fn report_outside_names(files: &[(std::path::PathBuf, bool)], folder: &str) {
-    for (path, _) in files.iter().filter(|(_, is_dir)| !is_dir) {
-        match name_outside(path, folder) {
-            Ok(None) => {}
-            Ok(Some(name)) => tracing::warn!(
-                "{} also has the name {name}, outside the backup folder; its permissions follow the folder under both",
-                path.display()
-            ),
-            Err(e) if path.exists() => tracing::warn!("could not list the names of {}: {e:#}", path.display()),
+fn key((volume, file): (u32, u64)) -> (i64, i64) {
+    (i64::from(volume), file as i64)
+}
+
+/// The files in a folder by how many names they have.
+#[cfg(windows)]
+#[derive(Default)]
+struct Survey {
+    single: Vec<(i64, i64)>,
+    several: Vec<(std::path::PathBuf, (u32, u64))>,
+}
+
+#[cfg(windows)]
+fn survey(folder: &str) -> anyhow::Result<Survey> {
+    let mut survey = Survey::default();
+    for (path, is_dir) in inside(std::path::Path::new(folder))? {
+        if is_dir {
+            continue;
+        }
+        match crate::win::file_info(&path) {
+            Ok((id, 1)) => survey.single.push(key(id)),
+            Ok((id, _)) => survey.several.push((path, id)),
+            Err(e) if path.exists() => tracing::warn!("could not look at {}; passed over: {e:#}", path.display()),
             Err(_) => {}
         }
     }
+    Ok(survey)
+}
+
+/// The same entries held by the file itself: the same access, and nothing a
+/// folder passes down changes it.
+fn pinned(acl: &Acl) -> Acl {
+    Acl { protected: true, aces: acl.aces.iter().map(Ace::own).collect() }
+}
+
+/// A file has one set of permissions under all its names. One that was not made
+/// in the folder and has a name outside it belongs to someone else: before the
+/// folder's permissions can reach it, the ones it has are put on the file
+/// itself. Gives the files known to be backups.
+#[cfg(windows)]
+async fn keep_strangers(pool: &sqlx::SqlitePool, folder: &str) -> anyhow::Result<HashSet<(i64, i64)>> {
+    let path = folder.to_string();
+    let found = tokio::task::spawn_blocking(move || survey(&path)).await??;
+    db::add_backup_own(pool, folder, &found.single).await?;
+    let own = db::backup_own(pool, folder).await?;
+    let kept = db::backup_kept(pool, folder).await?;
+    let (path, known, made) = (folder.to_string(), kept.clone(), own.clone());
+    let strangers = tokio::task::spawn_blocking(move || strangers(&path, found.several, &known, &made)).await??;
+    // What each had is stored before it is changed.
+    for child in &strangers {
+        db::add_backup_kept(pool, folder, child).await?;
+    }
+    for gone in tokio::task::spawn_blocking(move || pin_strangers(&strangers, &kept)).await?? {
+        db::remove_backup_kept(pool, gone.0, gone.1).await?;
+    }
+    Ok(own)
+}
+
+/// The files with several names that are someone else's, each with the
+/// permissions it had.
+#[cfg(windows)]
+fn strangers(
+    folder: &str,
+    several: Vec<(std::path::PathBuf, (u32, u64))>,
+    kept: &[Child],
+    own: &HashSet<(i64, i64)>,
+) -> anyhow::Result<Vec<Child>> {
+    let mut found = Vec::new();
+    for (path, id) in several {
+        let record = kept.iter().find(|k| k.id() == id);
+        if record.is_none() && (own.contains(&key(id)) || matches!(name_outside(&path, folder), Ok(None))) {
+            continue;
+        }
+        let original = match record {
+            Some(k) => k.original.clone(),
+            None => match crate::win::hold(&path, id).and_then(|h| h.map(|h| h.dacl_sddl()).transpose()) {
+                Ok(Some(original)) => original,
+                Ok(None) => continue,
+                Err(e) => {
+                    tracing::warn!("{} has another name outside the backup folder and can't be opened: {e:#}", path.display());
+                    continue;
+                }
+            },
+        };
+        let (volume, file) = key(id);
+        found.push(Child { path: path.to_string_lossy().into_owned(), original, volume, file });
+    }
+    Ok(found)
+}
+
+/// Put each stranger's permissions on the file itself. Gives the records that
+/// are no longer needed.
+#[cfg(windows)]
+fn pin_strangers(strangers: &[Child], kept: &[Child]) -> anyhow::Result<Vec<(i64, i64)>> {
+    for child in strangers {
+        let path = std::path::Path::new(&child.path);
+        let Some(held) = held(path, child) else { continue };
+        let now = Acl::parse(&held.dacl_sddl()?);
+        if !now.protected {
+            held.store_dacl(&pinned(&now).text())?;
+            tracing::warn!("{} also has a name outside the backup folder; its permissions were left as they were", child.path);
+        }
+    }
+    // One whose other names are gone is an ordinary file of the folder again.
+    let mut gone = Vec::new();
+    for child in kept {
+        let path = std::path::Path::new(&child.path);
+        match crate::win::file_info(path) {
+            Ok((id, 1)) if id == child.id() => {
+                if let Some(held) = held(path, child) {
+                    held.set_dacl("D:", false)?;
+                    gone.push((child.volume, child.file));
+                }
+            }
+            Err(_) if !path.exists() => gone.push((child.volume, child.file)),
+            _ => {}
+        }
+    }
+    Ok(gone)
 }
 
 /// A checked plan for one folder.
@@ -904,46 +1012,54 @@ fn check(folder: &str, stored: Option<String>, mut who: Who, repair: bool) -> an
 /// Set the folder's list (when it needs it), then find what inside still lets a
 /// writer in, with what it has now: by permissions of its own, or, for a file
 /// with a second name, by what the folder of that name passed to it. So this
-/// runs at every check.
+/// runs at every check. A file with a name outside is only changed when it is
+/// a backup made here (`own`).
+///
+/// Windows passes the folder's list down by itself, so a second name given to
+/// someone's file after [`keep_strangers`] looked and before this is done is
+/// not held back.
 #[cfg(windows)]
-fn write(folder: &str, closing: Closing) -> anyhow::Result<Vec<Child>> {
+fn write(folder: &str, closing: Closing, own: &HashSet<(i64, i64)>) -> anyhow::Result<Vec<Child>> {
     let path = std::path::Path::new(folder);
     if let Some(next) = &closing.next {
         crate::win::set_dacl(path, &next.text(), next.protected)?;
         tracing::info!("set the permissions of the Miracle backup folder {folder}");
     }
     let mut open = Vec::new();
-    let found = inside(path)?;
-    if closing.next.is_some() {
-        report_outside_names(&found, folder);
-    }
-    for (child, is_dir) in found {
-        // Which file this is, before its permissions are read.
-        let Ok((volume, file)) = crate::win::file_id(&child) else {
-            if child.exists() {
-                anyhow::bail!("Could not open {}.", child.display());
-            }
-            continue;
-        };
-        let Ok(acl) = read_acl(&child) else {
-            if child.exists() {
-                anyhow::bail!("Could not read the permissions of {}.", child.display());
-            }
-            continue;
-        };
-        let its_own = acl.protected
-            || acl.aces.iter().any(|a| !a.inherited())
-            || !is_dir && crate::win::file_names(&child).is_ok_and(|names| names.len() > 1);
-        if its_own && lets_in(&child, is_dir, &acl, &closing.writers)? {
-            open.push(Child {
-                path: child.to_string_lossy().into_owned(),
-                original: acl.text(),
-                volume: i64::from(volume),
-                file: file as i64,
-            });
+    for (child, is_dir) in inside(path)? {
+        match still_open(&child, is_dir, folder, &closing.writers, own) {
+            Ok(Some(found)) => open.push(found),
+            Ok(None) => {}
+            // Whoever made a file can shut even the portal out of it: the rest
+            // of the folder is still looked at.
+            Err(e) if child.exists() => tracing::warn!("could not check {}; passed over: {e:#}", child.display()),
+            Err(_) => {}
         }
     }
     Ok(open)
+}
+
+#[cfg(windows)]
+fn still_open(
+    child: &std::path::Path,
+    is_dir: bool,
+    folder: &str,
+    writers: &[String],
+    own: &HashSet<(i64, i64)>,
+) -> anyhow::Result<Option<Child>> {
+    // Which file this is, before its permissions are read.
+    let (id, names) = crate::win::file_info(child)?;
+    let several = !is_dir && names > 1;
+    if several && !own.contains(&key(id)) && !matches!(name_outside(child, folder), Ok(None)) {
+        return Ok(None);
+    }
+    let acl = read_acl(child)?;
+    let its_own = acl.protected || several || acl.aces.iter().any(|a| !a.inherited());
+    if !its_own || !lets_in(child, is_dir, &acl, writers)? {
+        return Ok(None);
+    }
+    let (volume, file) = key(id);
+    Ok(Some(Child { path: child.to_string_lossy().into_owned(), original: acl.text(), volume, file }))
 }
 
 /// Whether a writer could read a file, or change who may use a file or folder.
@@ -1006,7 +1122,7 @@ fn held(path: &std::path::Path, child: &Child) -> Option<crate::win::Held> {
 
 /// Put a folder, and what was changed inside it, back as they were.
 #[cfg(windows)]
-fn give_back(folder: &str, original: &str, children: &[Child]) -> anyhow::Result<()> {
+fn give_back(folder: &str, original: &str, children: &[Child], kept: &[Child]) -> anyhow::Result<()> {
     let path = std::path::Path::new(folder);
     if !path.exists() {
         return Ok(()); // nothing left to give back
@@ -1026,6 +1142,17 @@ fn give_back(folder: &str, original: &str, children: &[Child]) -> anyhow::Result
         }
         let back = restored(&Acl::parse(&child.original));
         held.set_dacl(&back.text(), back.protected)?;
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    // Files of others get the very list they had, unless it was changed since.
+    for (path, id) in survey(folder)?.several.into_iter().chain(kept.iter().map(|k| (k.path.clone().into(), k.id()))) {
+        let Some(child) = kept.iter().find(|k| k.id() == id) else { continue };
+        let Ok(Some(held)) = crate::win::hold(&path, id) else { continue };
+        if Acl::parse(&held.dacl_sddl()?).text() == pinned(&Acl::parse(&child.original)).text() {
+            held.store_dacl(&child.original)?;
+        }
     }
     Ok(())
 }
@@ -1222,13 +1349,15 @@ mod tests {
         let who = Who { writers: vec![WRITER.into()], admins: host::admin_accounts(), ..Who::default() };
         let closing = check(&folder, None, who, true).unwrap();
         let original = closing.original.clone();
-        let open = write(&folder, closing).unwrap();
+        // The second name is of a backup made here.
+        let own: HashSet<(i64, i64)> = survey(&folder).unwrap().several.iter().map(|(_, id)| key(*id)).collect();
+        let open = write(&folder, closing, &own).unwrap();
         shut(&open, &[WRITER.to_string()]).unwrap();
         assert_eq!(elsewhere(), untouched, "closing went through the junction");
         // Once more, as at every start.
         let who = Who { writers: vec![WRITER.into()], admins: host::admin_accounts(), ..Who::default() };
         let again = check(&folder, Some(original.clone()), who, true).unwrap();
-        let more = write(&folder, again).unwrap();
+        let more = write(&folder, again, &own).unwrap();
         shut(&more, &[WRITER.to_string()]).unwrap();
         assert_eq!(elsewhere(), untouched, "repair went through the junction");
         let can = |path: &std::path::Path| {
@@ -1244,7 +1373,7 @@ mod tests {
         assert_ne!(can(&other_name) & LIST, 0, "Windows passes it on to the other name");
         let who = Who { writers: vec![WRITER.into()], admins: host::admin_accounts(), ..Who::default() };
         let usual = check(&folder, Some(original.clone()), who, false).unwrap();
-        let found = write(&folder, usual).unwrap();
+        let found = write(&folder, usual, &own).unwrap();
         shut(&found, &[WRITER.to_string()]).unwrap();
         assert_eq!(can(&other_name) & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "still open");
         for name in [r"Sun\cmp0001.zip", r"Mon\cmp0002.zip"] {
@@ -1263,10 +1392,66 @@ mod tests {
         let day = crate::win::dacl_sddl(&dir.join("Mon")).unwrap();
         shut(&swapped, &[WRITER.to_string()]).unwrap();
         assert_eq!(crate::win::dacl_sddl(&dir.join("Mon")).unwrap(), day);
-        give_back(&folder, &original, &open).unwrap();
+        give_back(&folder, &original, &open, &[]).unwrap();
         assert_eq!(all(), before);
         assert_eq!(elsewhere()[1..], theirs[1..], "giving back went through the junction");
         std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
+
+    /// Real Windows: someone else's file linked into the folder keeps exactly
+    /// the permissions it had, and a file that shuts the portal out does not
+    /// stop the rest.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_linked_in_file_of_another_keeps_its_permissions() {
+        const WRITER: &str = "S-1-5-19"; // Local Service
+        const OTHER: &str = "S-1-5-20"; // Network Service
+        let dir = std::env::temp_dir().join(format!("ap-strange-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("ap-theirs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sun")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        crate::win::set_dacl(&outside, &format!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{WRITER})(A;OICI;0x1200a9;;;{OTHER})"), true)
+            .unwrap();
+        let theirs = outside.join("theirs.dat");
+        std::fs::write(&theirs, "x").unwrap();
+        std::fs::write(dir.join("cmp0001.zip"), "x").unwrap();
+        let hidden = dir.join("Sun").join("hidden.zip");
+        std::fs::write(&hidden, "x").unwrap();
+        crate::win::set_dacl(&hidden, "D:P(A;;0x80;;;OW)", true).unwrap();
+        std::fs::hard_link(&theirs, dir.join("Sun").join("linked.dat")).unwrap();
+        let had = crate::win::dacl_sddl(&theirs).unwrap();
+        let rights = || {
+            [WRITER, OTHER].map(|who| {
+                let owner = crate::win::owner_sid(&theirs).unwrap();
+                crate::win::effective_rights(who, &owner, &crate::win::dacl_sddl(&theirs).unwrap()).unwrap()
+            })
+        };
+        let before = rights();
+
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        let folder = crate::win::final_path(&dir).unwrap();
+        let grant = Grant { account: "someone".into(), sid: WRITER.into(), folder: folder.clone() };
+        let job = |original| Job { folder: folder.clone(), original, writers: vec![grant.clone()] };
+        run_job(&pool, &job(None), &[], &HashSet::new(), true).await.unwrap();
+        assert_eq!(rights(), before, "after closing");
+        let original = db::backup_folders(&pool).await.unwrap().remove(0).original;
+        run_job(&pool, &job(Some(original.clone())), &[], &HashSet::new(), true).await.unwrap();
+        assert_eq!(rights(), before, "after a repair");
+        run_job(&pool, &job(Some(original.clone())), &[], &HashSet::new(), false).await.unwrap();
+        assert_eq!(rights(), before, "after the five-minute check");
+        assert!(warning(&pool).await.unwrap().contains("linked.dat"));
+        let file = dir.join("cmp0001.zip");
+        let owner = crate::win::owner_sid(&file).unwrap();
+        let can = crate::win::effective_rights(WRITER, &owner, &crate::win::dacl_sddl(&file).unwrap()).unwrap();
+        assert_eq!(can & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "the backup beside it is closed: {can:x}");
+
+        let back = Job { folder: folder.clone(), original: Some(original), writers: Vec::new() };
+        run_job(&pool, &back, &[], &HashSet::new(), true).await.unwrap();
+        assert_eq!(crate::win::dacl_sddl(&theirs).unwrap(), had, "after giving back");
+        assert!(warning(&pool).await.is_none());
         std::fs::remove_dir_all(&dir).unwrap();
         std::fs::remove_dir_all(&outside).unwrap();
     }
