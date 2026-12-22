@@ -1273,7 +1273,7 @@ fn step_switch(win_username: &str, full: bool) {
 
 fn busy_message(user: &User) -> String {
     format!(
-        "{}'s app has a window with unsaved work open, so it was left running (closing it now could lose that work). \
+        "{}'s app may have unsaved work open, so it was left running (closing it now could lose that work). \
          Ask them to save and close it, or force the sign-out.",
         user.username
     )

@@ -821,6 +821,35 @@ pub fn has_empty_dacl(path: &Path) -> Option<bool> {
     Some(empty)
 }
 
+/// Whether ordinary users may run a file: an entry allows the Users group and
+/// none denies anyone. `None` when the permissions can't be read.
+pub fn users_may_run(path: &Path) -> Option<bool> {
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    };
+    let w = wide_path(path);
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, sec::DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd)
+    };
+    if rc != 0 {
+        return None;
+    }
+    let mut text: *mut u16 = null_mut();
+    let mut len = 0u32;
+    let ok = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, sec::DACL_SECURITY_INFORMATION, &mut text, &mut len)
+    };
+    unsafe { LocalFree(sd) };
+    if ok == 0 {
+        return None;
+    }
+    let sddl = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, len as usize) });
+    unsafe { LocalFree(text.cast()) };
+    let sddl = sddl.trim_end_matches('\0');
+    Some(sddl.contains(";;;BU)") && !sddl.contains("(D;"))
+}
+
 /// A folder's own permission list, as far as the portal cares about it.
 pub struct FolderAccess {
     /// It no longer takes permissions from its parent folder.

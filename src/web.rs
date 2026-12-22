@@ -19,7 +19,7 @@ use tokio::io::AsyncWriteExt as _;
 use crate::activity::Actor;
 use crate::error::AppError;
 use crate::models::User;
-use crate::{access, activity, auth, db, rdp, settings, transport, AppState};
+use crate::{access, activity, auth, db, host, rdp, settings, transport, AppState};
 
 pub fn router(state: AppState) -> Router {
     Router::new()
@@ -576,6 +576,14 @@ async fn rdp_socket(
         Ok(target) => target,
         Err(status) => return Ok(status.into_response()),
     };
+    if !program_can_start(&state, &user, &headers).await {
+        return Ok(upgrade.on_upgrade(move |mut socket| async move {
+            use axum::extract::ws::Message;
+            let why = "Your program can't be opened right now. Tell your administrator.";
+            let _ = socket.send(Message::Text(serde_json::json!({"t": "closed", "m": why}).to_string().into())).await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }));
+    }
     // Straight from the local network (not through the tunnel, whose address
     // is the browser's public one).
     target.lan = state.config.lan_mode
@@ -587,6 +595,36 @@ async fn rdp_socket(
         let listed = presence.enter(connection.clone());
         run_logged(target, listed, connection, health, Box::new(transport::WsTransport(socket))).await;
     }))
+}
+
+/// Whether the user's Windows account can open its program: true for accounts
+/// without one, and for full desktops. A refusal is noted for the administrator.
+async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
+    let account = &user.win_username;
+    let mut has_program = false;
+    for other in db::list_users(&state.pool).await.unwrap_or_default() {
+        if other.win_username.eq_ignore_ascii_case(account) {
+            let apps = db::apps_for_user(&state.pool, other.id).await.unwrap_or_default();
+            has_program |= apps.iter().any(|a| a.program.as_deref().is_some_and(|p| !p.trim().is_empty()));
+        }
+    }
+    if !has_program {
+        return true;
+    }
+    let Err(e) = host::launcher_ready().await else { return true };
+    // A full desktop doesn't use the launcher.
+    if host::desktop_mode_cached(account).await.is_ok_and(|mode| mode != "app") {
+        return true;
+    }
+    tracing::warn!("not connecting {account}: {e:#}");
+    Actor::new(&state.pool, user, &client_address(headers))
+        .log(
+            "session_failed",
+            "Not connected: the program launcher is missing or blocked. Check the antivirus on this computer \
+             and allow the folder C:\\ProgramData\\AccessPortal-Shell",
+        )
+        .await;
+    false
 }
 
 /// Run a session with its presence entry, and note its start and end in the
@@ -654,6 +692,10 @@ async fn rtc_offer(
         Ok(target) => target,
         Err(status) => return Ok(status.into_response()),
     };
+    if !program_can_start(&state, &user, &headers).await {
+        // The page falls back to the WebSocket, which says why.
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let username = target.username.clone();
     let lan_mode = state.config.lan_mode;
     let connection = connection_info(&state, &user, &key, &headers, "direct").await;
