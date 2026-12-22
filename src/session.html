@@ -1034,20 +1034,23 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
 
   function startWebSocket() {
     var mine = ++linkGen;
-    var proto = location.protocol === "https:" ? "wss" : "ws";
-    var ws = new WebSocket(proto + "://" + location.host + "/ws/" + encodeURIComponent(key) + query);
-    ws.binaryType = "arraybuffer";
-    ws.onopen = function () {
-      link = {
-        kind: "relayed",
-        send: function (s) { if (ws.readyState === 1) ws.send(s); },
-        sendBin: function (b) { if (ws.readyState === 1 && ws.bufferedAmount < 4e6) ws.send(b); }
+    capsReady.then(function () {
+      if (closed || mine !== linkGen) return;
+      var proto = location.protocol === "https:" ? "wss" : "ws";
+      var ws = new WebSocket(proto + "://" + location.host + "/ws/" + encodeURIComponent(key) + query);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = function () {
+        link = {
+          kind: "relayed",
+          send: function (s) { if (ws.readyState === 1) ws.send(s); },
+          sendBin: function (b) { if (ws.readyState === 1 && ws.bufferedAmount < 4e6) ws.send(b); }
+        };
+        showLink();
       };
-      showLink();
-    };
-    ws.onmessage = function (ev) { if (typeof ev.data === "string") onText(ev.data); else onBinary(ev.data); };
-    ws.onclose = function () { lost(mine); };
-    closeLink = function () { ws.onclose = null; try { ws.close(); } catch (e) {} };
+      ws.onmessage = function (ev) { if (typeof ev.data === "string") onText(ev.data); else onBinary(ev.data); };
+      ws.onclose = function () { lost(mine); };
+      closeLink = function () { ws.onclose = null; try { ws.close(); } catch (e) {} };
+    });
   }
 
   // Data channel messages are chunked: one flag byte (1 = last chunk, 2 = text) then the payload.
@@ -1067,7 +1070,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       dc = pc.createDataChannel("session", { ordered: true });   // video and drawing commands need their order
     } catch (e) { return giveUp(); }
     dc.binaryType = "arraybuffer";
-    timer = setTimeout(giveUp, 8000);
+    timer = setTimeout(giveUp, 3500);
 
     var parts = [], encoder = new TextEncoder(), decoder = new TextDecoder();
     dc.onopen = function () {
@@ -1115,20 +1118,33 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     };
     dc.onclose = function () { if (settled && link && link.kind === "direct") lost(mine); else giveUp(); };
     closeLink = function () { linkGen++; try { dc.close(); } catch (e) {} try { pc.close(); } catch (e) {} };
-    pc.onconnectionstatechange = function () {
-      if (pc.connectionState === "failed") {
+    var onFail = function () {
+      if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
         if (link && link.kind === "direct") { try { pc.close(); } catch (e) {} lost(mine); } else giveUp();
       }
     };
+    pc.onconnectionstatechange = onFail;
+    pc.oniceconnectionstatechange = onFail;
 
-    pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer); }).then(function () {
-      // Wait briefly for the browser to list its own addresses, then send the offer.
+    // Overlap ICE candidate gathering with WebCodecs capability probing.
+    var iceReady = pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer); }).then(function () {
       return new Promise(function (resolve) {
         if (pc.iceGatheringState === "complete") return resolve();
-        var t = setTimeout(resolve, 1500);
-        pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); } };
+        var done = false, quiet = null;
+        var finish = function () { if (!done) { done = true; clearTimeout(hard); clearTimeout(quiet); resolve(); } };
+        var hard = setTimeout(finish, 1200);
+        pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") finish(); };
+        pc.onicecandidate = function (ev) {
+          if (!ev || !ev.candidate) { finish(); return; }
+          clearTimeout(quiet);
+          var c = ev.candidate.candidate || "";
+          // Once a public (srflx/relay) candidate arrives, wait briefly; otherwise 300 ms quiet window.
+          quiet = setTimeout(finish, /typ (srflx|relay)\b/.test(c) ? 150 : 300);
+        };
       });
-    }).then(function () {
+    });
+    Promise.all([iceReady, capsReady]).then(function () {
+      if (settled || mine !== linkGen) throw new Error("aborted");
       return fetch("/rtc/" + encodeURIComponent(key) + query, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -1151,27 +1167,24 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   function startLink() { if (rtc.p2p && window.RTCPeerConnection) startDirect(); else startWebSocket(); }
-  // Tell the server (?ad=aac) when this browser can decode AAC sound.
+  // Probe audio and video decoder support in parallel, overlapped with WebRTC
+  // offer/ICE gathering so connection setup never blocks on serial codec checks.
   var audioCheck = (window.AudioDecoder && AudioDecoder.isConfigSupported)
     ? AudioDecoder.isConfigSupported({ codec: "mp4a.40.2", sampleRate: 44100, numberOfChannels: 2 })
         .then(function (s) { if (s && s.supported) query += "&ad=aac"; }).catch(function () {})
     : Promise.resolve();
-  // Tell the server (via ?vd=1) only if this browser can actually decode the video,
-  // so one that can't simply gets the tile stream.
-  if (window.VideoDecoder && VideoDecoder.isConfigSupported) {
-    // vd=2: can decode Windows' own H.264 (High profile); vd=1: the portal's.
-    VideoDecoder.isConfigSupported({ codec: GCODEC, optimizeForLatency: true })
-      .then(function (s) {
-        if (s && s.supported) { query += "&vd=2"; return; }
-        return VideoDecoder.isConfigSupported({ codec: VCODEC, optimizeForLatency: true })
-          .then(function (t) { if (t && t.supported) query += "&vd=1"; });
+  // vd=2: can decode Windows' own H.264 (High profile); vd=1: the portal's.
+  var videoCheck = (window.VideoDecoder && VideoDecoder.isConfigSupported)
+    ? Promise.all([
+        VideoDecoder.isConfigSupported({ codec: GCODEC, optimizeForLatency: true }).catch(function () { return null; }),
+        VideoDecoder.isConfigSupported({ codec: VCODEC, optimizeForLatency: true }).catch(function () { return null; })
+      ]).then(function (res) {
+        if (res[0] && res[0].supported) query += "&vd=2";
+        else if (res[1] && res[1].supported) query += "&vd=1";
       })
-      .catch(function () {})
-      .then(function () { return audioCheck; })
-      .then(startLink);
-  } else {
-    audioCheck.then(startLink);
-  }
+    : Promise.resolve();
+  var capsReady = Promise.all([videoCheck, audioCheck]);
+  startLink();
 
 
   // ---- clipboard (text) ----
