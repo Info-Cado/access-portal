@@ -237,7 +237,11 @@ async fn create_user(
     };
     check_app_ids(&state, &input.app_ids).await?;
     let win_password = if input.create_windows_account {
-        // The account is made first, so a failure leaves nothing half done.
+        // The program is checked, then the account is made first, so a failure
+        // leaves nothing half done.
+        let mut apps = db::list_apps(&state.pool).await?;
+        apps.retain(|a| input.app_ids.contains(&a.id));
+        host::check_program(pick_launch(apps).as_ref()).await.map_err(host_error)?;
         let password = new_windows_password();
         step(format!("Creating the Windows account {win_username}…"));
         host::create_account(win_username, &password).await.map_err(host_error)?;
@@ -319,6 +323,8 @@ async fn create_windows_account(
     Path(id): Path<i64>,
 ) -> ApiResult {
     let user = existing_user(&state, id).await?;
+    let launch = pick_launch(db::apps_for_user(&state.pool, id).await?);
+    host::check_program(launch.as_ref()).await.map_err(host_error)?;
     let password = new_windows_password();
     step(format!("Creating the Windows account {}…", user.win_username));
     host::create_account(&user.win_username, &password).await.map_err(host_error)?;
