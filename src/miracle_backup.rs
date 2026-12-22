@@ -91,7 +91,7 @@ fn refusal(folder: &str, system: &[String], in_use: &[String]) -> Option<String>
     if drive_of(folder).is_none() || folder.len() <= 3 {
         return Some(format!("Choose a folder on this computer, not a whole drive ({folder})."));
     }
-    if odd_spelling(folder) {
+    if folder[2..].contains(':') || odd_spelling(folder) {
         return Some(format!("Type the folder's plain name ({folder})."));
     }
     if system.iter().any(|s| within(folder, s) || within(s, folder)) {
@@ -471,6 +471,16 @@ pub struct Folder {
 pub struct Child {
     pub path: String,
     pub original: String,
+    /// Which file it was, so that nothing else put under its name is changed.
+    pub volume: i64,
+    pub file: i64,
+}
+
+#[cfg(windows)]
+impl Child {
+    fn id(&self) -> (u32, u64) {
+        (self.volume as u32, self.file as u64)
+    }
 }
 
 /// Bring the backup folders in line with who has a Miracle app now. `repair`
@@ -776,8 +786,11 @@ fn verify(next: &Acl, who: &Who) -> anyhow::Result<()> {
 }
 
 /// Everything inside `folder` as (path, is a folder), without going through
-/// links. A file with a second name (hard link) is an error: passing rights
-/// down would change it wherever else it is.
+/// links: Windows does not pass rights down through them either.
+///
+/// A file may have more names (hard links). It has one set of permissions, so
+/// it follows the folder under all of them; one with a name outside is named
+/// in the log.
 #[cfg(windows)]
 fn inside(folder: &std::path::Path) -> anyhow::Result<Vec<(std::path::PathBuf, bool)>> {
     use std::os::windows::fs::MetadataExt;
@@ -795,17 +808,34 @@ fn inside(folder: &std::path::Path) -> anyhow::Result<Vec<(std::path::PathBuf, b
             }
             if meta.is_dir() {
                 todo.push(path.clone());
-            } else if crate::win::link_count(&path).unwrap_or(1) > 1 {
-                anyhow::bail!(
-                    "{} has a second name elsewhere (a hard link), so the folder's permissions were left alone. \
-                     Remove that file and save again.",
-                    path.display()
-                );
             }
             found.push((path, meta.is_dir()));
         }
     }
     Ok(found)
+}
+
+/// The first name a file has outside `folder`; an error when its names can't
+/// all be listed.
+#[cfg(windows)]
+fn name_outside(file: &std::path::Path, folder: &str) -> anyhow::Result<Option<String>> {
+    Ok(crate::win::file_names(file)?.into_iter().find(|name| !within(name, folder)))
+}
+
+/// Say which files have a name outside the folder.
+#[cfg(windows)]
+fn report_outside_names(files: &[(std::path::PathBuf, bool)], folder: &str) {
+    for (path, _) in files.iter().filter(|(_, is_dir)| !is_dir) {
+        match name_outside(path, folder) {
+            Ok(None) => {}
+            Ok(Some(name)) => tracing::warn!(
+                "{} also has the name {name}, outside the backup folder; its permissions follow the folder under both",
+                path.display()
+            ),
+            Err(e) if path.exists() => tracing::warn!("could not list the names of {}: {e:#}", path.display()),
+            Err(_) => {}
+        }
+    }
 }
 
 /// A checked plan for one folder.
@@ -826,6 +856,10 @@ fn check(folder: &str, stored: Option<String>, mut who: Who, repair: bool) -> an
     let path = std::path::Path::new(folder);
     std::fs::create_dir_all(path).map_err(|e| anyhow::anyhow!("Could not make the folder {folder}: {e}"))?;
     let pin = crate::win::pin_folder(path)?;
+    // A link put on the way since the folder was checked would lead elsewhere.
+    if !crate::win::final_path(path)?.eq_ignore_ascii_case(folder) {
+        anyhow::bail!("{folder} now leads to another folder, so its permissions were left alone.");
+    }
     crate::win::needs_permission_disk(path)?;
     let now = read_acl(path)?;
     let original = match stored {
@@ -839,14 +873,22 @@ fn check(folder: &str, stored: Option<String>, mut who: Who, repair: bool) -> an
         }
         None => now.text(),
     };
-    let had = if original.is_empty() { Acl::default() } else { Acl::parse(&original) };
+    let mut had = if original.is_empty() { Acl::default() } else { Acl::parse(&original) };
+    // Some accounts are written by a short name ("LA"): compare them in full.
+    for ace in &mut had.aces {
+        let sid = ace.sid().to_string();
+        if !sid.starts_with("S-1-") && !BROAD.contains(&sid.as_str()) && !OWN.contains(&sid.as_str()) {
+            if let Ok(full) = crate::win::full_sid(&sid) {
+                if who.admins.contains(&full) {
+                    ace.rest = ace.rest.replacen(&sid, &full, 1);
+                }
+            }
+        }
+    }
     who.shared = shared_groups(&had, &who);
     let next = closed(&had, &who);
     verify(&next, &who)?;
     let same = !repair && crate::win::sddl_aces(&next.text())? == crate::win::sddl_aces(&now.text())?;
-    if !same {
-        inside(path)?; // refuses a hard link before anything is changed
-    }
     Ok(Closing { original, writers: who.writers, next: (!same).then_some(next), _pin: pin })
 }
 
@@ -859,7 +901,16 @@ fn write(folder: &str, closing: Closing) -> anyhow::Result<Vec<Child>> {
     crate::win::set_dacl(path, &next.text(), next.protected)?;
     tracing::info!("set the permissions of the Miracle backup folder {folder}");
     let mut open = Vec::new();
-    for (child, is_dir) in inside(path)? {
+    let found = inside(path)?;
+    report_outside_names(&found, folder);
+    for (child, is_dir) in found {
+        // Which file this is, before its permissions are read.
+        let Ok((volume, file)) = crate::win::file_id(&child) else {
+            if child.exists() {
+                anyhow::bail!("Could not open {}.", child.display());
+            }
+            continue;
+        };
         let Ok(acl) = read_acl(&child) else {
             if child.exists() {
                 anyhow::bail!("Could not read the permissions of {}.", child.display());
@@ -868,7 +919,12 @@ fn write(folder: &str, closing: Closing) -> anyhow::Result<Vec<Child>> {
         };
         let its_own = acl.protected || acl.aces.iter().any(|a| !a.inherited());
         if its_own && lets_in(&child, is_dir, &acl, &closing.writers)? {
-            open.push(Child { path: child.to_string_lossy().into_owned(), original: acl.text() });
+            open.push(Child {
+                path: child.to_string_lossy().into_owned(),
+                original: acl.text(),
+                volume: i64::from(volume),
+                file: file as i64,
+            });
         }
     }
     Ok(open)
@@ -905,13 +961,31 @@ fn shut(open: &[Child], writers: &[String]) -> anyhow::Result<()> {
     sorted.sort_by_key(|c| c.path.len());
     for child in sorted {
         let path = std::path::Path::new(&child.path);
-        crate::win::set_dacl(path, "D:", false)?;
+        // Gone, or something else under its name: the next check looks at that.
+        let Some(held) = held(path, child) else { continue };
+        held.set_dacl("D:", false)?;
         if lets_in(path, path.is_dir(), &read_acl(path)?, writers)? {
             anyhow::bail!("An account with a Miracle app can still open {}.", child.path);
         }
         tracing::info!("{} had permissions of its own that let a Miracle account in; replaced", child.path);
     }
     Ok(())
+}
+
+/// The recorded file, held open; `None` (and a note) when it is not there.
+#[cfg(windows)]
+fn held(path: &std::path::Path, child: &Child) -> Option<crate::win::Held> {
+    match crate::win::hold(path, child.id()) {
+        Ok(Some(held)) => Some(held),
+        Ok(None) => {
+            tracing::warn!("{} is no longer the file it was; left alone", child.path);
+            None
+        }
+        Err(e) => {
+            tracing::warn!("{} was left alone: {e:#}", child.path);
+            None
+        }
+    }
 }
 
 /// Put a folder, and what was changed inside it, back as they were.
@@ -927,11 +1001,15 @@ fn give_back(folder: &str, original: &str, children: &[Child]) -> anyhow::Result
     crate::win::set_dacl(path, &back.text(), back.protected)?;
     for child in children {
         let path = std::path::Path::new(&child.path);
-        // Never through a link that took its place.
-        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()) {
-            let back = restored(&Acl::parse(&child.original));
-            crate::win::set_dacl(path, &back.text(), back.protected)?;
+        let Some(held) = held(path, child) else { continue };
+        // What it had may let someone in, so not for a file that can also be
+        // reached from outside.
+        if !path.is_dir() && !matches!(name_outside(path, folder), Ok(None)) {
+            tracing::warn!("{} has a name outside the folder, or its names can't be listed; left closed", child.path);
+            continue;
         }
+        let back = restored(&Acl::parse(&child.original));
+        held.set_dacl(&back.text(), back.protected)?;
     }
     Ok(())
 }
@@ -1107,6 +1185,19 @@ mod tests {
         std::fs::write(dir.join("Mon").join("cmp0002.zip"), "x").unwrap();
         let cut_off = format!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{WRITER})");
         crate::win::set_dacl(&dir.join("Mon"), &cut_off, true).unwrap();
+        // A junction in a day folder: nothing may reach what it points at.
+        let outside = std::env::temp_dir().join(format!("ap-outside-{}", std::process::id()));
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep").join("a.txt"), "x").unwrap();
+        let link = dir.join("Sun").join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&outside).status();
+        assert!(made.unwrap().success());
+        // A backup with a second name outside the folder.
+        std::fs::write(dir.join("Sun").join("cmp0003.zip"), "x").unwrap();
+        let other_name = outside.join("copy.zip");
+        std::fs::hard_link(dir.join("Sun").join("cmp0003.zip"), &other_name).unwrap();
+        let elsewhere = || ["", "deep", r"deep\a.txt"].map(|p| crate::win::dacl_sddl(&outside.join(p)).unwrap());
+        let untouched = elsewhere();
         let folder = crate::win::final_path(&dir).unwrap();
         let all = || {
             ["", "Sun", r"Sun\cmp0001.zip", "Mon", r"Mon\cmp0002.zip"].map(|p| crate::win::dacl_sddl(&dir.join(p)).unwrap())
@@ -1117,6 +1208,20 @@ mod tests {
         let original = closing.original.clone();
         let open = write(&folder, closing).unwrap();
         shut(&open, &[WRITER.to_string()]).unwrap();
+        assert_eq!(elsewhere(), untouched, "closing went through the junction");
+        // Once more, as at every start.
+        let who = Who { writers: vec![WRITER.into()], admins: host::admin_accounts(), ..Who::default() };
+        let again = check(&folder, Some(original.clone()), who, true).unwrap();
+        let more = write(&folder, again).unwrap();
+        shut(&more, &[WRITER.to_string()]).unwrap();
+        assert_eq!(elsewhere(), untouched, "repair went through the junction");
+        let can = |path: &std::path::Path| {
+            let owner = crate::win::owner_sid(path).unwrap();
+            crate::win::effective_rights(WRITER, &owner, &crate::win::dacl_sddl(path).unwrap()).unwrap()
+        };
+        assert_eq!(can(&other_name) & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "the other name opens a backup");
+        assert!(name_outside(&dir.join("Sun").join("cmp0003.zip"), &folder).unwrap().is_some());
+        assert!(name_outside(&dir.join("Sun").join("cmp0001.zip"), &folder).unwrap().is_none());
         for name in [r"Sun\cmp0001.zip", r"Mon\cmp0002.zip"] {
             let file = dir.join(name);
             let owner = crate::win::owner_sid(&file).unwrap();
@@ -1124,9 +1229,20 @@ mod tests {
             assert_eq!(can & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "{name}: {can:x}");
             assert_ne!(can & ADD_FILE, 0, "{name}: {can:x}");
         }
+        // Something else under a recorded name is not touched.
+        let mut swapped = open.clone();
+        for child in &mut swapped {
+            child.file += 1;
+        }
+        let day = crate::win::dacl_sddl(&dir.join("Mon")).unwrap();
+        shut(&swapped, &[WRITER.to_string()]).unwrap();
+        assert_eq!(crate::win::dacl_sddl(&dir.join("Mon")).unwrap(), day);
         give_back(&folder, &original, &open).unwrap();
         assert_eq!(all(), before);
+        assert_eq!(elsewhere(), untouched, "giving back went through the junction");
+        std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&outside).unwrap();
     }
 
     #[test]

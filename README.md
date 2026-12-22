@@ -361,19 +361,22 @@ with a Miracle app write backups but not open the finished ones
 
 - The folder is found from the Miracle program's version and drive. The app
   form asks for a **Backup folder** only when it cannot be found. It must be on
-  this computer's own disk (not USB, FAT32, exFAT or network).
+  this computer's own disk (not a USB stick or memory card, FAT32, exFAT or
+  network).
 - It is set up when a user gets the app. When no account needs it any more, the
   earlier permissions are put back, also those of files and day folders inside
   that had to be changed. Changes made to them by hand in between are lost.
   Removing Access Portal does not do this: remove the Miracle apps first.
 - The folder is left alone, with an error, if a Miracle account would still get
-  in through a group, or if a file in it has a second name elsewhere (a hard
-  link). Links to other folders inside it are not followed.
+  in through a group. Links to other folders inside it are not followed. A file
+  that also has a name outside it (a hard link) has one set of permissions, so
+  it follows the folder under both names; the log names it.
 - Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
   deletes it. The portal removes one that was left behind, which would otherwise
   stop other users' backups.
-- `MIR90BACKUP_V` next to it is Miracle's own second copy. The portal does not
-  touch it.
+- `MIR90BACKUP_V` next to it is Miracle's own second copy. Miracle's account
+  `VaultPotectionUser` is the only one allowed to open it, so the portal does
+  not touch it.
 
 Each user also has a **Full desktop** switch (`src/host.rs`). It changes the
 user's Windows account on this machine: off, Run, the command prompt,

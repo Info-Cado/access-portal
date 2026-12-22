@@ -12,7 +12,10 @@ CREATE TABLE backup_folders (
 CREATE TABLE backup_children (
     folder   TEXT NOT NULL COLLATE NOCASE,
     path     TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
-    original TEXT NOT NULL
+    original TEXT NOT NULL,
+    -- Which file it was: the disk's serial number and the file's number on it.
+    volume   INTEGER NOT NULL,
+    file     INTEGER NOT NULL
 );
 -- Which account was let into which backup folder (by SID, so the entry can be
 -- removed even after the account is deleted).
