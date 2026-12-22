@@ -1937,14 +1937,22 @@ async fn session(
         if start_guard.is_some() {
             let confirmed = gfx.as_ref().is_some_and(|g| g.lock().unwrap().active);
             if confirmed || std::time::Instant::now() >= start_guard_deadline {
-                if !confirmed {
-                    tracing::warn!(
-                        "mode gate hold timed out for {} after {} s before CapabilitiesConfirm; releasing",
-                        extras.win_username,
-                        GATE_HOLD_TIMEOUT.as_secs()
-                    );
+                if let Some(guard) = start_guard.take() {
+                    let hold_ms = guard.hold_elapsed().as_secs_f64() * 1000.0;
+                    if confirmed {
+                        tracing::debug!(
+                            "mode gate released for {} on CapabilitiesConfirm (held {:.1} ms)",
+                            extras.win_username,
+                            hold_ms
+                        );
+                    } else {
+                        tracing::warn!(
+                            "mode gate hold timed out for {} after {:.1} ms before CapabilitiesConfirm; releasing",
+                            extras.win_username,
+                            hold_ms
+                        );
+                    }
                 }
-                start_guard = None;
             }
         }
 
@@ -1998,14 +2006,19 @@ async fn session(
                 };
                 // If the browser had stalled (e.g. a 15 s main-thread freeze)
                 // and just spoke again, recover immediately so the picture
-                // updates within < 2 s.
+                // updates within < 2 s. Healthy slow links with bytes still on
+                // the wire never trigger because `stall_limit` accounts for
+                // measured link rate, RTT, and queued bytes.
                 if let Some(ref m) = msg {
                     if !matches!(m, ClientMsg::Ack { .. } | ClientMsg::SignOut) {
                         let now = std::time::Instant::now();
                         let inflight_blocked = !sendable!() && !in_flight.is_empty();
+                        let rtt = Duration::from_secs_f64(wan_rtt_s.unwrap_or(if lan { 0.05 } else { 0.30 }));
                         if let Some(act) = stall_wd.check(
                             now,
-                            in_flight.front().map(|x| x.1),
+                            in_flight.front().map(|x| (x.1, x.3)),
+                            link.rate,
+                            rtt,
                             inflight_blocked,
                             !unacked_gfx_ids.is_empty(),
                             last_update,
@@ -2150,11 +2163,12 @@ async fn session(
                                 }
                             }
                         }
+                        let ack_now = std::time::Instant::now();
                         if n <= sent_seq && n > acked_seq {
                             acked_seq = n;
-                            stall_wd.note_progress();
+                            stall_wd.note_progress(ack_now);
                         } else if in_flight.is_empty() {
-                            stall_wd.note_progress();
+                            stall_wd.note_progress(ack_now);
                         }
                         if bad != 0 {
                             tracing::warn!("browser reported tile decode/cache error on batch {n}; resetting cache and repainting");
@@ -2439,18 +2453,20 @@ async fn session(
                 if !in_flight.is_empty() {
                     let now = std::time::Instant::now();
                     let inflight_blocked = !sendable!();
+                    let rtt = Duration::from_secs_f64(wan_rtt_s.unwrap_or(if lan { 0.05 } else { 0.30 }));
                     if let Some(act) = stall_wd.check(
                         now,
-                        in_flight.front().map(|x| x.1),
+                        in_flight.front().map(|x| (x.1, x.3)),
+                        link.rate,
+                        rtt,
                         inflight_blocked,
                         !unacked_gfx_ids.is_empty(),
                         last_update,
                         false,
                     ) {
                         tracing::warn!(
-                            "session for {}: in_flight stalled past {} ms ({} pending); forcing full repair",
+                            "session for {}: in_flight stalled ({} pending); forcing full repair",
                             extras.win_username,
-                            STALL_AFTER.as_millis(),
                             in_flight.len()
                         );
                         if act.clear_in_flight {
@@ -3065,12 +3081,18 @@ impl Default for TileStats {
     }
 }
 
-/// Threshold after which an unacknowledged `in_flight` batch is treated as
-/// stalled so the session self-recovers within 2 s after a browser freeze or
-/// missed ack.
-const STALL_AFTER: Duration = Duration::from_millis(1800);
-const STALL_COOLDOWN_INIT: Duration = Duration::from_millis(2000);
-const STALL_COOLDOWN_MAX: Duration = Duration::from_millis(8000);
+/// Minimum threshold on fast links after which an unacknowledged `in_flight`
+/// batch is treated as stalled. On slower links the effective threshold scales
+/// up from measured link rate, RTT, and queued bytes so a healthy slow link
+/// never triggers a false repair.
+const STALL_MIN: Duration = Duration::from_millis(1800);
+const STALL_MAX: Duration = Duration::from_secs(15);
+const STALL_COOLDOWN_INIT: Duration = Duration::from_secs(4);
+const STALL_COOLDOWN_MAX: Duration = Duration::from_secs(16);
+/// Conservative default link rate (0.5 Mbit/s = 62.5 KB/s) used before the
+/// first large batch has been measured, so even an initial full-screen paint on
+/// a 0.5 Mbit/s link is never misclassified as stalled.
+const STALL_DEFAULT_RATE_BPS: f64 = 62_500.0;
 
 #[derive(Debug, PartialEq, Eq)]
 struct RecoveryAction {
@@ -3081,10 +3103,12 @@ struct RecoveryAction {
 }
 
 /// Watchdog ensuring a session can never stay frozen on an old picture after a
-/// 15 s browser main-thread freeze, missed ack, or held `FrameAcknowledge`.
+/// 15 s browser main-thread freeze, missed ack, or held `FrameAcknowledge`,
+/// while emitting zero false repairs on slow healthy links (1 Mbit/s / 0.5 Mbit/s).
 #[derive(Debug)]
 struct StallWatchdog {
     last_recover: Option<std::time::Instant>,
+    last_progress: Option<std::time::Instant>,
     cooldown: Duration,
     stalled: bool,
 }
@@ -3093,6 +3117,7 @@ impl Default for StallWatchdog {
     fn default() -> Self {
         Self {
             last_recover: None,
+            last_progress: None,
             cooldown: STALL_COOLDOWN_INIT,
             stalled: false,
         }
@@ -3100,17 +3125,41 @@ impl Default for StallWatchdog {
 }
 
 impl StallWatchdog {
+    /// Compute the link- and byte-aware silence limit before treating an
+    /// unacknowledged batch as stalled.
+    fn stall_limit(queued_bytes: usize, link_rate_bps: Option<f64>, rtt: Duration) -> Duration {
+        let rate = link_rate_bps
+            .unwrap_or(STALL_DEFAULT_RATE_BPS)
+            .clamp(32_000.0, 50_000_000.0);
+        let wire_s = queued_bytes as f64 / rate;
+        // Generous headroom: 2x wire serialization + 2x RTT + 1.5 s slow-decode cushion.
+        let secs = (wire_s * 2.0 + rtt.as_secs_f64() * 2.0 + 1.5)
+            .clamp(STALL_MIN.as_secs_f64(), STALL_MAX.as_secs_f64());
+        Duration::from_secs_f64(secs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &mut self,
         now: std::time::Instant,
-        oldest_in_flight: Option<std::time::Instant>,
+        oldest_in_flight: Option<(std::time::Instant, usize)>,
+        link_rate_bps: Option<f64>,
+        rtt: Duration,
         in_flight_blocked: bool,
         has_unacked_gfx: bool,
         last_host_frame: std::time::Instant,
         browser_just_spoke: bool,
     ) -> Option<RecoveryAction> {
-        let inflight_aged = oldest_in_flight
-            .is_some_and(|t| now.saturating_duration_since(t) >= STALL_AFTER);
+        let (inflight_aged, limit) = match oldest_in_flight {
+            Some((sent_at, queued_bytes)) => {
+                // Any recent ack progress resets the silence clock so a steady
+                // stream of slow batches never accumulates into a false stall.
+                let ref_at = self.last_progress.map_or(sent_at, |p| p.max(sent_at));
+                let lim = Self::stall_limit(queued_bytes, link_rate_bps, rtt);
+                (now.saturating_duration_since(ref_at) >= lim, lim)
+            }
+            None => (false, STALL_MIN),
+        };
         if inflight_aged && (in_flight_blocked || has_unacked_gfx) {
             self.stalled = true;
         }
@@ -3120,9 +3169,9 @@ impl StallWatchdog {
         if !browser_just_spoke && !inflight_aged {
             return None;
         }
-        // When the browser speaks again after a long freeze, bypass the backoff
-        // cooldown (as long as we didn't just recover < 200 ms ago) so recovery
-        // happens immediately (< 2 s).
+        // When the browser speaks again AFTER a genuine stall (e.g. unblocking
+        // from a 15 s freeze), bypass backoff cooldown (past 200 ms) so
+        // recovery completes well within 2 s.
         let effective_cooldown = if browser_just_spoke {
             Duration::from_millis(200)
         } else {
@@ -3145,11 +3194,12 @@ impl StallWatchdog {
             clear_in_flight: true,
             reset_cache_and_repaint: true,
             flush_gfx_acks: has_unacked_gfx,
-            request_host_redraw: now.saturating_duration_since(last_host_frame) >= STALL_AFTER,
+            request_host_redraw: now.saturating_duration_since(last_host_frame) >= limit,
         })
     }
 
-    fn note_progress(&mut self) {
+    fn note_progress(&mut self, now: std::time::Instant) {
+        self.last_progress = Some(now);
         self.stalled = false;
         self.cooldown = STALL_COOLDOWN_INIT;
     }
@@ -3651,15 +3701,17 @@ mod tests {
     fn stall_watchdog_recovers_within_2s_and_after_15s_browser_freeze() {
         let mut wd = StallWatchdog::default();
         let t0 = std::time::Instant::now();
+        let lan_rate = Some(20_000_000.0); // 160 Mbit/s LAN
+        let lan_rtt = Duration::from_millis(10);
 
-        // Normal ack latencies (< 1.8 s) never trigger recovery.
-        assert_eq!(wd.check(t0 + Duration::from_millis(500), Some(t0), true, true, t0, false), None);
-        assert_eq!(wd.check(t0 + Duration::from_millis(1700), Some(t0), true, true, t0, true), None);
+        // Normal LAN ack latencies (< 1.8 s) never trigger recovery.
+        assert_eq!(wd.check(t0 + Duration::from_millis(500), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false), None);
+        assert_eq!(wd.check(t0 + Duration::from_millis(1700), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, true), None);
 
-        // At 1.85 s (< 2 s) with stalled in_flight: triggers full recovery.
+        // At 1.85 s (< 2 s) on LAN with stalled in_flight: triggers full recovery.
         let act = wd
-            .check(t0 + Duration::from_millis(1850), Some(t0), true, true, t0, false)
-            .expect("must recover under 2 s");
+            .check(t0 + Duration::from_millis(1850), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false)
+            .expect("must recover under 2 s on LAN");
         assert_eq!(
             act,
             RecoveryAction {
@@ -3670,20 +3722,78 @@ mod tests {
             }
         );
 
-        // During a 15 s browser freeze, cooldown backs off (no repair flood).
-        assert_eq!(wd.check(t0 + Duration::from_millis(3000), Some(t0), true, true, t0, false), None);
-        // Second freeze tick after 4 s cooldown fires once.
-        assert!(wd.check(t0 + Duration::from_millis(6000), Some(t0), true, true, t0, false).is_some());
+        // During a 15 s browser freeze, cooldown backs off (4 s -> 8 s -> 16 s; no repair flood).
+        // First recovery ran at t=1850ms and doubled cooldown to 8 s, so t=6000ms is still quiet.
+        assert_eq!(wd.check(t0 + Duration::from_millis(6000), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false), None);
+        // Past 8 s cooldown (t=10000ms) it fires once and doubles cooldown to 16 s.
+        assert!(wd.check(t0 + Duration::from_millis(10000), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false).is_some());
+        assert_eq!(wd.check(t0 + Duration::from_millis(14500), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false), None);
 
-        // At t = 15 s the browser unblocks and sends a message: immediate recovery (< 2 s).
+        // At t = 15 s the browser unblocks and speaks: immediate recovery (< 2 s).
         let resume = t0 + Duration::from_secs(15);
         let resume_act = wd
-            .check(resume, Some(t0 + Duration::from_secs(6)), true, true, t0, true)
+            .check(resume, Some((t0 + Duration::from_secs(6), 60_000)), lan_rate, lan_rtt, true, true, t0, true)
             .expect("must recover immediately when browser resumes after 15 s freeze");
         assert!(resume_act.clear_in_flight && resume_act.reset_cache_and_repaint && resume_act.flush_gfx_acks);
 
         // Normal ack progress clears stalled state and resets cooldown.
-        wd.note_progress();
-        assert_eq!(wd.check(resume + Duration::from_millis(500), None, false, false, resume, true), None);
+        wd.note_progress(resume);
+        assert_eq!(wd.check(resume + Duration::from_millis(500), None, lan_rate, lan_rtt, false, false, resume, true), None);
+    }
+
+    #[test]
+    fn stall_watchdog_zero_repairs_on_healthy_slow_links_and_slow_decode() {
+        // 1) 1 Mbit/s (125 KB/s), 200 ms RTT, 220 KB full-screen change + 600 ms slow decode
+        //    -> healthy ack arrives at 2,560 ms; must trigger 0 repairs even with mouse input in flight.
+        {
+            let mut wd = StallWatchdog::default();
+            let t0 = std::time::Instant::now();
+            let rate = Some(125_000.0);
+            let rtt = Duration::from_millis(200);
+            let mut repairs = 0;
+            for step_ms in (50..=2560).step_by(50) {
+                let spoke = step_ms % 400 == 0;
+                if wd.check(t0 + Duration::from_millis(step_ms), Some((t0, 220_000)), rate, rtt, true, true, t0, spoke).is_some() {
+                    repairs += 1;
+                }
+            }
+            assert_eq!(repairs, 0, "1 Mbit/s 200 ms full-screen + slow decode must have 0 false repairs");
+        }
+
+        // 2) 0.5 Mbit/s (62.5 KB/s), 300 ms RTT, 220 KB full-screen change + 800 ms slow decode
+        //    -> healthy ack arrives at 4,620 ms (also test with unknown rate=None on first frame!).
+        for rate in [None, Some(62_500.0)] {
+            let mut wd = StallWatchdog::default();
+            let t0 = std::time::Instant::now();
+            let rtt = Duration::from_millis(300);
+            let mut repairs = 0;
+            for step_ms in (50..=4620).step_by(50) {
+                let spoke = step_ms % 500 == 0;
+                if wd.check(t0 + Duration::from_millis(step_ms), Some((t0, 220_000)), rate, rtt, true, true, t0, spoke).is_some() {
+                    repairs += 1;
+                }
+            }
+            assert_eq!(repairs, 0, "0.5 Mbit/s 300 ms full-screen + slow decode (rate={rate:?}) must have 0 false repairs");
+        }
+
+        // 3) Steady stream of slow 2.9 s batches (like 3-user contention) where
+        //    each ack advances progress -> 0 false repairs across 5 consecutive waves.
+        {
+            let mut wd = StallWatchdog::default();
+            let t0 = std::time::Instant::now();
+            let rate = Some(100_000.0);
+            let rtt = Duration::from_millis(200);
+            let mut repairs = 0;
+            for wave in 0..5u64 {
+                let sent = t0 + Duration::from_millis(wave * 2900);
+                for dt in (100..2900).step_by(100) {
+                    if wd.check(sent + Duration::from_millis(dt), Some((sent, 200_000)), rate, rtt, true, true, sent, false).is_some() {
+                        repairs += 1;
+                    }
+                }
+                wd.note_progress(sent + Duration::from_millis(2900));
+            }
+            assert_eq!(repairs, 0, "steady slow progress must have 0 false repairs");
+        }
     }
 }

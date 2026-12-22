@@ -1305,6 +1305,10 @@ enum GateMode {
 
 struct GateState<S> {
     mode: GateMode,
+    /// Strict turn handoff: when an active wave finishes while the opposite
+    /// mode is waiting, `prefer` pins the next wave to that waiting mode so
+    /// newly arriving or earlier-waking tasks of the old mode cannot cut ahead.
+    prefer: GateMode,
     active: usize,
     waiting_exact: usize,
     waiting_h264: usize,
@@ -1341,12 +1345,18 @@ pub struct GateGuard<S: ImageQualityStore = SystemImageQualityStore> {
     pub exact_enabled: bool,
     /// How long this connection waited to enter the gate.
     pub waited: std::time::Duration,
+    acquired_at: std::time::Instant,
     released: bool,
 }
 
 pub type ImageQualityGuard = GateGuard<SystemImageQualityStore>;
 
 impl<S: ImageQualityStore> GateGuard<S> {
+    /// How long this guard has held the gate since acquisition.
+    pub fn hold_elapsed(&self) -> std::time::Duration {
+        self.acquired_at.elapsed()
+    }
+
     fn release_inner(&mut self) {
         if self.released {
             return;
@@ -1362,6 +1372,11 @@ impl<S: ImageQualityStore> GateGuard<S> {
                 st.wrote_lossless = false;
             }
             st.exact_enabled = false;
+            st.prefer = match self.mode {
+                GateMode::Exact if st.waiting_h264 > 0 => GateMode::H264,
+                GateMode::H264 if st.waiting_exact > 0 => GateMode::Exact,
+                _ => GateMode::None,
+            };
             st.mode = GateMode::None;
             drop(st);
             self.gate.notify.notify_waiters();
@@ -1380,6 +1395,7 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
         std::sync::Arc::new(Self {
             state: std::sync::Mutex::new(GateState {
                 mode: GateMode::None,
+                prefer: GateMode::None,
                 active: 0,
                 waiting_exact: 0,
                 waiting_h264: 0,
@@ -1417,10 +1433,14 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
             let notified = self.notify.notified();
             {
                 let mut st = self.state.lock().unwrap();
-                let can_enter = st.mode == GateMode::None
+                let can_enter = (st.mode == GateMode::None
+                    && (st.waiting_h264 == 0 || st.prefer == GateMode::Exact))
                     || (st.mode == GateMode::Exact && st.waiting_h264 == 0);
                 if can_enter {
                     st.waiting_exact -= 1;
+                    if st.prefer == GateMode::Exact {
+                        st.prefer = GateMode::None;
+                    }
                     if st.active == 0 {
                         let (current, managed) = st.store.read();
                         match decide_image_quality(true, current, managed) {
@@ -1475,6 +1495,9 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 let mut st = self.state.lock().unwrap();
                 st.waiting_exact = st.waiting_exact.saturating_sub(1);
+                if st.waiting_exact == 0 && st.prefer == GateMode::Exact {
+                    st.prefer = GateMode::None;
+                }
                 drop(st);
                 self.notify.notify_waiters();
                 break None;
@@ -1487,6 +1510,7 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
             mode: GateMode::Exact,
             exact_enabled,
             waited,
+            acquired_at: std::time::Instant::now(),
             released: false,
         })
     }
@@ -1507,10 +1531,14 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
             let notified = self.notify.notified();
             {
                 let mut st = self.state.lock().unwrap();
-                let can_enter = st.mode == GateMode::None
+                let can_enter = (st.mode == GateMode::None
+                    && (st.waiting_exact == 0 || st.prefer == GateMode::H264))
                     || (st.mode == GateMode::H264 && st.waiting_exact == 0);
                 if can_enter {
                     st.waiting_h264 -= 1;
+                    if st.prefer == GateMode::H264 {
+                        st.prefer = GateMode::None;
+                    }
                     if st.active == 0 {
                         // Safety belt: if a stale portal-managed value somehow lingered, clear it.
                         let (current, managed) = st.store.read();
@@ -1526,6 +1554,9 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 let mut st = self.state.lock().unwrap();
                 st.waiting_h264 = st.waiting_h264.saturating_sub(1);
+                if st.waiting_h264 == 0 && st.prefer == GateMode::H264 {
+                    st.prefer = GateMode::None;
+                }
                 drop(st);
                 self.notify.notify_waiters();
                 break false;
@@ -1539,6 +1570,7 @@ impl<S: ImageQualityStore> ImageQualityGate<S> {
                 mode: GateMode::H264,
                 exact_enabled: false,
                 waited,
+                acquired_at: std::time::Instant::now(),
                 released: false,
             })
         } else {
@@ -3339,5 +3371,63 @@ mod record_tests {
             assert_eq!(s.writes, 0);
             assert_eq!(s.deletes, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn many_exact_starts_in_a_row_cannot_starve_waiting_h264() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (store, st) = MemStore::new(None, false);
+        let gate = super::ImageQualityGate::new(store);
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Exact #1 is currently starting.
+        let g_first = gate.enter_exact(Duration::from_secs(1)).await.unwrap();
+        order.lock().unwrap().push("exact_initial");
+
+        // Full desktop H.264 start arrives and waits behind Exact #1.
+        let gate_h = Arc::clone(&gate);
+        let st_h = Arc::clone(&st);
+        let order_h = Arc::clone(&order);
+        let h_task = tokio::spawn(async move {
+            let g_h = gate_h.enter_h264(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(st_h.lock().unwrap().iq, None, "H.264 must see ImageQuality absent");
+            order_h.lock().unwrap().push("h264");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(g_h);
+        });
+
+        // Give H.264 time to register in waiting_h264.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Five new exact starts arrive in a row while H.264 is waiting:
+        // NONE of them may jump ahead of the waiting H.264 start.
+        let mut exact_tasks = Vec::new();
+        for _ in 0..5 {
+            let gate_e = Arc::clone(&gate);
+            let order_e = Arc::clone(&order);
+            exact_tasks.push(tokio::spawn(async move {
+                let g_e = gate_e.enter_exact(Duration::from_secs(2)).await.unwrap();
+                order_e.lock().unwrap().push("exact_after");
+                drop(g_e);
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Release Exact #1 -> H.264 MUST run next, strictly before all 5 queued exact starts.
+        drop(g_first);
+
+        h_task.await.unwrap();
+        for t in exact_tasks {
+            t.await.unwrap();
+        }
+
+        let seq = order.lock().unwrap().clone();
+        assert_eq!(seq.len(), 7);
+        assert_eq!(seq[0], "exact_initial");
+        assert_eq!(seq[1], "h264", "waiting H.264 must run before queued exact starts, got {seq:?}");
+        assert!(seq[2..].iter().all(|&x| x == "exact_after"));
+        assert_eq!(st.lock().unwrap().iq, None);
     }
 }
