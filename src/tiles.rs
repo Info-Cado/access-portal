@@ -30,9 +30,11 @@
 //!   fmt 5 = exact verified surface copy: [src_x:u16][src_y:u16][w:u16][h:u16]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 use ironrdp_pdu::geometry::InclusiveRectangle;
-use sha2::{Digest as _, Sha256};
 
 const TILE: usize = 256;
 const FMT_PNG: u8 = 0;
@@ -59,13 +61,70 @@ const JPEG_QUALITY: u8 = 90;
 /// Tiles packed on at most this many cores at once.
 const MAX_THREADS: usize = 8;
 
+/// 128-bit content hash for the browser tile cache (two independent 64-bit
+/// lanes with SplitMix64 avalanche; collision risk across 192 slots is < 1e-34).
+type TileKey = [u64; 2];
+
+/// Per-stage CPU time (microseconds) accumulated by `Tiles` for diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TileProfile {
+    pub copy_us: u64,
+    pub diff_us: u64,
+    pub pal_us: u64,
+    pub hash_us: u64,
+    pub enc_us: u64,
+    pub batches: u64,
+}
+
 /// Content-addressed lossless tile cache mirrored on the browser.
-/// Keyed by `(width, height, SHA-256(rgb))`, so a cache hit is guaranteed
-/// mathematically bit-exact with zero risk of stale pixels.
+/// Keyed by `(width, height, 128-bit hash of exact pixels or canonical palette+indices)`.
 struct TileCache {
-    slots: Vec<Option<[u8; 32]>>,
-    by_hash: HashMap<[u8; 32], u16>,
+    slots: Vec<Option<TileKey>>,
+    by_hash: HashMap<TileKey, u16>,
+    snapshot: Arc<HashMap<TileKey, u16>>,
+    snapshot_dirty: bool,
     next_slot: usize,
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_bytes_128(seed0: u64, seed1: u64, parts: &[&[u8]]) -> TileKey {
+    const P0: u64 = 0x9e37_79b1_85eb_ca87;
+    const P1: u64 = 0xc2b2_ae3d_27d4_eb4f;
+    let mut h0 = seed0 ^ P0;
+    let mut h1 = seed1 ^ P1;
+    let mut total_len = 0u64;
+    for &data in parts {
+        total_len = total_len.wrapping_add(data.len() as u64);
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_le_bytes(c.try_into().unwrap());
+            h0 = (h0 ^ v).wrapping_mul(P0);
+            h0 ^= h0 >> 29;
+            h1 = (h1 ^ v.rotate_left(17)).wrapping_mul(P1);
+            h1 ^= h1 >> 31;
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            h0 = (h0 ^ tail).wrapping_mul(P0);
+            h1 = (h1 ^ tail.rotate_left(23)).wrapping_mul(P1);
+        }
+        h0 = (h0 ^ (data.len() as u64)).wrapping_mul(P1);
+        h1 = (h1 ^ (data.len() as u64)).wrapping_mul(P0);
+    }
+    [mix64(h0 ^ total_len), mix64(h1 ^ total_len.rotate_left(32))]
 }
 
 impl TileCache {
@@ -73,23 +132,40 @@ impl TileCache {
         Self {
             slots: vec![None; capacity],
             by_hash: HashMap::with_capacity(capacity),
+            snapshot: Arc::new(HashMap::new()),
+            snapshot_dirty: false,
             next_slot: 0,
         }
     }
 
-    fn key(w: usize, h: usize, rgb: &[u8]) -> [u8; 32] {
-        let mut hsh = Sha256::new();
-        hsh.update((w as u16).to_le_bytes());
-        hsh.update((h as u16).to_le_bytes());
-        hsh.update(rgb);
-        hsh.finalize().into()
+    fn key_rgb(w: usize, h: usize, rgb: &[u8]) -> TileKey {
+        let s0 = ((w as u64) << 16) | (h as u64);
+        let s1 = 0x1111_2222_3333_4444u64 ^ s0.rotate_left(19);
+        hash_bytes_128(s0, s1, &[rgb])
     }
 
-    fn get(&self, key: &[u8; 32]) -> Option<u16> {
+    /// Canonical key for palette-indexed tiles: since `extract_palette` assigns
+    /// palette slots in deterministic first-seen scan order, `(w, h, palette, indices)`
+    /// uniquely determines the exact RGB pixel array while hashing ~3x fewer bytes.
+    fn key_indexed(w: usize, h: usize, palette: &[u8], indices: &[u8]) -> TileKey {
+        let s0 = (1u64 << 48) | ((w as u64) << 16) | (h as u64);
+        let s1 = 0x5555_6666_7777_8888u64 ^ s0.rotate_left(21);
+        hash_bytes_128(s0, s1, &[palette, indices])
+    }
+
+    fn snapshot(&mut self) -> Arc<HashMap<TileKey, u16>> {
+        if self.snapshot_dirty {
+            self.snapshot = Arc::new(self.by_hash.clone());
+            self.snapshot_dirty = false;
+        }
+        Arc::clone(&self.snapshot)
+    }
+
+    fn get(&self, key: &TileKey) -> Option<u16> {
         self.by_hash.get(key).copied()
     }
 
-    fn insert(&mut self, key: [u8; 32]) -> u16 {
+    fn insert(&mut self, key: TileKey) -> u16 {
         if let Some(&slot) = self.by_hash.get(&key) {
             return slot;
         }
@@ -99,13 +175,151 @@ impl TileCache {
             self.by_hash.remove(&old);
         }
         self.by_hash.insert(key, slot as u16);
+        self.snapshot_dirty = true;
         slot as u16
     }
 
     fn clear(&mut self) {
         self.slots.fill(None);
         self.by_hash.clear();
+        self.snapshot = Arc::new(HashMap::new());
+        self.snapshot_dirty = false;
         self.next_slot = 0;
+    }
+}
+
+struct PackBatch {
+    jobs: Vec<Job>,
+    allow_lossy: bool,
+    comp: png::Compression,
+    cache: Arc<HashMap<TileKey, u16>>,
+    next: AtomicUsize,
+    results: Mutex<Vec<Option<PackResult>>>,
+}
+
+struct PoolShared {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+    done: Condvar,
+}
+
+struct PoolState {
+    gen: u64,
+    shutdown: bool,
+    active: Option<Arc<PackBatch>>,
+    busy_workers: usize,
+}
+
+/// Persistent worker pool owned by `Tiles`, avoiding per-batch OS thread creation.
+struct PackPool {
+    shared: Arc<PoolShared>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl PackPool {
+    fn new(worker_count: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            state: Mutex::new(PoolState { gen: 0, shutdown: false, active: None, busy_workers: 0 }),
+            wake: Condvar::new(),
+            done: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let s = Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let mut seen_gen = 0u64;
+                loop {
+                    let batch = {
+                        let mut st = s.state.lock().unwrap();
+                        while !st.shutdown && st.gen == seen_gen {
+                            st = s.wake.wait(st).unwrap();
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        seen_gen = st.gen;
+                        st.active.clone()
+                    };
+                    if let Some(batch) = batch {
+                        run_pack_worker(&batch);
+                    }
+                    let mut st = s.state.lock().unwrap();
+                    st.busy_workers = st.busy_workers.saturating_sub(1);
+                    if st.busy_workers == 0 {
+                        s.done.notify_one();
+                    }
+                }
+            }));
+        }
+        Self { shared, workers }
+    }
+
+    fn run(
+        &self,
+        jobs: Vec<Job>,
+        allow_lossy: bool,
+        comp: png::Compression,
+        cache: Arc<HashMap<TileKey, u16>>,
+    ) -> (Vec<Job>, Vec<Option<PackResult>>) {
+        let n = jobs.len();
+        let batch = Arc::new(PackBatch {
+            jobs,
+            allow_lossy,
+            comp,
+            cache,
+            next: AtomicUsize::new(0),
+            results: Mutex::new((0..n).map(|_| None).collect()),
+        });
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.active = Some(Arc::clone(&batch));
+            st.busy_workers = self.workers.len();
+            st.gen += 1;
+            self.shared.wake.notify_all();
+        }
+        // Calling thread participates in work-stealing too.
+        run_pack_worker(&batch);
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            while st.busy_workers > 0 {
+                st = self.shared.done.wait(st).unwrap();
+            }
+            st.active = None;
+        }
+        let batch = Arc::try_unwrap(batch).ok().expect("all pack workers finished");
+        (batch.jobs, batch.results.into_inner().unwrap())
+    }
+}
+
+impl Drop for PackPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap();
+            st.shutdown = true;
+            st.active = None;
+            self.shared.wake.notify_all();
+        }
+        for h in self.workers.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_pack_worker(batch: &PackBatch) {
+    let mut local = Vec::new();
+    loop {
+        let i = batch.next.fetch_add(1, Ordering::Relaxed);
+        if i >= batch.jobs.len() {
+            break;
+        }
+        let res = pack_tile(&batch.jobs[i], batch.allow_lossy, batch.comp, &batch.cache);
+        local.push((i, res));
+    }
+    if !local.is_empty() {
+        let mut out = batch.results.lock().unwrap();
+        for (i, res) in local {
+            out[i] = res;
+        }
     }
 }
 
@@ -152,6 +366,10 @@ pub struct Tiles {
     /// Tiles sent as JPEG in the last batch (high-color non-copyable motion,
     /// candidates for the H.264 motion-hybrid layer).
     last_lossy_rects: Vec<InclusiveRectangle>,
+    /// Persistent worker thread pool (lazily created on first multi-tile wave).
+    pool: Option<PackPool>,
+    /// Accumulated per-stage CPU timings for diagnostics.
+    profile: TileProfile,
 }
 
 /// One changed area of a tile, waiting to be packed.
@@ -166,10 +384,17 @@ struct Job {
     full_tile: bool,
 }
 
-/// Result of packing one tile on a worker thread.
+/// Result of packing one tile on a worker thread, plus per-stage timings.
+struct PackResult {
+    packed: Packed,
+    pal_us: u64,
+    hash_us: u64,
+    enc_us: u64,
+}
+
 enum Packed {
     CacheHit(u16),
-    Encoded { fmt: u8, data: Vec<u8>, hash: Option<[u8; 32]> },
+    Encoded { fmt: u8, data: Vec<u8>, hash: Option<TileKey> },
 }
 
 impl Tiles {
@@ -200,7 +425,14 @@ impl Tiles {
             cache: TileCache::new(TILE_CACHE_SLOTS),
             initialized: false,
             last_lossy_rects: Vec::new(),
+            pool: None,
+            profile: TileProfile::default(),
         }
+    }
+
+    /// Take and reset accumulated per-stage CPU timings.
+    pub fn take_profile(&mut self) -> TileProfile {
+        std::mem::take(&mut self.profile)
     }
 
     /// Local network: whether the link is fast enough to send photo-like areas
@@ -385,11 +617,13 @@ impl Tiles {
         // Exact scroll / window-drag copy detection at the start of a fresh sweep
         // (never mid-sweep on a frozen frame).
         if !refine && !self.frozen_active && self.initialized && self.cursor == 0 {
+            let t_cp = Instant::now();
             if let Some(cp) = self.detect_copy(frame, stride, bpp, skip) {
                 self.apply_copy(cp, stride, bpp);
                 put_copy(&mut out, cp);
                 count += 1;
             }
+            self.profile.copy_us += t_cp.elapsed().as_micros() as u64;
         }
 
         // Collect changed tiles in parallel waves up to `budget` actual bytes so
@@ -451,13 +685,17 @@ impl Tiles {
                     continue;
                 }
 
+                let t_diff = Instant::now();
                 let src_frame: &[u8] = if self.frozen_active { &self.frozen } else { frame };
                 let (bx0, by0, bx1, by1, lossless_only) = if in_sweep && !self.force[idx] {
                     self.dirty[idx] = false;
                     self.sweep_mask[idx] = false;
                     match changed_box_buf(&self.shadow, src_frame, stride, bpp, x0, y0, x1, y1) {
                         Some((a, b, c, d)) => (a, b, c, d, false),
-                        None => continue,
+                        None => {
+                            self.profile.diff_us += t_diff.elapsed().as_micros() as u64;
+                            continue;
+                        }
                     }
                 } else {
                     // A forced repaint, or a lossy tile being refined: send the whole
@@ -469,22 +707,30 @@ impl Tiles {
                 };
 
                 let (w, h) = (bx1 - bx0, by1 - by0);
+                // Single fused pass: copy into `shadow`, pack RGB24, and check if
+                // every pixel is identical (solid fill avoids PNG encode & decode).
                 let mut rgb = Vec::with_capacity(w * h * 3);
+                let first_off = by0 * stride + bx0 * bpp;
+                let first_rgb = [src_frame[first_off], src_frame[first_off + 1], src_frame[first_off + 2]];
+                let mut is_solid = true;
                 for y in by0..by1 {
                     let row = y * stride + bx0 * bpp;
                     let src = &src_frame[row..row + w * bpp];
                     self.shadow[row..row + w * bpp].copy_from_slice(src);
                     for px in src.chunks_exact(bpp) {
-                        rgb.extend_from_slice(&px[..3]);
+                        let p = [px[0], px[1], px[2]];
+                        if p != first_rgb {
+                            is_solid = false;
+                        }
+                        rgb.extend_from_slice(&p);
                     }
                 }
+                self.profile.diff_us += t_diff.elapsed().as_micros() as u64;
 
-                // Fast solid-color check before hashing or encoding: uniform fills
-                // take 16 bytes on the wire and need no PNG encode or browser decode.
                 let full_tile = bx0 == x0 && by0 == y0 && bx1 == x1 && by1 == y1;
-                if let Some(rgb_solid) = solid_color(&rgb) {
+                if is_solid {
                     self.note_sent(idx, FMT_SOLID, lossless_only || full_tile);
-                    put_solid(&mut out, bx0, by0, w, h, rgb_solid);
+                    put_solid(&mut out, bx0, by0, w, h, first_rgb);
                     count += 1;
                     continue;
                 }
@@ -498,19 +744,24 @@ impl Tiles {
             if jobs.is_empty() {
                 break;
             }
-            let packed = pack_all(&jobs, allow_lossy, comp, &self.cache.by_hash);
+            let (jobs, packed) = self.pack_wave(jobs, allow_lossy, comp);
+            for item in packed.iter().flatten() {
+                self.profile.pal_us += item.pal_us;
+                self.profile.hash_us += item.hash_us;
+                self.profile.enc_us += item.enc_us;
+            }
             // Emit all cache hits BEFORE any cache stores in this wave so an
             // earlier store cannot overwrite a round-robin slot that a later hit
             // in the same wave still references (tiles in one wave never overlap).
             for (job, item) in jobs.iter().zip(packed.iter()) {
-                if let Some(Packed::CacheHit(slot)) = item {
+                if let Some(PackResult { packed: Packed::CacheHit(slot), .. }) = item {
                     self.note_sent(job.idx, FMT_CACHE_HIT, job.lossless_only || job.full_tile);
                     put_tile(&mut out, job.x, job.y, FMT_CACHE_HIT, &slot.to_le_bytes());
                     count += 1;
                 }
             }
             for (job, item) in jobs.iter().zip(packed.into_iter()) {
-                if let Some(Packed::Encoded { fmt, data, hash }) = item {
+                if let Some(PackResult { packed: Packed::Encoded { fmt, data, hash }, .. }) = item {
                     if fmt == FMT_JPEG {
                         self.last_lossy_rects.push(InclusiveRectangle {
                             left: job.x as u16,
@@ -525,6 +776,7 @@ impl Tiles {
                 }
             }
         }
+        self.profile.batches += 1;
 
         let sweep_remaining = self.sweep_active && self.sweep_mask.iter().any(|m| *m);
         let sweep_finished = self.sweep_active && !sweep_remaining;
@@ -788,13 +1040,18 @@ impl Tiles {
             });
             let Some(ax) = found_ax else { continue };
             let target = &frame[f_base + ax * bpp..f_base + ax * bpp + anchor_bytes];
-            let first4 = &target[..4.min(bpp)];
+            let first4_u32 = if bpp >= 4 {
+                Some(u32::from_ne_bytes(target[..4].try_into().unwrap()))
+            } else {
+                None
+            };
+            let first_px = &target[..3];
             let max_x_start = self.width.saturating_sub(ANCHOR_W);
 
             // Search outward from (0, 0) so small drag deltas (±14..±48 px) hit
             // immediately and repeating textures do not match a far-away copy.
             let mut matched = None;
-            'search: for abs_dy in 0..=48i32 {
+            'search: for abs_dy in 0..=32i32 {
                 let dys: &[i32] = if abs_dy == 0 { &[0] } else { &[abs_dy, -abs_dy] };
                 for &dy in dys {
                     let sy = y as i32 - dy;
@@ -802,7 +1059,7 @@ impl Tiles {
                         continue;
                     }
                     let s_base = (sy as usize) * stride;
-                    for abs_dx in 0..=192i32 {
+                    for abs_dx in 0..=160i32 {
                         let dxs: &[i32] = if abs_dx == 0 { &[0] } else { &[abs_dx, -abs_dx] };
                         for &dx in dxs {
                             if dx == 0 && dy == 0 {
@@ -813,9 +1070,11 @@ impl Tiles {
                                 continue;
                             }
                             let off = s_base + (sx as usize) * bpp;
-                            if &self.shadow[off..off + first4.len()] == first4
-                                && &self.shadow[off..off + anchor_bytes] == target
-                            {
+                            let first_ok = match first4_u32 {
+                                Some(w4) => u32::from_ne_bytes(self.shadow[off..off + 4].try_into().unwrap()) == w4,
+                                None => &self.shadow[off..off + 3] == first_px,
+                            };
+                            if first_ok && &self.shadow[off..off + anchor_bytes] == target {
                                 matched = Some((dx, dy));
                                 break 'search;
                             }
@@ -828,6 +1087,10 @@ impl Tiles {
                     .entry(delta)
                     .and_modify(|e| e.0 += 1)
                     .or_insert((1, ax, y));
+            } else if votes.is_empty() && s >= 2 {
+                // First 3 scanlines had zero matches: this frame is not a 2D drag
+                // (e.g. Page Down or animation); bail out early to save CPU.
+                return None;
             }
         }
 
@@ -1084,7 +1347,7 @@ impl Tiles {
 
     /// Emit an encoded tile, storing larger lossless PNGs in the browser's tile
     /// cache so repeated content (closing a window, switching tabs) hits in 2 bytes.
-    fn emit_encoded(&mut self, out: &mut Vec<u8>, x: usize, y: usize, fmt: u8, data: &[u8], hash: Option<[u8; 32]>) {
+    fn emit_encoded(&mut self, out: &mut Vec<u8>, x: usize, y: usize, fmt: u8, data: &[u8], hash: Option<TileKey>) {
         if let (FMT_PNG, Some(hash)) = (fmt, hash) {
             if data.len() >= TILE_CACHE_MIN_BYTES {
                 // Another job in the same parallel batch may have already inserted
@@ -1102,6 +1365,26 @@ impl Tiles {
             }
         }
         put_tile(out, x, y, fmt, data);
+    }
+
+    fn pack_wave(
+        &mut self,
+        jobs: Vec<Job>,
+        allow_lossy: bool,
+        comp: png::Compression,
+    ) -> (Vec<Job>, Vec<Option<PackResult>>) {
+        let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
+        if jobs.len() <= 1 || pixels < 128 * 128 || cores <= 1 {
+            let res = jobs
+                .iter()
+                .map(|j| pack_tile(j, allow_lossy, comp, &self.cache.by_hash))
+                .collect();
+            return (jobs, res);
+        }
+        let cache = self.cache.snapshot();
+        let pool = self.pool.get_or_insert_with(|| PackPool::new(cores - 1));
+        pool.run(jobs, allow_lossy, comp, cache)
     }
 
     /// Remember whether the browser now has an exact tile or a JPEG to refine.
@@ -1211,15 +1494,6 @@ fn put_solid(out: &mut Vec<u8>, x: usize, y: usize, w: usize, h: usize, rgb: [u8
     put_tile(out, x, y, FMT_SOLID, &buf);
 }
 
-/// Returns `Some([r, g, b])` when every pixel in `rgb` has the exact same colour.
-fn solid_color(rgb: &[u8]) -> Option<[u8; 3]> {
-    if rgb.len() < 3 {
-        return None;
-    }
-    let c = [rgb[0], rgb[1], rgb[2]];
-    rgb.chunks_exact(3).all(|p| p == c).then_some(c)
-}
-
 /// Fast stack-allocated palette extraction (no heap HashMap). Returns
 /// `Some((palette_rgb, indices))` when the region uses at most 256 colours.
 fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)> {
@@ -1265,111 +1539,106 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
     Some((palette, indices))
 }
 
-/// Pack every job, spread over several cores when there is enough to do.
-/// SHA-256 hashing and cache lookups run inside the workers too, keeping the
-/// session loop free of CPU-heavy hashing. Results are returned in jobs' order.
-fn pack_all(
-    jobs: &[Job],
-    allow_lossy: bool,
-    comp: png::Compression,
-    cache: &HashMap<[u8; 32], u16>,
-) -> Vec<Option<Packed>> {
-    let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
-    // Starting threads costs more than packing a few small areas.
-    let threads = if pixels < 128 * 128 { 1 } else { cores.min(jobs.len()) };
-    if threads <= 1 {
-        return jobs.iter().map(|j| pack_tile(j, allow_lossy, comp, cache)).collect();
-    }
-    let mut results: Vec<Option<Packed>> = (0..jobs.len()).map(|_| None).collect();
-    // Hand out jobs round robin, so big and small areas mix on every core.
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|t| {
-                scope.spawn(move || {
-                    jobs.iter()
-                        .enumerate()
-                        .skip(t)
-                        .step_by(threads)
-                        .map(|(i, j)| (i, pack_tile(j, allow_lossy, comp, cache)))
-                        .collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        for handle in handles {
-            if let Ok(done) = handle.join() {
-                for (i, packed) in done {
-                    results[i] = packed;
-                }
-            }
-        }
-    });
-    results
-}
-
 /// Pick the cheapest faithful encoding for one tile at the link's compression tier:
 /// - `<= 256` colours (text/UI): lossless indexed palette PNG (`Fast` + `Adaptive`
 ///   on gigabit, `Balanced` + `NoFilter` on Wi-Fi/internet, `High` + `NoFilter`
-///   on slow internet links), with parallel SHA-256 cache lookup for cacheable sizes.
+///   on slow internet links), with parallel 128-bit cache lookup on canonical
+///   `(w, h, palette, indices)` (3x fewer bytes to hash than raw RGB).
 /// - `> 256` colours (photos/gradients): on non-gigabit links, try JPEG 4:4:4
 ///   first (~0.3 ms) and send it directly when clearly photographic (skipping
-///   both SHA-256 and a throwaway RGB PNG encode); otherwise encode lossless RGB PNG.
+///   both hashing and a throwaway RGB PNG encode); otherwise encode lossless RGB PNG.
 fn pack_tile(
     job: &Job,
     allow_lossy: bool,
     comp: png::Compression,
-    cache: &HashMap<[u8; 32], u16>,
-) -> Option<Packed> {
+    cache: &HashMap<TileKey, u16>,
+) -> Option<PackResult> {
     let (w, h, rgb) = (job.w, job.h, &job.rgb);
     let cacheable = w * h >= TILE_CACHE_MIN_PIXELS;
-    if let Some((palette, indices)) = extract_palette(rgb, w, h) {
+    let t_pal = Instant::now();
+    let pal = extract_palette(rgb, w, h);
+    let pal_us = t_pal.elapsed().as_micros() as u64;
+    if let Some((palette, indices)) = pal {
+        let mut hash_us = 0u64;
         let hash = if cacheable {
-            let hsh = TileCache::key(w, h, rgb);
+            let t_h = Instant::now();
+            let hsh = TileCache::key_indexed(w, h, &palette, &indices);
+            hash_us = t_h.elapsed().as_micros() as u64;
             if let Some(&slot) = cache.get(&hsh) {
-                return Some(Packed::CacheHit(slot));
+                return Some(PackResult { packed: Packed::CacheHit(slot), pal_us, hash_us, enc_us: 0 });
             }
             Some(hsh)
         } else {
             None
         };
-        return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), comp)
-            .map(|data| Packed::Encoded { fmt: FMT_PNG, data, hash });
+        let t_e = Instant::now();
+        let data = png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), comp)?;
+        let enc_us = t_e.elapsed().as_micros() as u64;
+        return Some(PackResult { packed: Packed::Encoded { fmt: FMT_PNG, data, hash }, pal_us, hash_us, enc_us });
     }
     if allow_lossy && !job.lossless_only && w * h >= MIN_LOSSY_PIXELS {
+        let t_e = Instant::now();
         if let Some(lossy) = jpeg(rgb, w, h) {
-            // Clearly photographic (JPEG is under 1/6 of raw RGB): skip SHA-256
+            // Clearly photographic (JPEG is under 1/6 of raw RGB): skip hashing
             // and the slow throwaway RGB PNG encode; sharpening replaces it once still.
             if lossy.len() * 6 < rgb.len() {
-                return Some(Packed::Encoded { fmt: FMT_JPEG, data: lossy, hash: None });
+                let enc_us = t_e.elapsed().as_micros() as u64;
+                return Some(PackResult {
+                    packed: Packed::Encoded { fmt: FMT_JPEG, data: lossy, hash: None },
+                    pal_us,
+                    hash_us: 0,
+                    enc_us,
+                });
             }
+            let jpeg_us = t_e.elapsed().as_micros() as u64;
+            let mut hash_us = 0u64;
             let hash = if cacheable {
-                let hsh = TileCache::key(w, h, rgb);
+                let t_h = Instant::now();
+                let hsh = TileCache::key_rgb(w, h, rgb);
+                hash_us = t_h.elapsed().as_micros() as u64;
                 if let Some(&slot) = cache.get(&hsh) {
-                    return Some(Packed::CacheHit(slot));
+                    return Some(PackResult { packed: Packed::CacheHit(slot), pal_us, hash_us, enc_us: jpeg_us });
                 }
                 Some(hsh)
             } else {
                 None
             };
+            let t_p = Instant::now();
             let exact = png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)?;
+            let enc_us = jpeg_us + t_p.elapsed().as_micros() as u64;
             if lossy.len() * 2 < exact.len() {
-                return Some(Packed::Encoded { fmt: FMT_JPEG, data: lossy, hash: None });
+                return Some(PackResult {
+                    packed: Packed::Encoded { fmt: FMT_JPEG, data: lossy, hash: None },
+                    pal_us,
+                    hash_us,
+                    enc_us,
+                });
             }
-            return Some(Packed::Encoded { fmt: FMT_PNG, data: exact, hash });
+            return Some(PackResult {
+                packed: Packed::Encoded { fmt: FMT_PNG, data: exact, hash },
+                pal_us,
+                hash_us,
+                enc_us,
+            });
         }
     }
+    let mut hash_us = 0u64;
     let hash = if cacheable {
-        let hsh = TileCache::key(w, h, rgb);
+        let t_h = Instant::now();
+        let hsh = TileCache::key_rgb(w, h, rgb);
+        hash_us = t_h.elapsed().as_micros() as u64;
         if let Some(&slot) = cache.get(&hsh) {
-            return Some(Packed::CacheHit(slot));
+            return Some(PackResult { packed: Packed::CacheHit(slot), pal_us, hash_us, enc_us: 0 });
         }
         Some(hsh)
     } else {
         None
     };
+    let t_e = Instant::now();
     let rgb_comp = if matches!(comp, png::Compression::Fast) { png::Compression::Fast } else { png::Compression::Balanced };
-    png_image(w, h, png::ColorType::Rgb, rgb, None, rgb_comp)
-        .map(|data| Packed::Encoded { fmt: FMT_PNG, data, hash })
+    let data = png_image(w, h, png::ColorType::Rgb, rgb, None, rgb_comp)?;
+    let enc_us = t_e.elapsed().as_micros() as u64;
+    Some(PackResult { packed: Packed::Encoded { fmt: FMT_PNG, data, hash }, pal_us, hash_us, enc_us })
 }
 
 /// JPEG without chroma subsampling, so coloured edges (text on photos) stay sharp.

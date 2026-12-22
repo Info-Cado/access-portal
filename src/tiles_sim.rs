@@ -10,6 +10,7 @@
 //! trace for Node/browser harness verification.
 
 use super::*;
+use sha2::{Digest as _, Sha256};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use std::cell::RefCell;
 

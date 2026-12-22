@@ -1385,11 +1385,30 @@ async fn session(
         };
     }
     // Whether a batch can go right now.
+    // - Draining remaining pieces of an already-frozen multi-batch frame (or an
+    //   empty present / tiny typing burst under 16 KB) may pipeline up to
+    //   `MAX_IN_FLIGHT` so slow links stay full without extra RTT stalls.
+    // - Starting a brand-new frame waits while the browser or link is already
+    //   busy with an earlier frame, skipping intermediate encodes and encoding
+    //   only the newest pixels when ready (saves CPU without losing FPS).
     macro_rules! sendable {
-        () => {
-            sent_seq.wrapping_sub(acked_seq) < MAX_IN_FLIGHT
+        () => {{
+            let inflight = sent_seq.wrapping_sub(acked_seq);
+            let inflight_bytes: usize = in_flight.iter().map(|&(_, _, b)| b).sum();
+            let frozen = tiles.as_ref().is_some_and(|t| t.is_frozen());
+            let need_present = tiles.as_ref().is_some_and(|t| t.needs_present());
+            let limit = if frozen || need_present || inflight_bytes < 16 * 1024 {
+                MAX_IN_FLIGHT
+            } else if lan {
+                1
+            } else if slow_wan {
+                1
+            } else {
+                2
+            };
+            inflight < limit
                 && (tiles.as_ref().is_some_and(|t| t.has_dirty() || t.needs_present()) || refine_due!())
-        };
+        }};
     }
 
     macro_rules! send_pending {
@@ -2276,15 +2295,21 @@ async fn session(
 
         if tstat.since.elapsed() >= Duration::from_secs(1) {
             if tstat.batches > 0 {
+                let p = tiles.as_mut().map(Tiles::take_profile).unwrap_or_default();
                 tracing::debug!(
-                    "tiles: {} updates ({} KB) from Windows, {} batches ({} KB) sent, browser ack {:.1} ms avg {:.1} max, link {:.0} Mbit/s",
+                    "tiles: {} updates ({} KB) from Windows, {} batches ({} KB) sent, browser ack {:.1} ms avg {:.1} max, link {:.0} Mbit/s, prof copy={:.1}ms diff={:.1}ms pal={:.1}ms hash={:.1}ms enc={:.1}ms",
                     tstat.updates,
                     tstat.bytes_in / 1024,
                     tstat.batches,
                     tstat.bytes_out / 1024,
                     if tstat.acks > 0 { tstat.ack_ms / tstat.acks as f32 } else { 0.0 },
                     tstat.ack_max,
-                    link.rate.unwrap_or(0.0) * 8.0 / 1e6
+                    link.rate.unwrap_or(0.0) * 8.0 / 1e6,
+                    p.copy_us as f64 / 1000.0,
+                    p.diff_us as f64 / 1000.0,
+                    p.pal_us as f64 / 1000.0,
+                    p.hash_us as f64 / 1000.0,
+                    p.enc_us as f64 / 1000.0,
                 );
             }
             tstat = TileStats::default();
