@@ -372,6 +372,9 @@ pub struct Tiles {
     last_lossy_rects: Vec<(InclusiveRectangle, usize)>,
     /// Persistent worker thread pool (lazily created on first multi-tile wave).
     pool: Option<PackPool>,
+    /// Last successful 2D drag offset `(dx, dy)` so consecutive drag frames
+    /// match in O(1) instead of rescanning the full 2D search grid.
+    last_drag_delta: Option<(i32, i32)>,
     /// Accumulated per-stage CPU timings for diagnostics.
     profile: TileProfile,
 }
@@ -430,6 +433,7 @@ impl Tiles {
             initialized: false,
             last_lossy_rects: Vec::new(),
             pool: None,
+            last_drag_delta: None,
             profile: TileProfile::default(),
         }
     }
@@ -623,9 +627,14 @@ impl Tiles {
         if !refine && !self.frozen_active && self.initialized && self.cursor == 0 {
             let t_cp = Instant::now();
             if let Some(cp) = self.detect_copy(frame, stride, bpp, skip) {
+                let ddx = cp.dst_x as i32 - cp.src_x as i32;
+                let ddy = cp.dst_y as i32 - cp.src_y as i32;
+                self.last_drag_delta = if ddx != 0 { Some((ddx, ddy)) } else { None };
                 self.apply_copy(cp, stride, bpp);
                 put_copy(&mut out, cp);
                 count += 1;
+            } else {
+                self.last_drag_delta = None;
             }
             self.profile.copy_us += t_cp.elapsed().as_micros() as u64;
         }
@@ -1056,10 +1065,42 @@ impl Tiles {
             let first_px = &target[..3];
             let max_x_start = self.width.saturating_sub(ANCHOR_W);
 
+            // Fast path: check the previous drag offset and its ±4 neighborhood
+            // first so steady window dragging matches in O(1) without scanning.
+            let mut matched = None;
+            if let Some((ldx, ldy)) = self.last_drag_delta {
+                'fast: for oy in [0i32, 1, -1, 2, -2, 4, -4] {
+                    let dy = ldy + oy;
+                    let sy = y as i32 - dy;
+                    if sy < 0 || sy as usize >= self.height {
+                        continue;
+                    }
+                    let s_base = (sy as usize) * stride;
+                    for ox in [0i32, 1, -1, 2, -2, 3, -3, 4, -4] {
+                        let dx = ldx + ox;
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let sx = ax as i32 - dx;
+                        if sx < 0 || sx as usize > max_x_start {
+                            continue;
+                        }
+                        let off = s_base + (sx as usize) * bpp;
+                        let first_ok = match first4_u32 {
+                            Some(w4) => u32::from_ne_bytes(self.shadow[off..off + 4].try_into().unwrap()) == w4,
+                            None => &self.shadow[off..off + 3] == first_px,
+                        };
+                        if first_ok && &self.shadow[off..off + anchor_bytes] == target {
+                            matched = Some((dx, dy));
+                            break 'fast;
+                        }
+                    }
+                }
+            }
             // Search outward from (0, 0) so small drag deltas (±14..±48 px) hit
             // immediately and repeating textures do not match a far-away copy.
-            let mut matched = None;
-            'search: for abs_dy in 0..=32i32 {
+            if matched.is_none() {
+            'search: for abs_dy in 0..=24i32 {
                 let dys: &[i32] = if abs_dy == 0 { &[0] } else { &[abs_dy, -abs_dy] };
                 for &dy in dys {
                     let sy = y as i32 - dy;
@@ -1067,7 +1108,7 @@ impl Tiles {
                         continue;
                     }
                     let s_base = (sy as usize) * stride;
-                    for abs_dx in 0..=160i32 {
+                    for abs_dx in 0..=128i32 {
                         let dxs: &[i32] = if abs_dx == 0 { &[0] } else { &[abs_dx, -abs_dx] };
                         for &dx in dxs {
                             if dx == 0 && dy == 0 {
@@ -1089,6 +1130,7 @@ impl Tiles {
                         }
                     }
                 }
+            }
             }
             if let Some(delta) = matched {
                 votes
