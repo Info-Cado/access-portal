@@ -238,6 +238,22 @@ impl Video {
         self.blocks.iter().any(|b| b.video)
     }
 
+    /// Force-stop H.264 on a single block (for example after a runtime browser
+    /// `VideoDecoder` failure) and return its rectangle so the tile layer can
+    /// immediately repaint crisp lossless pixels.
+    pub fn stop_block(&mut self, block: u8) -> Option<InclusiveRectangle> {
+        let b = self.blocks.get_mut(usize::from(block))?;
+        b.encoder = None;
+        b.video = false;
+        b.dirty = false;
+        b.rgb.clear();
+        b.rgb.shrink_to_fit();
+        b.change_times.clear();
+        b.recent_tile_bytes = 0;
+        b.last_lossy_at = None;
+        (b.w > 0 && b.h > 0).then(|| b.rect())
+    }
+
     /// Update motion state and produce encoder output. Runs at most every
     /// `MIN_INTERVAL`; between runs, `mark_*` keeps accumulating.
     /// `link_rate_bps` is the measured link speed in bytes/second, if known.
@@ -510,5 +526,25 @@ mod tests {
             let evs = vid.step_at(&frame, usize::from(w) * 4, 4, Some(125_000.0), t);
             assert!(evs.is_empty(), "non-lossy text block must never promote to H.264");
         }
+    }
+
+    #[test]
+    fn stop_block_demotes_active_video_for_tile_repair() {
+        let (w, h) = (512u16, 512u16);
+        let frame = vec![128u8; usize::from(w) * usize::from(h) * 4];
+        let rect = InclusiveRectangle { left: 0, top: 0, right: 255, bottom: 255 };
+        let mut vid = Video::new(w, h, true);
+        let t0 = Instant::now();
+        let slow_rate = Some(125_000.0);
+        vid.mark_lossy_at(&rect, 20_000, t0);
+        let t1 = t0 + Duration::from_millis(100);
+        vid.mark_host_update_at(&rect, t1);
+        let evs = vid.step_at(&frame, usize::from(w) * 4, 4, slow_rate, t1 + Duration::from_millis(25));
+        assert!(evs.iter().any(|e| matches!(e, VideoEvent::Start { block: 0, .. })));
+        assert!(vid.has_active());
+
+        let repair_rect = vid.stop_block(0).expect("repair rect");
+        assert_eq!(repair_rect, InclusiveRectangle { left: 0, top: 0, right: 511, bottom: 511 });
+        assert!(!vid.has_active());
     }
 }

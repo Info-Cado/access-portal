@@ -67,8 +67,9 @@ const SLOW_JPEG_QUALITY: u8 = 72;
 /// Tiles packed on at most this many cores at once.
 const MAX_THREADS: usize = 8;
 
-/// 128-bit content hash for the browser tile cache (two independent 64-bit
-/// lanes with SplitMix64 avalanche; collision risk across 192 slots is < 1e-34).
+/// 128-bit keyed content hash for the browser tile cache (per-session random
+/// keys with non-linear 128-bit multiply-fold lanes so content cannot forge a
+/// collision; accidental collision risk across 192 slots is < 1e-34).
 type TileKey = [u64; 2];
 
 /// Per-stage CPU time (microseconds) accumulated by `Tiles` for diagnostics.
@@ -83,8 +84,10 @@ pub struct TileProfile {
 }
 
 /// Content-addressed lossless tile cache mirrored on the browser.
-/// Keyed by `(width, height, 128-bit hash of exact pixels or canonical palette+indices)`.
+/// Keyed by `(width, height, per-session keyed 128-bit hash of exact pixels or
+/// canonical palette+indices)`.
 struct TileCache {
+    keys: [u64; 2],
     slots: Vec<Option<TileKey>>,
     by_hash: HashMap<TileKey, u16>,
     snapshot: Arc<HashMap<TileKey, u16>>,
@@ -93,30 +96,27 @@ struct TileCache {
 }
 
 #[inline]
-fn mix64(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
+fn wymix(a: u64, b: u64) -> u64 {
+    let r = u128::from(a).wrapping_mul(u128::from(b));
+    (r as u64) ^ ((r >> 64) as u64)
 }
 
 #[inline]
-fn hash_bytes_128(seed0: u64, seed1: u64, parts: &[&[u8]]) -> TileKey {
+fn hash_bytes_128(keys: [u64; 2], seed0: u64, seed1: u64, parts: &[&[u8]]) -> TileKey {
     const P0: u64 = 0x9e37_79b1_85eb_ca87;
     const P1: u64 = 0xc2b2_ae3d_27d4_eb4f;
-    let mut h0 = seed0 ^ P0;
-    let mut h1 = seed1 ^ P1;
+    let m0 = P0 ^ keys[1];
+    let m1 = P1 ^ keys[0];
+    let mut h0 = wymix(seed0 ^ keys[0], P0);
+    let mut h1 = wymix(seed1 ^ keys[1], P1);
     let mut total_len = 0u64;
     for &data in parts {
         total_len = total_len.wrapping_add(data.len() as u64);
         let mut chunks = data.chunks_exact(8);
         for c in &mut chunks {
             let v = u64::from_le_bytes(c.try_into().unwrap());
-            h0 = (h0 ^ v).wrapping_mul(P0);
-            h0 ^= h0 >> 29;
-            h1 = (h1 ^ v.rotate_left(17)).wrapping_mul(P1);
-            h1 ^= h1 >> 31;
+            h0 = wymix(h0 ^ v, m0);
+            h1 = wymix(h1 ^ v.wrapping_add(h0), m1);
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
@@ -124,18 +124,22 @@ fn hash_bytes_128(seed0: u64, seed1: u64, parts: &[&[u8]]) -> TileKey {
             for (i, &b) in rem.iter().enumerate() {
                 tail |= u64::from(b) << (i * 8);
             }
-            h0 = (h0 ^ tail).wrapping_mul(P0);
-            h1 = (h1 ^ tail.rotate_left(23)).wrapping_mul(P1);
+            h0 = wymix(h0 ^ tail, m0);
+            h1 = wymix(h1 ^ tail.wrapping_add(h0), m1);
         }
-        h0 = (h0 ^ (data.len() as u64)).wrapping_mul(P1);
-        h1 = (h1 ^ (data.len() as u64)).wrapping_mul(P0);
+        h0 = wymix(h0 ^ (data.len() as u64), P1);
+        h1 = wymix(h1 ^ (data.len() as u64).wrapping_add(h0), P0);
     }
-    [mix64(h0 ^ total_len), mix64(h1 ^ total_len.rotate_left(32))]
+    [
+        wymix(h0 ^ total_len, m1),
+        wymix(h1 ^ total_len.rotate_left(32) ^ h0, m0),
+    ]
 }
 
 impl TileCache {
     fn new(capacity: usize) -> Self {
         Self {
+            keys: rand::random(),
             slots: vec![None; capacity],
             by_hash: HashMap::with_capacity(capacity),
             snapshot: Arc::new(HashMap::new()),
@@ -144,19 +148,19 @@ impl TileCache {
         }
     }
 
-    fn key_rgb(w: usize, h: usize, rgb: &[u8]) -> TileKey {
+    fn key_rgb(keys: [u64; 2], w: usize, h: usize, rgb: &[u8]) -> TileKey {
         let s0 = ((w as u64) << 16) | (h as u64);
         let s1 = 0x1111_2222_3333_4444u64 ^ s0.rotate_left(19);
-        hash_bytes_128(s0, s1, &[rgb])
+        hash_bytes_128(keys, s0, s1, &[rgb])
     }
 
     /// Canonical key for palette-indexed tiles: since `extract_palette` assigns
     /// palette slots in deterministic first-seen scan order, `(w, h, palette, indices)`
     /// uniquely determines the exact RGB pixel array while hashing ~3x fewer bytes.
-    fn key_indexed(w: usize, h: usize, palette: &[u8], indices: &[u8]) -> TileKey {
+    fn key_indexed(keys: [u64; 2], w: usize, h: usize, palette: &[u8], indices: &[u8]) -> TileKey {
         let s0 = (1u64 << 48) | ((w as u64) << 16) | (h as u64);
         let s1 = 0x5555_6666_7777_8888u64 ^ s0.rotate_left(21);
-        hash_bytes_128(s0, s1, &[palette, indices])
+        hash_bytes_128(keys, s0, s1, &[palette, indices])
     }
 
     fn snapshot(&mut self) -> Arc<HashMap<TileKey, u16>> {
@@ -199,6 +203,7 @@ struct PackBatch {
     allow_lossy: bool,
     slow_jpeg: bool,
     comp: png::Compression,
+    keys: [u64; 2],
     cache: Arc<HashMap<TileKey, u16>>,
     next: AtomicUsize,
     results: Mutex<Vec<Option<PackResult>>>,
@@ -267,6 +272,7 @@ impl PackPool {
         allow_lossy: bool,
         slow_jpeg: bool,
         comp: png::Compression,
+        keys: [u64; 2],
         cache: Arc<HashMap<TileKey, u16>>,
     ) -> (Vec<Job>, Vec<Option<PackResult>>) {
         let n = jobs.len();
@@ -275,6 +281,7 @@ impl PackPool {
             allow_lossy,
             slow_jpeg,
             comp,
+            keys,
             cache,
             next: AtomicUsize::new(0),
             results: Mutex::new((0..n).map(|_| None).collect()),
@@ -321,7 +328,7 @@ fn run_pack_worker(batch: &PackBatch) {
         if i >= batch.jobs.len() {
             break;
         }
-        let res = pack_tile(&batch.jobs[i], batch.allow_lossy, batch.slow_jpeg, batch.comp, &batch.cache);
+        let res = pack_tile(&batch.jobs[i], batch.allow_lossy, batch.slow_jpeg, batch.comp, batch.keys, &batch.cache);
         local.push((i, res));
     }
     if !local.is_empty() {
@@ -1438,18 +1445,19 @@ impl Tiles {
         comp: png::Compression,
     ) -> (Vec<Job>, Vec<Option<PackResult>>) {
         let slow_jpeg = !self.lan && self.slow_link;
+        let keys = self.cache.keys;
         let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
         if jobs.len() <= 1 || pixels < 128 * 128 || cores <= 1 {
             let res = jobs
                 .iter()
-                .map(|j| pack_tile(j, allow_lossy, slow_jpeg, comp, &self.cache.by_hash))
+                .map(|j| pack_tile(j, allow_lossy, slow_jpeg, comp, keys, &self.cache.by_hash))
                 .collect();
             return (jobs, res);
         }
         let cache = self.cache.snapshot();
         let pool = self.pool.get_or_insert_with(|| PackPool::new(cores - 1));
-        pool.run(jobs, allow_lossy, slow_jpeg, comp, cache)
+        pool.run(jobs, allow_lossy, slow_jpeg, comp, keys, cache)
     }
 
     /// Remember whether the browser now has an exact tile or a JPEG to refine.
@@ -1626,6 +1634,7 @@ fn pack_tile(
     allow_lossy: bool,
     slow_jpeg: bool,
     comp: png::Compression,
+    keys: [u64; 2],
     cache: &HashMap<TileKey, u16>,
 ) -> Option<PackResult> {
     let (w, h, rgb) = (job.w, job.h, &job.rgb);
@@ -1637,7 +1646,7 @@ fn pack_tile(
         let mut hash_us = 0u64;
         let hash = if cacheable {
             let t_h = Instant::now();
-            let hsh = TileCache::key_indexed(w, h, &palette, &indices);
+            let hsh = TileCache::key_indexed(keys, w, h, &palette, &indices);
             hash_us = t_h.elapsed().as_micros() as u64;
             if let Some(&slot) = cache.get(&hsh) {
                 return Some(PackResult { packed: Packed::CacheHit(slot), pal_us, hash_us, enc_us: 0 });
@@ -1669,7 +1678,7 @@ fn pack_tile(
             let mut hash_us = 0u64;
             let hash = if cacheable {
                 let t_h = Instant::now();
-                let hsh = TileCache::key_rgb(w, h, rgb);
+                let hsh = TileCache::key_rgb(keys, w, h, rgb);
                 hash_us = t_h.elapsed().as_micros() as u64;
                 if let Some(&slot) = cache.get(&hsh) {
                     return Some(PackResult { packed: Packed::CacheHit(slot), pal_us, hash_us, enc_us: jpeg_us });
@@ -1700,7 +1709,7 @@ fn pack_tile(
     let mut hash_us = 0u64;
     let hash = if cacheable {
         let t_h = Instant::now();
-        let hsh = TileCache::key_rgb(w, h, rgb);
+        let hsh = TileCache::key_rgb(keys, w, h, rgb);
         hash_us = t_h.elapsed().as_micros() as u64;
         if let Some(&slot) = cache.get(&hsh) {
             return Some(PackResult { packed: Packed::CacheHit(slot), pal_us, hash_us, enc_us: 0 });
@@ -2336,6 +2345,19 @@ mod tests {
             }
         }
         assert!(presented_f2, "Frame 2 must finish and present whole");
+    }
+
+    #[test]
+    fn tile_cache_keys_are_randomized_per_session() {
+        let c1 = TileCache::new(16);
+        let c2 = TileCache::new(16);
+        let mut rgb = vec![0x55u8; 16 * 16 * 3];
+        let k1 = TileCache::key_rgb(c1.keys, 16, 16, &rgb);
+        let k2 = TileCache::key_rgb(c2.keys, 16, 16, &rgb);
+        assert_ne!(k1, k2, "separate sessions must use independent random tile hash keys");
+        assert_eq!(k1, TileCache::key_rgb(c1.keys, 16, 16, &rgb));
+        rgb[0] ^= 1;
+        assert_ne!(k1, TileCache::key_rgb(c1.keys, 16, 16, &rgb), "single-bit change must alter key");
     }
 }
 

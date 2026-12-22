@@ -102,18 +102,24 @@ struct CachedTile {
     rgba: Vec<u8>,
 }
 
+/// Maximum surface or RemoteFX tile dimension accepted from the wire (8K + headroom).
+const MAX_SURFACE_DIM: u16 = 8192;
+
 /// Authoritative in-memory RGBA32 compositor for lossless EGFX sessions.
 ///
-/// Applies every EGFX surface command directly in RAM and emits complete
-/// [`LosslessFrame`] boundaries on `EndFrame` so `Tiles` never sees a half-drawn
-/// frame and never needs strip-coalescing timers.
+/// Applies every EGFX surface command directly in RAM and publishes a complete
+/// RGBA32 snapshot only on `EndFrame` so `Tiles` never sees a half-drawn frame
+/// and never needs strip-coalescing timers.
 #[derive(Default)]
 pub struct LosslessCompositor {
     out_w: u16,
     out_h: u16,
     surfaces: HashMap<u16, SurfaceBuf>,
     cache: HashMap<u16, CachedTile>,
-    output: Vec<u8>,
+    /// Last complete `EndFrame` output read by `Tiles` (`out_w * out_h * 4` bytes).
+    published: Vec<u8>,
+    /// Single 1:1 direct surface ID at the previous `EndFrame`, if any.
+    last_direct: Option<u16>,
     dirty: Vec<InclusiveRectangle>,
     copy_hint: Option<(i32, i32)>,
     copy_hint_area: usize,
@@ -125,12 +131,13 @@ pub struct LosslessCompositor {
 
 impl LosslessCompositor {
     pub fn reset(&mut self, width: u32, height: u32) {
-        let w = width.clamp(1, u32::from(u16::MAX)) as u16;
-        let h = height.clamp(1, u32::from(u16::MAX)) as u16;
+        let w = width.clamp(1, u32::from(MAX_SURFACE_DIM)) as u16;
+        let h = height.clamp(1, u32::from(MAX_SURFACE_DIM)) as u16;
         // Per MS-RDPEGFX 3.3.5.14: ResetGraphics destroys all surfaces and
         // resizes the output buffer, while keeping the bitmap cache intact.
         self.surfaces.clear();
-        self.output.clear();
+        self.published.clear();
+        self.last_direct = None;
         self.dirty.clear();
         self.copy_hint = None;
         self.copy_hint_area = 0;
@@ -141,6 +148,10 @@ impl LosslessCompositor {
     }
 
     pub fn create_surface(&mut self, id: u16, width: u16, height: u16) {
+        if width == 0 || height == 0 || width > MAX_SURFACE_DIM || height > MAX_SURFACE_DIM {
+            tracing::warn!("graphics pipeline: ignoring oversized surface {id} ({width}x{height})");
+            return;
+        }
         let len = usize::from(width) * usize::from(height) * 4;
         let mut rgba = vec![0u8; len];
         for px in rgba.chunks_exact_mut(4) {
@@ -150,7 +161,15 @@ impl LosslessCompositor {
     }
 
     pub fn delete_surface(&mut self, id: u16) {
-        self.surfaces.remove(&id);
+        if let Some(s) = self.surfaces.remove(&id) {
+            if self.last_direct == Some(id) {
+                self.last_direct = None;
+            }
+            if let Some((ox, oy, target)) = s.mapped {
+                let (rw, rh) = target.unwrap_or((u32::from(s.w), u32::from(s.h)));
+                self.mark_output_dirty(ox, oy, rw, rh);
+            }
+        }
     }
 
     pub fn map_surface(&mut self, id: u16, x: u32, y: u32, target: Option<(u32, u32)>) {
@@ -174,14 +193,26 @@ impl LosslessCompositor {
         let Some(((ox, oy, target), sw, sh)) = mapped else { return };
         if let Some((tw, th)) = target {
             if sw > 0 && sh > 0 {
-                let dx0 = ox + (u32::from(x) * tw) / u32::from(sw);
-                let dy0 = oy + (u32::from(y) * th) / u32::from(sh);
-                let dx1 = ox + ((u32::from(x) + u32::from(w)) * tw).div_ceil(u32::from(sw));
-                let dy1 = oy + ((u32::from(y) + u32::from(h)) * th).div_ceil(u32::from(sh));
-                self.mark_output_dirty(dx0, dy0, dx1.saturating_sub(dx0), dy1.saturating_sub(dy0));
+                let (sw64, sh64) = (u64::from(sw), u64::from(sh));
+                let (tw64, th64) = (u64::from(tw), u64::from(th));
+                let dx0 = u64::from(ox).saturating_add((u64::from(x) * tw64) / sw64);
+                let dy0 = u64::from(oy).saturating_add((u64::from(y) * th64) / sh64);
+                let dx1 = u64::from(ox).saturating_add(((u64::from(x) + u64::from(w)) * tw64).div_ceil(sw64));
+                let dy1 = u64::from(oy).saturating_add(((u64::from(y) + u64::from(h)) * th64).div_ceil(sh64));
+                self.mark_output_dirty(
+                    dx0.min(u64::from(u32::MAX)) as u32,
+                    dy0.min(u64::from(u32::MAX)) as u32,
+                    dx1.saturating_sub(dx0).min(u64::from(u32::MAX)) as u32,
+                    dy1.saturating_sub(dy0).min(u64::from(u32::MAX)) as u32,
+                );
             }
         } else {
-            self.mark_output_dirty(ox + u32::from(x), oy + u32::from(y), u32::from(w), u32::from(h));
+            self.mark_output_dirty(
+                ox.saturating_add(u32::from(x)),
+                oy.saturating_add(u32::from(y)),
+                u32::from(w),
+                u32::from(h),
+            );
         }
     }
 
@@ -194,8 +225,8 @@ impl LosslessCompositor {
         if x >= ow || y >= oh {
             return;
         }
-        let right = (x + w).min(ow).saturating_sub(1) as u16;
-        let bottom = (y + h).min(oh).saturating_sub(1) as u16;
+        let right = x.saturating_add(w).min(ow).saturating_sub(1) as u16;
+        let bottom = y.saturating_add(h).min(oh).saturating_sub(1) as u16;
         self.dirty.push(InclusiveRectangle { left: x as u16, top: y as u16, right, bottom });
     }
 
@@ -248,6 +279,38 @@ impl LosslessCompositor {
                 d[1] = p[1];
                 d[2] = p[0];
                 d[3] = 0xFF;
+            }
+        }
+        self.mark_surface_dirty(surface_id, x, y, cw as u16, ch as u16);
+    }
+
+    /// Composite BGRA32 onto an existing surface, skipping pixels with alpha == 0.
+    /// Used for ClearCodec updates without a residual layer, where `ironrdp-graphics`
+    /// leaves uncovered pixels zeroed while setting alpha = 0xFF on every drawn pixel.
+    pub fn apply_bgra32_over(&mut self, surface_id: u16, (x, y, w, h): Rect, bgra: &[u8]) {
+        let Some(s) = self.surfaces.get_mut(&surface_id) else { return };
+        let (sw, sh) = (usize::from(s.w), usize::from(s.h));
+        let (x0, y0, rw, rh) = (usize::from(x), usize::from(y), usize::from(w), usize::from(h));
+        let cw = rw.min(sw.saturating_sub(x0));
+        let ch = rh.min(sh.saturating_sub(y0));
+        if cw == 0 || ch == 0 {
+            return;
+        }
+        for row in 0..ch {
+            let src_row = row * rw * 4;
+            let dst_row = ((y0 + row) * sw + x0) * 4;
+            if src_row + cw * 4 > bgra.len() {
+                break;
+            }
+            let src = &bgra[src_row..src_row + cw * 4];
+            let dst = &mut s.rgba[dst_row..dst_row + cw * 4];
+            for (d, p) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                if p[3] != 0 {
+                    d[0] = p[2];
+                    d[1] = p[1];
+                    d[2] = p[0];
+                    d[3] = 0xFF;
+                }
             }
         }
         self.mark_surface_dirty(surface_id, x, y, cw as u16, ch as u16);
@@ -427,15 +490,15 @@ impl LosslessCompositor {
         found
     }
 
-    fn composite_to_output(&mut self) {
+    fn composite_to_published(&mut self) {
         let (ow, oh) = (usize::from(self.out_w), usize::from(self.out_h));
         if ow == 0 || oh == 0 {
             return;
         }
         let need = ow * oh * 4;
-        if self.output.len() != need {
-            self.output.resize(need, 0);
-            for px in self.output.chunks_exact_mut(4) {
+        if self.published.len() != need {
+            self.published.resize(need, 0);
+            for px in self.published.chunks_exact_mut(4) {
                 px[3] = 0xFF;
             }
         }
@@ -459,7 +522,7 @@ impl LosslessCompositor {
                     let s_row = sy * sw * 4;
                     for dx in 0..cw {
                         let sx = (dx * sw) / tw.max(1);
-                        self.output[d_row + dx * 4..d_row + dx * 4 + 4]
+                        self.published[d_row + dx * 4..d_row + dx * 4 + 4]
                             .copy_from_slice(&s.rgba[s_row + sx * 4..s_row + sx * 4 + 4]);
                     }
                 }
@@ -469,15 +532,60 @@ impl LosslessCompositor {
                 for row in 0..ch {
                     let d_off = ((oy + row) * ow + ox) * 4;
                     let s_off = row * sw * 4;
-                    self.output[d_off..d_off + cw * 4].copy_from_slice(&s.rgba[s_off..s_off + cw * 4]);
+                    self.published[d_off..d_off + cw * 4].copy_from_slice(&s.rgba[s_off..s_off + cw * 4]);
                 }
             }
         }
     }
 
+    fn publish_single_surface(&mut self, id: u16) {
+        let (ow, oh) = (usize::from(self.out_w), usize::from(self.out_h));
+        if ow == 0 || oh == 0 {
+            return;
+        }
+        let Some(s) = self.surfaces.get(&id) else { return };
+        let need = ow * oh * 4;
+        if s.rgba.len() != need {
+            return;
+        }
+        let full_copy = self.published.len() != need
+            || self.last_direct != Some(id)
+            || self.pending_resize.is_some()
+            || self.dirty.iter().map(|r| {
+                (usize::from(r.right).saturating_sub(usize::from(r.left)) + 1)
+                    * (usize::from(r.bottom).saturating_sub(usize::from(r.top)) + 1)
+            }).sum::<usize>()
+                >= (ow * oh) / 2;
+        if full_copy {
+            if self.published.len() != need {
+                self.published.resize(need, 0);
+            }
+            self.published.copy_from_slice(&s.rgba);
+        } else {
+            for r in &self.dirty {
+                let x0 = usize::from(r.left).min(ow);
+                let y0 = usize::from(r.top).min(oh);
+                let x1 = (usize::from(r.right) + 1).min(ow);
+                let y1 = (usize::from(r.bottom) + 1).min(oh);
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let row_bytes = (x1 - x0) * 4;
+                for y in y0..y1 {
+                    let off = (y * ow + x0) * 4;
+                    self.published[off..off + row_bytes].copy_from_slice(&s.rgba[off..off + row_bytes]);
+                }
+            }
+        }
+        self.last_direct = Some(id);
+    }
+
     pub fn end_frame(&mut self, id: u32) -> LosslessFrame {
-        if self.single_direct_surface().is_none() {
-            self.composite_to_output();
+        if let Some(sid) = self.single_direct_surface() {
+            self.publish_single_surface(sid);
+        } else {
+            self.last_direct = None;
+            self.composite_to_published();
         }
         self.ready = self.out_w > 0 && self.out_h > 0;
         let resized = self.pending_resize.take();
@@ -496,17 +604,15 @@ impl LosslessCompositor {
         }
     }
 
-    /// Borrow the authoritative RGBA32 output framebuffer (`(bytes, stride, w, h)`).
+    /// Borrow the authoritative published RGBA32 output framebuffer (`(bytes, stride, w, h)`).
+    /// Always reflects the last complete `EndFrame` and never exposes a half-applied frame.
     pub fn frame_slice(&self) -> Option<(&[u8], usize, u16, u16)> {
         if !self.ready || self.out_w == 0 || self.out_h == 0 {
             return None;
         }
         let stride = usize::from(self.out_w) * 4;
-        if let Some(id) = self.single_direct_surface() {
-            return Some((&self.surfaces[&id].rgba, stride, self.out_w, self.out_h));
-        }
-        if self.output.len() == stride * usize::from(self.out_h) {
-            return Some((&self.output, stride, self.out_w, self.out_h));
+        if self.published.len() == stride * usize::from(self.out_h) {
+            return Some((&self.published, stride, self.out_w, self.out_h));
         }
         None
     }
@@ -526,6 +632,8 @@ pub struct Shared {
     pub compositor: LosslessCompositor,
     /// Complete frames emitted on `EndFrame` (lossless mode).
     pub frames: Vec<LosslessFrame>,
+    /// Set when a lossless update failed to decode so the session requests a host redraw.
+    pub needs_refresh: bool,
     /// Per-stream byte breakdown since the last diagnostic report.
     pub stats: StreamStats,
 }
@@ -698,7 +806,7 @@ impl Channel {
                 if self.lossless {
                     let mut sh = self.shared.lock().unwrap();
                     sh.stats.clear_bytes += wire_len;
-                    sh.compositor.apply_bgra32(surface, dest, &bgra);
+                    sh.compositor.apply_bgra32_over(surface, dest, &bgra);
                 } else {
                     let rgb: Vec<u8> = bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]).collect();
                     self.shared.lock().unwrap().stats.pixels_bytes += rgb.len();
@@ -731,21 +839,34 @@ impl Channel {
                 }
             }
             Codec1Type::RemoteFx if self.lossless && w > 0 && h > 0 => {
+                if w > MAX_SURFACE_DIM || h > MAX_SURFACE_DIM {
+                    tracing::warn!("graphics pipeline: ignoring oversized RemoteFx update ({w}x{h})");
+                    self.shared.lock().unwrap().needs_refresh = true;
+                    return Ok(());
+                }
                 let mut img = DecodedImage::new(PixelFormat::RgbA32, w, h);
                 let r = InclusiveRectangle { left: 0, top: 0, right: w - 1, bottom: h - 1 };
                 let mut cur = ReadCursor::new(&pdu.bitmap_data);
+                let mut failed = false;
                 while !cur.is_empty() {
                     if let Err(e) = self.rfx.decode(&mut img, &r, &mut cur) {
                         tracing::warn!("graphics pipeline: RemoteFx decode error: {e}");
+                        failed = true;
                         break;
                     }
                 }
                 let mut sh = self.shared.lock().unwrap();
+                if failed {
+                    sh.needs_refresh = true;
+                }
                 sh.stats.pixels_bytes += wire_len;
                 sh.compositor.apply_rgba32_subrect(surface, dest, img.data(), usize::from(w), 0, 0);
             }
             other => {
                 tracing::warn!("graphics pipeline: codec {other:?} is not supported; area not drawn");
+                if self.lossless {
+                    self.shared.lock().unwrap().needs_refresh = true;
+                }
             }
         }
         Ok(())
@@ -770,6 +891,7 @@ impl Channel {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!("graphics pipeline: WireToSurface2 decode error: {e}");
+                self.shared.lock().unwrap().needs_refresh = true;
                 return Ok(());
             }
         };
@@ -818,6 +940,10 @@ impl Channel {
                 }
             }
             GfxPdu::CreateSurface(p) => {
+                if p.width == 0 || p.height == 0 || p.width > MAX_SURFACE_DIM || p.height > MAX_SURFACE_DIM {
+                    tracing::warn!("graphics pipeline: ignoring oversized CreateSurface {} ({}x{})", p.surface_id, p.width, p.height);
+                    return Ok(());
+                }
                 self.surfaces.insert(p.surface_id, (p.width, p.height));
                 if self.lossless {
                     self.shared.lock().unwrap().compositor.create_surface(p.surface_id, p.width, p.height);
@@ -896,11 +1022,17 @@ impl Channel {
             GfxPdu::WireToSurface1(p) => {
                 if let Err(e) = self.wire_to_surface(p) {
                     tracing::warn!("graphics pipeline: dropped an update: {e}");
+                    if self.lossless {
+                        self.shared.lock().unwrap().needs_refresh = true;
+                    }
                 }
             }
             GfxPdu::WireToSurface2(p) => {
                 if let Err(e) = self.wire_to_surface2(p) {
                     tracing::warn!("graphics pipeline: dropped a progressive update: {e}");
+                    if self.lossless {
+                        self.shared.lock().unwrap().needs_refresh = true;
+                    }
                 }
             }
             GfxPdu::SolidFill(p) => {
@@ -1102,5 +1234,284 @@ mod tests {
         assert_eq!((w, h), (64, 32));
         assert_eq!(px_at(fb, 64, 5, 5), [255, 0, 0, 255]);
         assert_eq!(px_at(fb, 64, 40, 5), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn lossless_compositor_hides_half_frame_until_end_frame() {
+        let mut c = LosslessCompositor::default();
+        c.reset(512, 256);
+        c.create_surface(1, 512, 256);
+        c.map_surface(1, 0, 0, None);
+        // Before the first EndFrame after ResetGraphics, frame_slice must be None.
+        assert!(c.frame_slice().is_none());
+
+        c.apply_fill(1, [255, 255, 255], &[(0, 0, 512, 256)]);
+        let _ = c.end_frame(1);
+
+        // Frame 2 is half-drawn (top half blue, bottom half not yet drawn):
+        // frame_slice() must still return complete Frame 1 (white), never half of Frame 2.
+        c.apply_fill(1, [0, 0, 200], &[(100, 0, 200, 128)]);
+        let (fb, _, w, _) = c.frame_slice().expect("published frame 1");
+        assert_eq!(px_at(fb, w, 150, 64), [255, 255, 255, 255]);
+
+        // Only after EndFrame(2) do Frame 2's pixels become visible.
+        c.apply_fill(1, [0, 0, 200], &[(100, 128, 200, 128)]);
+        let _ = c.end_frame(2);
+        let (fb2, _, w2, _) = c.frame_slice().expect("published frame 2");
+        assert_eq!(px_at(fb2, w2, 150, 64), [0, 0, 200, 255]);
+        assert_eq!(px_at(fb2, w2, 150, 192), [0, 0, 200, 255]);
+    }
+
+    #[test]
+    fn lossless_compositor_clearcodec_preserves_uncovered_pixels() {
+        let mut c = LosslessCompositor::default();
+        c.reset(16, 16);
+        c.create_surface(1, 16, 16);
+        c.map_surface(1, 0, 0, None);
+        c.apply_fill(1, [10, 20, 30], &[(0, 0, 16, 16)]);
+        let _ = c.end_frame(1);
+
+        // Simulate ClearCodec without a residual layer: only pixel (0,0) written (alpha=0xFF).
+        let mut bgra = vec![0u8; 4 * 4 * 4];
+        bgra[0] = 200; // B
+        bgra[1] = 100; // G
+        bgra[2] = 50;  // R
+        bgra[3] = 0xFF;
+        c.apply_bgra32_over(1, (4, 4, 4, 4), &bgra);
+        let _ = c.end_frame(2);
+
+        let (fb, _, w, _) = c.frame_slice().unwrap();
+        assert_eq!(px_at(fb, w, 4, 4), [50, 100, 200, 255]);
+        assert_eq!(px_at(fb, w, 5, 4), [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn lossless_compositor_caps_oversized_surface_and_scaled_dirty_math() {
+        let mut c = LosslessCompositor::default();
+        c.reset(128, 128);
+        c.create_surface(9, 16_000, 16_000);
+        assert!(!c.surfaces.contains_key(&9));
+        // Scaled-map dirty math must not overflow u32 even with huge target sizes.
+        c.create_surface(1, 64, 64);
+        c.map_surface(1, 0, 0, Some((u32::MAX / 2, u32::MAX / 2)));
+        c.apply_fill(1, [1, 2, 3], &[(0, 0, 64, 64)]);
+        let f = c.end_frame(1);
+        assert!(!f.dirty.is_empty());
+    }
+
+    #[test]
+    fn lossless_compositor_random_sequences_match_reference() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        use std::collections::BTreeMap;
+
+        for seed in 0..3u64 {
+            let mut rng = StdRng::seed_from_u64(seed + 42);
+            let mut c = LosslessCompositor::default();
+            let (mut ow, mut oh) = (160usize, 120usize);
+            let mut out = vec![[0u8; 3]; ow * oh];
+            let mut surfs: BTreeMap<u16, (usize, usize, Vec<[u8; 3]>, Option<(usize, usize)>)> = BTreeMap::new();
+            let mut cache: HashMap<u16, (usize, usize, Vec<[u8; 3]>)> = HashMap::new();
+
+            c.reset(ow as u32, oh as u32);
+            c.create_surface(1, ow as u16, oh as u16);
+            c.map_surface(1, 0, 0, None);
+            surfs.insert(1, (ow, oh, vec![[0, 0, 0]; ow * oh], Some((0, 0))));
+            let mut prev: Option<Vec<[u8; 3]>> = None;
+
+            for fid in 1..=300u32 {
+                let ops = rng.gen_range(1..6);
+                for _ in 0..ops {
+                    let ids: Vec<u16> = surfs.keys().copied().collect();
+                    let pick = |rng: &mut StdRng| (!ids.is_empty()).then(|| ids[rng.gen_range(0..ids.len())]);
+                    match rng.gen_range(0..100) {
+                        0..=5 => {
+                            let id = rng.gen_range(10..12u16);
+                            let (w, h) = (rng.gen_range(16..96usize), rng.gen_range(16..80usize));
+                            c.create_surface(id, w as u16, h as u16);
+                            surfs.insert(id, (w, h, vec![[0, 0, 0]; w * h], None));
+                        }
+                        6..=9 => {
+                            // Reset to 1 or 2 monitors
+                            let two = rng.gen_bool(0.5);
+                            let (w1, h1) = (rng.gen_range(48..140usize), rng.gen_range(48..120usize));
+                            let (w2, h2) = if two { (rng.gen_range(48..100usize), rng.gen_range(32..=h1)) } else { (0, 0) };
+                            ow = w1 + w2;
+                            oh = h1;
+                            out = vec![[0, 0, 0]; ow * oh];
+                            surfs.clear();
+                            c.reset(ow as u32, oh as u32);
+                            c.create_surface(1, w1 as u16, h1 as u16);
+                            c.map_surface(1, 0, 0, None);
+                            surfs.insert(1, (w1, h1, vec![[0, 0, 0]; w1 * h1], Some((0, 0))));
+                            if two {
+                                c.create_surface(2, w2 as u16, h2 as u16);
+                                c.map_surface(2, w1 as u32, 0, None);
+                                surfs.insert(2, (w2, h2, vec![[0, 0, 0]; w2 * h2], Some((w1, 0))));
+                            }
+                            prev = None;
+                        }
+                        10..=12 => {
+                            // Delete a monitor surface without recreating it (O3)
+                            if surfs.contains_key(&1) {
+                                c.delete_surface(1);
+                                surfs.remove(&1);
+                            }
+                        }
+                        13..=45 => {
+                            if let Some(id) = pick(&mut rng) {
+                                let (sw, sh) = { let s = &surfs[&id]; (s.0, s.1) };
+                                let (x, y) = (rng.gen_range(0..sw), rng.gen_range(0..sh));
+                                let (w, h) = (rng.gen_range(1..40usize), rng.gen_range(1..40usize));
+                                let k: u8 = rng.gen();
+                                let px: Vec<[u8; 3]> = (0..w * h).map(|i| [k, (i % 233) as u8, (i / w) as u8]).collect();
+                                let rgb: Vec<u8> = px.iter().flatten().copied().collect();
+                                c.apply_rgb24(id, (x as u16, y as u16, w as u16, h as u16), &rgb);
+                                let s = surfs.get_mut(&id).unwrap();
+                                for r in 0..h {
+                                    for col in 0..w {
+                                        if x + col < s.0 && y + r < s.1 {
+                                            s.2[(y + r) * s.0 + x + col] = px[r * w + col];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        46..=65 => {
+                            if let Some(id) = pick(&mut rng) {
+                                let (sw, sh) = { let s = &surfs[&id]; (s.0, s.1) };
+                                let (x, y) = (rng.gen_range(0..sw as u16), rng.gen_range(0..sh as u16));
+                                let (w, h) = (rng.gen_range(1..48u16), rng.gen_range(1..48u16));
+                                let col = [rng.gen(), rng.gen(), rng.gen()];
+                                c.apply_fill(id, col, &[(x, y, w, h)]);
+                                let s = surfs.get_mut(&id).unwrap();
+                                for r in 0..usize::from(h) {
+                                    for cc in 0..usize::from(w) {
+                                        let (px, py) = (usize::from(x) + cc, usize::from(y) + r);
+                                        if px < s.0 && py < s.1 {
+                                            s.2[py * s.0 + px] = col;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        66..=85 => {
+                            if let (Some(a), Some(b)) = (pick(&mut rng), pick(&mut rng)) {
+                                let to = if rng.gen_bool(0.7) { a } else { b };
+                                let (sw, sh) = { let s = &surfs[&a]; (s.0, s.1) };
+                                let (sx, sy) = (rng.gen_range(0..sw), rng.gen_range(0..sh));
+                                let (w, h) = (rng.gen_range(1..48usize), rng.gen_range(1..48usize));
+                                let (dw, dh) = { let s = &surfs[&to]; (s.0, s.1) };
+                                let dx = (sx as isize + rng.gen_range(-20..20)).clamp(0, dw as isize) as u16;
+                                let dy = (sy as isize + rng.gen_range(-20..20)).clamp(0, dh as isize) as u16;
+                                c.apply_copy(a, to, (sx as u16, sy as u16, w as u16, h as u16), &[(dx, dy)]);
+                                let cw = w.min(sw.saturating_sub(sx));
+                                let ch = h.min(sh.saturating_sub(sy));
+                                if cw > 0 && ch > 0 {
+                                    let mut tmp = Vec::with_capacity(cw * ch);
+                                    let s = &surfs[&a];
+                                    for r in 0..ch {
+                                        for cc in 0..cw {
+                                            tmp.push(s.2[(sy + r) * s.0 + sx + cc]);
+                                        }
+                                    }
+                                    let d = surfs.get_mut(&to).unwrap();
+                                    for r in 0..ch {
+                                        for cc in 0..cw {
+                                            let (px, py) = (usize::from(dx) + cc, usize::from(dy) + r);
+                                            if px < d.0 && py < d.1 {
+                                                d.2[py * d.0 + px] = tmp[r * cw + cc];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        86..=92 => {
+                            if let Some(id) = pick(&mut rng) {
+                                let slot = rng.gen_range(0..4u16);
+                                let (sw, sh) = { let s = &surfs[&id]; (s.0, s.1) };
+                                let (sx, sy) = (rng.gen_range(0..sw), rng.gen_range(0..sh));
+                                let (w, h) = (rng.gen_range(1..32usize), rng.gen_range(1..32usize));
+                                c.apply_to_cache(id, slot, (sx as u16, sy as u16, w as u16, h as u16));
+                                let cw = w.min(sw.saturating_sub(sx));
+                                let ch = h.min(sh.saturating_sub(sy));
+                                if cw > 0 && ch > 0 {
+                                    let mut tmp = Vec::with_capacity(cw * ch);
+                                    let s = &surfs[&id];
+                                    for r in 0..ch {
+                                        for cc in 0..cw {
+                                            tmp.push(s.2[(sy + r) * s.0 + sx + cc]);
+                                        }
+                                    }
+                                    cache.insert(slot, (cw, ch, tmp));
+                                }
+                            }
+                        }
+                        _ => {
+                            if let Some(id) = pick(&mut rng) {
+                                let slot = rng.gen_range(0..4u16);
+                                let (dw, dh) = { let s = &surfs[&id]; (s.0, s.1) };
+                                let (dx, dy) = (rng.gen_range(0..dw as u16), rng.gen_range(0..dh as u16));
+                                c.apply_from_cache(slot, id, &[(dx, dy)]);
+                                if let Some((cw, ch, tmp)) = cache.get(&slot).cloned() {
+                                    let d = surfs.get_mut(&id).unwrap();
+                                    for r in 0..ch {
+                                        for cc in 0..cw {
+                                            let (px, py) = (usize::from(dx) + cc, usize::from(dy) + r);
+                                            if px < d.0 && py < d.1 {
+                                                d.2[py * d.0 + px] = tmp[r * cw + cc];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Mid-frame check: published slice must still equal previous EndFrame!
+                    if let (Some(pv), Some((data, stride, _, _))) = (&prev, c.frame_slice()) {
+                        let sample_idx = ((fid as usize * 37) % (ow * oh)) * 4;
+                        let px_i = sample_idx / 4;
+                        let y = px_i / ow;
+                        let x = px_i % ow;
+                        let p = y * stride + x * 4;
+                        assert_eq!([data[p], data[p + 1], data[p + 2]], pv[px_i], "half-frame leaked mid-frame");
+                    }
+                }
+                let f = c.end_frame(fid);
+                for s in surfs.values() {
+                    let Some((ox, oy)) = s.3 else { continue };
+                    for y in 0..s.1 {
+                        for x in 0..s.0 {
+                            if ox + x < ow && oy + y < oh {
+                                out[(oy + y) * ow + ox + x] = s.2[y * s.0 + x];
+                            }
+                        }
+                    }
+                }
+                let (data, stride, w, h) = c.frame_slice().expect("published slice");
+                assert_eq!((usize::from(w), usize::from(h)), (ow, oh));
+                let mut cur = Vec::with_capacity(ow * oh);
+                for y in 0..oh {
+                    for x in 0..ow {
+                        let p = y * stride + x * 4;
+                        let got = [data[p], data[p + 1], data[p + 2]];
+                        assert_eq!(got, out[y * ow + x], "seed {seed} frame {fid} mismatch at ({x},{y})");
+                        if let Some(pv) = &prev {
+                            if pv[y * ow + x] != got && f.resized.is_none() {
+                                let covered = f.dirty.iter().any(|d| {
+                                    x >= usize::from(d.left)
+                                        && x <= usize::from(d.right)
+                                        && y >= usize::from(d.top)
+                                        && y <= usize::from(d.bottom)
+                                });
+                                assert!(covered, "seed {seed} frame {fid} changed ({x},{y}) outside dirty");
+                            }
+                        }
+                        cur.push(got);
+                    }
+                }
+                prev = Some(cur);
+            }
+        }
     }
 }

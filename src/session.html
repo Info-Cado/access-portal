@@ -604,6 +604,13 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   var VCODEC = "avc1.42E01E";
   var decoders = {}; // block index -> decoder state
   var vgroups = {};  // group_id -> { expected, items: [{b, d, frame}], timer }
+  var pendingVgroup = null, vgroupDrawScheduled = false;
+  function closeVgroupItems(items) {
+    if (!items) return;
+    for (var i = 0; i < items.length; i++) {
+      try { items[i].frame.close(); } catch (e) {}
+    }
+  }
   function vgroupWaitMs() {
     var base = rtt !== null ? Math.round(rtt * 2.5) : 250;
     return Math.max(150, Math.min(800, base));
@@ -613,9 +620,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (!g) return;
     if (g.timer) clearTimeout(g.timer);
     delete vgroups[gid];
-    for (var i = 0; i < g.items.length; i++) {
-      try { g.items[i].frame.close(); } catch (e) {}
-    }
+    closeVgroupItems(g.items);
   }
   function vgroupFlush(gid) {
     var g = vgroups[gid];
@@ -628,25 +633,35 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     }
     var items = g.items;
     if (!items.length) return;
+    // Keep at most one completed group pending behind `draw` (bounding open VideoFrames).
+    if (pendingVgroup) closeVgroupItems(pendingVgroup);
+    pendingVgroup = items;
+    if (vgroupDrawScheduled) return;
+    vgroupDrawScheduled = true;
     draw = draw.then(function () {
-      var minX = 1e9, minY = 1e9, maxX = 0, maxY = 0, drew = 0;
+      vgroupDrawScheduled = false;
+      var curItems = pendingVgroup;
+      pendingVgroup = null;
+      if (!curItems || !curItems.length) return;
+      var rects = [];
       var surf = tileSurface();
-      for (var i = 0; i < items.length; i++) {
-        var it = items[i], d = it.d, f = it.frame;
+      for (var i = 0; i < curItems.length; i++) {
+        var it = curItems[i], d = it.d, f = it.frame;
         if (!d.closed && decoders[it.b] === d) {
           try {
             surf.ctx.drawImage(f, d.x, d.y);
-            if (d.x < minX) minX = d.x;
-            if (d.y < minY) minY = d.y;
-            if (d.x + d.w > maxX) maxX = d.x + d.w;
-            if (d.y + d.h > maxY) maxY = d.y + d.h;
-            drew++;
+            rects.push(d);
           } catch (e) {}
         }
         try { f.close(); } catch (e) {}
       }
-      if (drew > 0 && tilePresented && !tileDamaged && maxX > minX && maxY > minY) {
-        ctx.drawImage(surf.canvas, minX, minY, maxX - minX, maxY - minY, minX, minY, maxX - minX, maxY - minY);
+      if (rects.length > 0 && tilePresented && !tileDamaged) {
+        // Present each block's own rectangle so non-video tiles between diagonal
+        // or L-shaped blocks are never exposed before their batch's PRESENT.
+        for (var j = 0; j < rects.length; j++) {
+          var r = rects[j];
+          ctx.drawImage(surf.canvas, r.x, r.y, r.w, r.h, r.x, r.y, r.w, r.h);
+        }
         gstats.frames++;
         painted();
         if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
@@ -660,12 +675,18 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} d.pendingFrame = null; }
       try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
       delete decoders[b];
+      if (pendingVgroup) { closeVgroupItems(pendingVgroup); pendingVgroup = null; }
       for (var k in vgroups) {
         // A stopping block will be repainted crisply by tiles; discard any
         // incomplete multi-block group instead of presenting a half-group tear.
         vgroupDiscard(+k);
       }
     }
+  }
+  function vfail(b, d) {
+    if (d && (d.closed || decoders[b] !== d)) return;
+    vstop(b);
+    send({ t: "vfail", b: +b });
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
@@ -714,10 +735,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
             });
           }
         },
-        error: function () { vstop(b); }      // decode failed; the next crisp tile repaints
+        error: function () { vfail(b, d); }
       });
       d.dec.configure({ codec: VCODEC, optimizeForLatency: true, hardwareAcceleration: "no-preference" });
-    } catch (e) { d.dec = null; }
+    } catch (e) { d.dec = null; send({ t: "vfail", b: +b }); }
     decoders[b] = d;
   }
   function videoPacket(buf, grouped) {
@@ -738,7 +759,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       if (d.started || f.key) {                // a decoder must start on a keyframe
         d.started = true;
         d.outMeta.push({ gid: f.gid, expected: f.gcount });
-        try { d.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: d.next * 33000, data: f.data })); } catch (e) { vstop(b); break; }
+        try { d.dec.decode(new EncodedVideoChunk({ type: f.key ? "key" : "delta", timestamp: d.next * 33000, data: f.data })); } catch (e) { vfail(b, d); break; }
       }
       d.next++;
     }
@@ -1034,6 +1055,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (m.t === "size") {
       for (var vb in decoders) vstop(vb);
       for (var vg in vgroups) vgroupDiscard(+vg);
+      if (pendingVgroup) { closeVgroupItems(pendingVgroup); pendingVgroup = null; }
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
         sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
@@ -1255,6 +1277,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     clearTileCache();
     cursorCache = {};
     Object.keys(decoders).forEach(function (b) { vstop(+b); });
+    for (var vg in vgroups) vgroupDiscard(+vg);
+    if (pendingVgroup) { closeVgroupItems(pendingVgroup); pendingVgroup = null; }
     setTimeout(function () { if (!closed) startLink(); }, wait);
   }
 

@@ -344,6 +344,9 @@ enum ClientMsg {
     /// the browser has drawn graphics-pipeline frame `id`
     #[serde(rename = "fa")]
     FrameAck { id: u32 },
+    /// a motion-hybrid video block decoder failed at runtime; stop it and repaint crisp tiles
+    #[serde(rename = "vfail")]
+    VFail { b: u8 },
     /// the user chose "Sign out of Windows" (closes their apps)
     #[serde(rename = "signout")]
     SignOut,
@@ -1358,6 +1361,7 @@ async fn session(
     let gfx_ack_suspend = gfx_ack_mode.eq_ignore_ascii_case("suspend");
     let gfx_ack_immediate = gfx_ack_mode.eq_ignore_ascii_case("immediate");
     let mut unacked_gfx_ids: std::collections::VecDeque<(u32, std::time::Instant)> = Default::default();
+    let mut last_gfx_refresh: Option<std::time::Instant> = None;
     let mut gfx_frames_drawn: u32 = 0;
     let (mut gfx_wire_ms, mut gfx_decode_us, mut gfx_ack_wait_ms, mut gfx_ack_n) = (0.0f64, 0u64, 0.0f64, 0u32);
     // Diagnostics: when each frame's end reached the browser, and per-second counts.
@@ -1459,10 +1463,42 @@ async fn session(
         }};
     }
 
+    // Unconditionally flush all pending lossless EGFX acknowledgements (used before
+    // resize / reactivation clears local state so Windows' queue depth never stalls).
+    macro_rules! force_flush_lossless_gfx_acks {
+        () => {{
+            if gfx_lossless && !unacked_gfx_ids.is_empty() {
+                let channel_id = gfx.as_ref().and_then(|g| g.lock().unwrap().channel_id);
+                if let Some(channel_id) = channel_id {
+                    let mut msgs = Vec::with_capacity(unacked_gfx_ids.len());
+                    while let Some((fid, end_at)) = unacked_gfx_ids.pop_front() {
+                        gfx_frames_drawn = gfx_frames_drawn.wrapping_add(1);
+                        gfx_ack_wait_ms += end_at.elapsed().as_secs_f64() * 1000.0;
+                        gfx_ack_n += 1;
+                        if gfx_ack_suspend {
+                            msgs.push(crate::gfx::frame_ack_suspend(fid, gfx_frames_drawn));
+                        } else {
+                            msgs.push(crate::gfx::frame_ack(fid, gfx_frames_drawn));
+                        }
+                    }
+                    if !msgs.is_empty() {
+                        let encoded = ironrdp_dvc::encode_dvc_messages(
+                            channel_id,
+                            msgs,
+                            ironrdp_svc::ChannelFlags::empty(),
+                        )
+                        .map_err(|e| anyhow!("graphics acknowledgement: {e}"))?;
+                        let frame = svc_frame(&stage, SvcProcessorMessages::<DrdynvcClient>::new(encoded))?;
+                        framed.write_all(&frame).await.context("writing to the host")?;
+                    }
+                }
+            }
+        }};
+    }
+
     // Flow control for lossless EGFX -> Tiles: acknowledge completed Windows
-    // frames whenever the browser/link has headroom (or has nothing left to
-    // draw), and hold acknowledgements while saturated so Windows throttles
-    // cleanly instead of burning host and portal CPU on unsent frames.
+    // frames only once their dirty tiles have been sent/consumed and the link has
+    // headroom, holding acknowledgements while saturated so Windows throttles cleanly.
     macro_rules! flush_lossless_gfx_acks {
         () => {{
             if gfx_lossless && !unacked_gfx_ids.is_empty() {
@@ -1472,32 +1508,9 @@ async fn session(
                 let ready = gfx_ack_suspend
                     || gfx_ack_immediate
                     || (in_flight.is_empty() && !dirty && !frozen)
-                    || (!frozen && in_flight.len() < ack_limit);
+                    || (!frozen && !dirty && in_flight.len() < ack_limit);
                 if ready {
-                    let channel_id = gfx.as_ref().and_then(|g| g.lock().unwrap().channel_id);
-                    if let Some(channel_id) = channel_id {
-                        let mut msgs = Vec::with_capacity(unacked_gfx_ids.len());
-                        while let Some((fid, end_at)) = unacked_gfx_ids.pop_front() {
-                            gfx_frames_drawn = gfx_frames_drawn.wrapping_add(1);
-                            gfx_ack_wait_ms += end_at.elapsed().as_secs_f64() * 1000.0;
-                            gfx_ack_n += 1;
-                            if gfx_ack_suspend {
-                                msgs.push(crate::gfx::frame_ack_suspend(fid, gfx_frames_drawn));
-                            } else {
-                                msgs.push(crate::gfx::frame_ack(fid, gfx_frames_drawn));
-                            }
-                        }
-                        if !msgs.is_empty() {
-                            let encoded = ironrdp_dvc::encode_dvc_messages(
-                                channel_id,
-                                msgs,
-                                ironrdp_svc::ChannelFlags::empty(),
-                            )
-                            .map_err(|e| anyhow!("graphics acknowledgement: {e}"))?;
-                            let frame = svc_frame(&stage, SvcProcessorMessages::<DrdynvcClient>::new(encoded))?;
-                            framed.write_all(&frame).await.context("writing to the host")?;
-                        }
-                    }
+                    force_flush_lossless_gfx_acks!();
                 }
             }
         }};
@@ -1510,59 +1523,66 @@ async fn session(
             let (vid_events, tile_batch, pack_ms) = {
                 // Borrow the authoritative framebuffer synchronously (never across
                 // `.await`) from the lossless EGFX compositor when active, or from
-                // the legacy `DecodedImage` otherwise.
+                // the legacy `DecodedImage` otherwise. In lossless mode, NEVER fall
+                // back to the legacy `image.data()` (e.g. between ResetGraphics and
+                // the first EndFrame).
                 let gfx_guard = if gfx_lossless {
                     gfx.as_ref().map(|g| g.lock().unwrap())
                 } else {
                     None
                 };
-                let (fb_data, fb_stride, fb_bpp) = match gfx_guard.as_ref().and_then(|g| g.compositor.frame_slice()) {
-                    Some((data, stride, _, _)) => (data, stride, 4usize),
-                    None => (image.data(), image.stride(), image.bytes_per_pixel()),
-                };
-                let vid_events = match video.as_mut() {
-                    Some(vid) => vid.step(fb_data, fb_stride, fb_bpp, link.rate),
-                    None => Vec::new(),
-                };
-                for event in &vid_events {
-                    if let VideoEvent::Stop { rect, .. } = event {
-                        // The browser's video pixels linger there; redraw it crisply.
-                        if let Some(t) = tiles.as_mut() {
-                            t.invalidate(rect);
-                        }
-                    }
-                }
-                let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
-                let pack_t0 = std::time::Instant::now();
-                let tile_batch = if can_send || !vid_events.is_empty() && sendable!() {
-                    let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
-                    tiles.as_mut().and_then(|t| {
-                        t.next_batch(
-                            fb_data,
-                            fb_stride,
-                            fb_bpp,
-                            sent_seq.wrapping_add(1),
-                            budget,
-                            refine,
-                            &skip,
-                        )
-                    })
+                let fb_opt = if gfx_lossless {
+                    gfx_guard.as_ref().and_then(|g| g.compositor.frame_slice()).map(|(data, stride, _, _)| (data, stride, 4usize))
                 } else {
-                    None
+                    Some((image.data(), image.stride(), image.bytes_per_pixel()))
                 };
-                let pack_ms = pack_t0.elapsed().as_secs_f32() * 1000.0;
-                if tile_batch.is_some() && video_ok {
-                    if let Some(t) = tiles.as_mut() {
-                        let lossy_rects = t.take_lossy_rects();
-                        if !lossy_rects.is_empty() {
-                            let v = video.get_or_insert_with(|| Video::new(fb_w, fb_h, true));
-                            for (r, bytes) in lossy_rects {
-                                v.mark_lossy(&r, bytes);
+                if let Some((fb_data, fb_stride, fb_bpp)) = fb_opt {
+                    let vid_events = match video.as_mut() {
+                        Some(vid) => vid.step(fb_data, fb_stride, fb_bpp, link.rate),
+                        None => Vec::new(),
+                    };
+                    for event in &vid_events {
+                        if let VideoEvent::Stop { rect, .. } = event {
+                            // The browser's video pixels linger there; redraw it crisply.
+                            if let Some(t) = tiles.as_mut() {
+                                t.invalidate(rect);
                             }
                         }
                     }
+                    let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
+                    let pack_t0 = std::time::Instant::now();
+                    let tile_batch = if can_send || !vid_events.is_empty() && sendable!() {
+                        let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
+                        tiles.as_mut().and_then(|t| {
+                            t.next_batch(
+                                fb_data,
+                                fb_stride,
+                                fb_bpp,
+                                sent_seq.wrapping_add(1),
+                                budget,
+                                refine,
+                                &skip,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    let pack_ms = pack_t0.elapsed().as_secs_f32() * 1000.0;
+                    if tile_batch.is_some() && video_ok {
+                        if let Some(t) = tiles.as_mut() {
+                            let lossy_rects = t.take_lossy_rects();
+                            if !lossy_rects.is_empty() {
+                                let v = video.get_or_insert_with(|| Video::new(fb_w, fb_h, true));
+                                for (r, bytes) in lossy_rects {
+                                    v.mark_lossy(&r, bytes);
+                                }
+                            }
+                        }
+                    }
+                    (vid_events, tile_batch, pack_ms)
+                } else {
+                    (Vec::new(), None, 0.0)
                 }
-                (vid_events, tile_batch, pack_ms)
             };
             for event in vid_events {
                 match event {
@@ -1888,6 +1908,18 @@ async fn session(
                             .map_err(|e| anyhow!("graphics acknowledgement: {e}"))?;
                             let frame = svc_frame(&stage, SvcProcessorMessages::<DrdynvcClient>::new(messages))?;
                             framed.write_all(&frame).await.context("writing to the host")?;
+                        }
+                        continue;
+                    }
+                    Some(ClientMsg::VFail { b }) => {
+                        if let Some(rect) = video.as_mut().and_then(|v| v.stop_block(b)) {
+                            tracing::warn!("browser video decoder failed on block {b}; repainting crisp tiles");
+                            if let Some(t) = tiles.as_mut() {
+                                t.invalidate(&rect);
+                            }
+                            if sendable!() {
+                                flush_due = true;
+                            }
                         }
                         continue;
                     }
@@ -2442,7 +2474,10 @@ async fn session(
                                 strip_last_top = 0;
                                 (sent_seq, acked_seq) = (0, 0);
                                 // Numbering starts over: batches still on their way are forgotten.
+                                // Acknowledge any pending lossless EGFX frames before clearing so
+                                // Windows' queue depth never stalls across reactivation.
                                 in_flight.clear();
+                                force_flush_lossless_gfx_acks!();
                                 unacked_gfx_ids.clear();
                                 break;
                             }
@@ -2500,12 +2535,29 @@ async fn session(
         // pass Windows' H.264 ops straight through to the browser.
         if let Some(shared) = &gfx {
             if gfx_lossless {
-                let (frames, frame_dims) = {
+                let (frames, frame_dims, needs_refresh) = {
                     let mut sh = shared.lock().unwrap();
                     let frames = std::mem::take(&mut sh.frames);
                     let dims = sh.compositor.frame_slice().map(|(d, _, w, h)| (w, h, d.len()));
-                    (frames, dims)
+                    let needs_refresh = std::mem::take(&mut sh.needs_refresh);
+                    (frames, dims, needs_refresh)
                 };
+                if needs_refresh
+                    && fb_w > 0
+                    && fb_h > 0
+                    && last_gfx_refresh.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+                {
+                    last_gfx_refresh = Some(std::time::Instant::now());
+                    match stage.request_full_redraw(fb_w, fb_h, true, true) {
+                        Ok(pkts) => {
+                            for pkt in pkts {
+                                framed.write_all(&pkt).await.context("writing redraw request to host")?;
+                            }
+                            tracing::warn!("graphics lossless: requested host redraw after decode error");
+                        }
+                        Err(e) => tracing::warn!("graphics lossless: redraw request failed: {e:#}"),
+                    }
+                }
                 if !frames.is_empty() {
                     let now = std::time::Instant::now();
                     for frame in frames {
@@ -2520,6 +2572,7 @@ async fn session(
                                 video = None;
                                 (sent_seq, acked_seq) = (0, 0);
                                 in_flight.clear();
+                                force_flush_lossless_gfx_acks!();
                                 unacked_gfx_ids.clear();
                                 send_json(io, json!({"t": "size", "w": w, "h": h})).await?;
                             }
@@ -2839,6 +2892,7 @@ fn input_events(db: &mut Database, msg: ClientMsg, width: u16, height: u16) -> V
         | ClientMsg::Clip { .. }
         | ClientMsg::Ack { .. }
         | ClientMsg::FrameAck { .. }
+        | ClientMsg::VFail { .. }
         | ClientMsg::SignOut
         | ClientMsg::Sound { .. }
         | ClientMsg::Ping { .. }
