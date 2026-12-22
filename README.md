@@ -259,18 +259,43 @@ after an update) use to come back with them, without asking
   Pro (the official v1.6.2 release, checked against its known checksum, with
   Microsoft Defender exclusions for its folder and for the folder it is
   downloaded to, `C:\ProgramData\AccessPortal\rdpwrap-setup`) and its settings for this
-  Windows build, fetched from the portal's update service first and then from
-  community sources; after a Windows update breaks it, the same button fixes it;
+  Windows build. They come from the portal's update service first, then from
+  public sources on GitHub. From a downloaded file only the part for this exact
+  Windows build is used, and only if every line of it is a known setting. A
+  repair counts only once Remote Desktop answers on its port (that a person can
+  sign in is not tested); if it doesn't, everything is put back as it was;
 - the "Portal RDP Users" group and its permission to sign in over Remote Desktop;
 - Windows' PDF printer driver;
 - the Remote Desktop settings the portal is tuned for.
 
 Fixing RDP Wrapper restarts Remote Desktop (connected users drop for a moment;
 it asks first). A banner in the app points here while anything is missing.
+
+**What happens without a click:** a Windows update can leave RDP Wrapper without
+settings for the new build, and then Remote Desktop listens to nobody. The portal
+looks for that 1, 11 and 71 minutes after it starts. If so, and only while nobody
+is connected over Remote Desktop, it repairs the settings file: first with what is
+already on the computer, then with the file on the portal's update service. That
+restarts Remote Desktop. It never uses the public sources, never downloads or
+installs RDP Wrapper, never touches the antivirus or the firewall, and does
+nothing when Remote Desktop is turned off (here, by a group policy, or by
+disabling or stopping its service). If a repair was cut off half way, a power cut
+say, it is undone first: that puts back everything that repair had changed. If an
+antivirus removes RDP Wrapper's file during that, Windows' own Remote Desktop is
+used until **Repair** works: for one person at a time, and for nobody on Windows
+Home. What
+it did, or why it could not, is under Activity. Until then the banner and the
+list say what is wrong, and **Fix** does it at once, with the public sources too
+(when the portal's own have nothing for the build, Activity says so).
+
+One repair runs at a time. After 15 minutes it is stopped and undone. Services
+that stop with Remote Desktop, such as the one for a session's printers and
+drives, are started again. The settings a repair replaced stay beside the new
+ones (`rdpwrap.ini.bak-<date>`, the last three).
 Every check and fix result also goes to `portal.log`. **Repair** on the RDP
 Wrapper row reinstalls it from scratch even when it looks fine (antivirus
-exclusions first, its settings for this build kept), for when an antivirus
-removed part of it.
+exclusions first, its settings for this build kept, everything put back if it
+fails), for when an antivirus removed part of it.
 
 **Problem reports:** **Send report** on the same card (after a confirmation)
 sends the checks, Windows version, Remote Desktop and antivirus details, the
@@ -286,10 +311,33 @@ installs only accept updates signed with it) and publishes to the update
 service. Installed copies check every 2 minutes and install a new version
 straight away, whoever is connected, then restart into it; this can't be turned
 off (`"Access Portal.exe" --update` installs at once).
+A release leaves the RDP Wrapper settings on the update service alone. To add a
+new Windows build to them, run `.\scripts\rdp-settings.ps1 -From <settings file>
+-TokenFile <Cloudflare token>` with a file that was seen to work. It checks every
+new build line by line and only adds: a build that is already live is never
+changed or removed. It compares the live file it downloaded with the size and
+checksum the service reports, reads it again just before the upload and once after
+it, and stops if anything differs. With `-Live <copy>` in place of the token it
+only shows what it would add.
 Commit and push the version first: the script then also makes a public GitHub
 Release (`v<version>`, with the installer) on
 [Releases](https://github.com/Info-Cado/access-portal/releases). `-SkipGitHub`
 leaves GitHub alone.
+
+**The launcher** a restricted account starts through is in
+`C:\Program Files\AccessPortal\Shell`. Only administrators can change it. If a
+user sees "Your program can't be opened right now", check the antivirus and
+allow that folder. Its files are installed again by the portal.
+
+**Going back to a version from before the native launcher** (`wscript.exe` +
+`app-shell.vbs`): first switch every account that needs a desktop to **Full
+desktop** while the new version is still installed. After installing the older
+version, save each restricted user's apps again and have them sign out and in,
+and only then use **Sign out of Windows** on them: the older app does not
+recognise sessions started by `access-portal-shell.exe` and would sign them out
+without closing the program safely. An account given **Full desktop** in the
+older version gets its desktop at its next sign-in. An account restricted there
+without a program still gets only a message and a sign-out.
 
 ## Where things live
 
@@ -352,6 +400,90 @@ bottom of the left menu:
     one back and restarts the app (what was there is saved first). Users'
     files aren't included;
   - *Updates* — the version and **Check now** (updates always install by themselves).
+
+### Miracle's backup folder
+
+Miracle writes backups to `MIR90BACKUP` (version 9.x) on a drive root, from
+every company folder. It runs as the user's own Windows account, so what the
+program may do there, the person may too. The portal therefore lets an account
+with a Miracle app write backups but not open the finished ones
+(`src/miracle_backup.rs`):
+
+| The account can | The account cannot |
+|---|---|
+| see backup names, dates and sizes (also in Miracle's Restore window) | open, read or copy a finished backup |
+| add a backup and make day folders | delete or rename a backup it did not make |
+| write over a backup | change who may use the folder |
+| delete, rename or move away a file it made | |
+
+**What this does not cover**
+
+- It protects finished backups against ordinary file access by the account. It
+  does not protect against special software running as that account while a
+  backup is being written.
+- Windows cannot tell whose company a backup file is, so **a user can write over
+  another user's backup**.
+- People who use the computer directly can still **open** backups if they could
+  before.
+
+**Who keeps and who loses access**
+
+- Administrators keep everything. **To restore**, an administrator opens Miracle
+  on the computer and restores as usual; "Run as administrator" is not needed.
+- **Unrestricted accounts** without a Miracle app keep what the folder gave
+  everyone. That means an account of this computer that the portal has recorded
+  as Full desktop, or has never restricted. A new account gets it within 5
+  minutes. The portal keeps this record by account in the registry
+  (`HKLM\SOFTWARE\AccessPortal\Accounts`, administrators only). It fills the
+  record once, at start; the check itself never opens an account's settings file.
+  A restriction set by hand, outside the portal, is seen only while that
+  account is signed in.
+- An account with a Miracle app follows the table above everywhere, also when
+  used directly, and even if it could open backups before.
+- These lose access: restricted accounts without a Miracle app; work or Microsoft
+  accounts that have never signed in here; service accounts without a profile;
+  people who reach the folder over a network share; and an account whose
+  restriction could not be told.
+
+**How it behaves**
+
+- The folder is found from the Miracle program's version and drive. The app
+  form asks for a **Backup folder** only when it cannot be found. It must be on
+  this computer's own disk (not a USB stick or memory card, FAT32, exFAT or
+  network).
+- It is set up when a user gets the app. When no account needs it any more, the
+  earlier permissions are put back, also those of files and day folders inside
+  that had to be changed. Changes made to them by hand in between are lost.
+  Removing Access Portal does not do this: remove the Miracle apps first.
+- The folder is left alone, with an error, if a Miracle account would still get
+  in through a group. Links to other folders inside it are not followed. The
+  portal reads and closes files inside even when their permissions shut out
+  Windows itself; anything it still cannot check is named in a warning to the
+  administrator.
+- A file with a second name (a hard link) has one set of permissions under all
+  its names.
+  - A **backup made in the folder** and linked outside stays closed. If someone
+    with the right resets permissions at the other name, it can be opened for up
+    to 5 minutes.
+  - **Any other file with a name outside** (someone else's file linked in, or a
+    backup that got a second name before the portal had seen it) keeps every
+    permission it has, so people without a Miracle app lose nothing. Accounts
+    with a Miracle app are refused reading it and changing who may; they can
+    still write over it. So another person's file that is linked in cannot be
+    read by Miracle accounts until one of its names is gone. If only the name in
+    the folder goes and its old permissions would let such an account read it,
+    the refusal stays until the folder is given back. The administrator
+    sees a warning. While it is linked in, it does not follow later changes of
+    its own parent folder.
+  - A link made in the instant between the portal's look and Windows passing the
+    folder's permissions down (at a start or an admin change) is not held back.
+- The check every 5 minutes reads every file: about 8 seconds for 20,000.
+- Before a backup, Miracle makes a test file (`a_a_a_a_a_a_a_a_a_a.txt`) and
+  deletes it. The portal removes one that was left behind, which would otherwise
+  stop other users' backups.
+- `MIR90BACKUP_V` next to it is Miracle's own second copy. Miracle's account
+  `VaultPotectionUser` is the only one allowed to open it, so the portal does
+  not touch it.
 
 Each user also has a **Full desktop** switch (`src/host.rs`). It changes the
 user's Windows account on this machine: off, Run, the command prompt,
@@ -647,6 +779,7 @@ get around per-user Windows licensing.
 | `src/web.rs` | router, auth extractors, pages, handlers, file transfer endpoints |
 | `src/api.rs` | admin API, called in-process by the app |
 | `src/host.rs` | Windows accounts: create/delete, Full desktop switch, sign-out; Windows sessions (list, sign out, view); host tuning |
+| `src/miracle_backup.rs` | who may use Miracle's backup folder |
 | `src/presence.rs` | who is connected now; disconnecting a session or messaging it from the app |
 | `src/print.rs` | the "Portal printer": print jobs saved as PDFs in the user's folder |
 | `src/sound.rs` | the session's sound, passed to the browser |
@@ -658,6 +791,7 @@ get around per-user Windows licensing.
 | `src/backup.rs` | daily backups and restoring one |
 | `src/devices.rs` | the user's microphone and camera (MS-RDPEAI, MS-RDPECAM) |
 | `src/host_setup.ps1` | checks and sets up a computer for the portal |
+| `src/host_setup.test.ps1` | tests its RDP Wrapper repair (run by `cargo test` on Windows) |
 | `scripts/release.ps1` | builds, signs and publishes an update |
 | `provision/` | the sign-up service (Cloudflare Worker) and its deploy script |
 | `admin-app/` | the Access Portal app (Tauri): `src-tauri/` starts the portal, tray icon; `src/` the window's page (React + shadcn/ui) |

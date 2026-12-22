@@ -76,6 +76,8 @@ export type PortalApp = {
   work_dir: string | null
   /** "miracle" for Miracle (opened on its company folder, closed safely); null for any other program. */
   profile: string | null
+  /** Miracle's backup folder, when it was picked by hand. */
+  backup_dir: string | null
 }
 
 export type PortalState = {
