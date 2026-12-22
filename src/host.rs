@@ -592,7 +592,9 @@ mod imp {
         // Never signed in, so nothing has been set: Windows would give a full desktop.
         let signed_in_before = win::has_profile(sid);
         if !signed_in_before && action != "app" {
-            record(sid, "full")?;
+            if super::may_record(recorded(sid)?.as_deref(), "full", action) {
+                record(sid, "full")?;
+            }
             return Ok("full".into());
         }
         // The account's settings: already open if it is signed in, else its file.
@@ -613,7 +615,9 @@ mod imp {
 
         let mode = if says_restricted(root)? { "app" } else { "full" };
         drop(hive);
-        record(sid, mode)?;
+        if super::may_record(recorded(sid)?.as_deref(), mode, action) {
+            record(sid, mode)?;
+        }
         Ok(mode.into())
     }
 
@@ -1223,6 +1227,28 @@ fn shell_dir() -> std::path::PathBuf {
         .join("Shell")
 }
 
+/// Whether what was just seen may be written down. A restriction on record is
+/// only lifted by an administrator giving the full desktop: an account that
+/// merely reads as full may have removed its own mark.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn may_record(recorded: Option<&str>, seen: &str, action: &str) -> bool {
+    !(seen == "full" && action != "full" && recorded == Some("app"))
+}
+
+/// Runs `one` for every account, also after one failed. True when none did, so
+/// the record is complete.
+#[cfg_attr(not(windows), allow(dead_code))]
+async fn every_account<F: std::future::Future<Output = Result<()>>>(names: Vec<String>, mut one: impl FnMut(String) -> F) -> bool {
+    let mut all = true;
+    for name in names {
+        if let Err(e) = one(name.clone()).await {
+            all = false;
+            tracing::warn!("noting whether {name} is restricted: {e:#}");
+        }
+    }
+    all
+}
+
 /// Whether an account is to be treated as restricted to one program, from the
 /// portal's record of it and, when it is signed in, its own setting. Until
 /// the record is complete, an account it lacks cannot be told, so it counts.
@@ -1254,12 +1280,15 @@ pub async fn fill_account_record() {
             Ok(names) => names,
             Err(e) => return tracing::warn!("noting which accounts are restricted: {e:#}"),
         };
-        for name in names {
+        let complete = every_account(names, |name| async move {
             let _one_at_a_time = lock_account(&name).await;
-            let who = name.clone();
-            if let Err(e) = blocking(move || imp::fill(&who)).await.and_then(|r| r) {
-                tracing::warn!("noting whether {name} is restricted: {e:#}");
-            }
+            blocking(move || imp::fill(&name)).await.and_then(|r| r)
+        })
+        .await;
+        // Not complete: an account without a record goes on counting as
+        // restricted, and the next start tries those again.
+        if !complete {
+            return;
         }
         if let Err(e) = imp::set_filled() {
             tracing::warn!("noting which accounts are restricted: {e:#}");
@@ -2617,7 +2646,33 @@ mod tests {
 
 #[cfg(test)]
 mod record_tests {
-    use super::shut_out;
+    use super::{every_account, may_record, shut_out};
+
+    #[test]
+    fn only_an_administrator_lifts_a_restriction() {
+        assert!(!may_record(Some("app"), "full", "read"));
+        assert!(may_record(Some("app"), "full", "full"));
+        assert!(may_record(Some("unknown"), "full", "read"));
+        assert!(may_record(Some("full"), "app", "read"));
+        assert!(may_record(None, "full", "read"));
+    }
+
+    #[tokio::test]
+    async fn the_record_is_complete_only_when_no_account_failed() {
+        let names = || vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let mut seen = Vec::new();
+        let complete = every_account(names(), |name| {
+            seen.push(name.clone());
+            async move {
+                anyhow::ensure!(name != "b", "no such luck");
+                Ok(())
+            }
+        })
+        .await;
+        assert!(!complete);
+        assert_eq!(seen, names(), "the others are still handled");
+        assert!(every_account(names(), |_| async { Ok(()) }).await);
+    }
 
     #[test]
     fn who_counts_as_restricted() {

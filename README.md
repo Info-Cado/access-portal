@@ -421,19 +421,23 @@ with a Miracle app write backups but not open the finished ones
   that had to be changed. Changes made to them by hand in between are lost.
   Removing Access Portal does not do this: remove the Miracle apps first.
 - The folder is left alone, with an error, if a Miracle account would still get
-  in through a group. Links to other folders inside it are not followed. A file
-  inside that the portal is shut out of is passed over and named in the log.
+  in through a group. Links to other folders inside it are not followed. The
+  portal reads and closes files inside even when their permissions shut out
+  Windows itself; anything it still cannot check is named in a warning to the
+  administrator.
 - A file with a second name (a hard link) has one set of permissions under all
   its names.
   - A **backup made in the folder** and linked outside stays closed. If someone
     with the right resets permissions at the other name, it can be opened for up
     to 5 minutes.
-  - **Any other file linked in** belongs to someone else. The portal keeps the
-    permissions it has, so the folder's never reach it, and shows the
-    administrator a warning. Such a file stays as readable as it was. This also
-    holds for backups that already had a second name when the folder was first
-    closed. While it is linked in, it does not follow later changes of its own
-    parent folder.
+  - **Any other file with a name outside** (someone else's file linked in, or a
+    backup that got a second name before the portal had seen it) keeps every
+    permission it has, so people without a Miracle app lose nothing. Accounts
+    with a Miracle app are refused reading it and changing who may; they can
+    still write over it. So another person's file that is linked in cannot be
+    read by Miracle accounts until one of its names is gone. The administrator
+    sees a warning. While it is linked in, it does not follow later changes of
+    its own parent folder.
   - A link made in the instant between the portal's look and Windows passing the
     folder's permissions down (at a start or an admin change) is not held back.
 - The check every 5 minutes reads every file: about 8 seconds for 20,000.
