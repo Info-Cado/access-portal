@@ -313,12 +313,16 @@ the account is saved):
 - if the user took Windows' rights off their own profile (Windows would then
   sign them in with an empty temporary profile and a full desktop), the
   connection is refused and **Activity** says so. To put the rights back, open
-  the user in the portal and switch **Full desktop** on and then off again.
+  the user in the portal and switch **Full desktop** on and then off again;
+- if the user took Windows' or their own rights off their settings (the top key
+  of their registry), the connection is refused. Give the person a new Windows
+  account.
 
 A connection is refused only when such a way out is there and cannot be taken
 away. Anything that merely cannot be looked at is noted once in **Activity**,
 and the connection goes on: should Windows then make a session without the
-restriction, the portal signs that new session out. A session that was already
+restriction within a minute of connecting, the portal signs that new session
+out. A settings file that takes longer to load is not checked. A session that was already
 open is never signed out or refused. All of this happens for sign-ins through
 the portal only: **a direct Remote Desktop sign-in with the account's password
 is not covered**, so do not give that password to the user.
