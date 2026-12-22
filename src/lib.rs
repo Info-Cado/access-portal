@@ -143,7 +143,8 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         .context("updating the database")?;
 
     // Restricted accounts of an earlier version move to the current launcher.
-    tokio::spawn(host::update_launcher());
+    let accounts = db::list_users(&pool).await?.into_iter().map(|u| u.win_username).collect();
+    tokio::spawn(host::update_launcher(accounts));
 
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);
@@ -269,6 +270,15 @@ async fn sign_out_disconnected(state: &AppState) {
                     "this computer",
                 )
                 .await;
+            }
+            continue;
+        }
+        let who = s.user.clone();
+        if tokio::task::spawn_blocking(move || host::has_program_blocking(&who)).await.unwrap_or(true) {
+            // A program account without its launcher: the program may still be
+            // open, so it is left for an administrator to decide.
+            if ASKED_TO_CLOSE.lock().unwrap().insert(s.id) {
+                tracing::warn!("{} is disconnected with no launcher running; not signing it out", s.user);
             }
             continue;
         }

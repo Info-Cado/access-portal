@@ -124,12 +124,19 @@ impl CloseRequest {
     /// Whether there is a request that was not answered yet.
     fn is_new(&mut self) -> bool {
         let Ok(at) = std::fs::metadata(&self.path).and_then(|m| m.modified()) else { return false };
-        if at < self.since || self.seen == Some(at) {
+        if at < self.since || self.seen.is_some_and(|seen| same_request(seen, at)) {
             return false;
         }
         self.seen = Some(at);
         true
     }
+}
+
+/// Writing the file can change its time twice (created, then written), so
+/// times less than a second apart are one request.
+fn same_request(a: SystemTime, b: SystemTime) -> bool {
+    let apart = a.duration_since(b).or_else(|_| b.duration_since(a)).unwrap_or_default();
+    apart < Duration::from_secs(1)
 }
 
 /// Tell the user why there is only a black screen, then sign out once they have
@@ -165,15 +172,17 @@ fn run_closer(closer: &Path, process: u32, profile: &str) {
 }
 
 fn main() {
-    let Some(program) = setting("Program").filter(|p| !p.is_empty()) else {
-        let _ = Command::new(windows_dir().join("explorer.exe")).spawn();
-        return;
-    };
+    let program = setting("Program").filter(|p| !p.is_empty());
     let args = setting("Args").unwrap_or_default();
     let work = setting("WorkDir").unwrap_or_default();
     let profile = setting("Profile").filter(|p| !p.is_empty()).unwrap_or_else(|| "generic".into());
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let mut request = CloseRequest::new(&here);
+    // The portal makes the launcher the shell only together with a program, so
+    // without one something is wrong: never open a desktop instead.
+    let Some(program) = program else {
+        return cannot_start("No program is set up for this account.", request);
+    };
 
     let mut command = Command::new(&program);
     if !args.is_empty() {
@@ -205,4 +214,19 @@ fn main() {
     }
     note("program closed: signing out");
     sign_out();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_request_times_within_a_second_are_one() {
+        let at = SystemTime::now();
+        for apart in [0, 1, 999] {
+            assert!(same_request(at, at + Duration::from_millis(apart)));
+            assert!(same_request(at + Duration::from_millis(apart), at));
+        }
+        assert!(!same_request(at, at + Duration::from_secs(1)));
+    }
 }
