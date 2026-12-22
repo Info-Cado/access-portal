@@ -1134,7 +1134,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   window.addEventListener("popstate", function (e) {
     if (e.state && e.state.portal === "ui") return;   // the phone menu's own steps
-    spare = false;
+    spare = !!(e.state && e.state.portal === "spare");   // still there after the phone menu's step
     if (performance.now() - sideAt < 1500) armSpare();
   });
   ["mousedown", "mouseup", "auxclick"].forEach(function (type) {
