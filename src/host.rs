@@ -110,6 +110,22 @@ pub struct Launch {
 /// closed the way Miracle needs (see CLOSER_PS1).
 pub const PROFILE_MIRACLE: &str = "miracle";
 
+/// Fail early, before an account is made for it, when a program can't be set
+/// up: it isn't there, or the launcher can't be put in place.
+pub async fn check_program(launch: Option<&Launch>) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(launch) = launch.filter(|l| !l.program.is_empty()).cloned() {
+        blocking(move || {
+            install_launcher_files()?;
+            imp::resolve_launch(&launch).map(|_| ())
+        })
+        .await??;
+    }
+    #[cfg(not(windows))]
+    let _ = launch;
+    Ok(())
+}
+
 /// Create a local Windows account for a portal user: a standard user in the
 /// "Portal RDP Users" group, password never expires, restricted.
 pub async fn create_account(win_username: &str, password: &str) -> Result<()> {
@@ -262,7 +278,6 @@ mod imp {
     use crate::win::{self, Hive, Key, UserInfo};
     use anyhow::{anyhow, bail, Result};
     use serde_json::{json, Value};
-    use std::path::PathBuf;
 
     pub const PORTAL_GROUP: &str = "Portal RDP Users";
     const NOT_ADMIN: &str = "The portal is not running as an administrator, so it cannot read or change Windows accounts.";
@@ -552,6 +567,24 @@ mod imp {
         // Lean sessions, for accounts the portal manages (see `lean`).
         let managed = !is_admin && portal_sids()?.unwrap_or_default().iter().any(|s| s == sid);
 
+        // Checked before any setting is touched: with a program that isn't
+        // there (a typing slip, a network drive that is away), the account
+        // stays exactly as it was.
+        let program = match launch.filter(|l| action == "app" && !l.program.is_empty()) {
+            Some(launch) => {
+                let program = resolve_launch(launch)?;
+                let launcher = shell_dir().join(LAUNCHER_EXE);
+                if !launcher.exists() {
+                    bail!("The launcher {} is missing.", launcher.display());
+                }
+                if launcher_shell().encode_utf16().count() > SHELL_LIMIT {
+                    bail!("The launcher's folder name is too long for Windows: {}", launcher.display());
+                }
+                Some(program)
+            }
+            None => None,
+        };
+
         let profile_dir = if win::has_profile(sid) {
             win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?
         } else {
@@ -568,17 +601,10 @@ mod imp {
             bail!("Could not open the settings of {name}.");
         };
         let root = hive.root();
-        if action == "app" || action == "full" {
-            if let Some(k) = root.open_sub(WINLOGON, true)? {
-                let current = k.get_string("Shell").unwrap_or_default();
-                if our_shell(&current) {
-                    k.delete_value("Shell")?;
-                }
-            }
-        }
         if action == "app" {
-            restrict(root, launch)?;
+            restrict(root, program.as_ref())?;
         } else if action == "full" {
+            remove_shell(root)?;
             unrestrict(root)?;
         }
         if managed && (action == "app" || action == "full") {
@@ -595,37 +621,27 @@ mod imp {
         Ok(mode.into())
     }
 
-    fn restrict(root: &Key, launch: Option<&Launch>) -> Result<()> {
-        root.create_sub(MARKER)?.set_dword("Restricted", 1)?;
-        let k = root.create_sub(EXPLORER)?;
-        for v in ["NoRun", "NoControlPanel", "NoWinKeys", "NoViewContextMenu", "DisallowRun"] {
-            k.set_dword(v, 1)?;
-        }
-        k.set_dword("NoDrives", 4)?;
-        k.set_dword("NoViewOnDrive", 4)?;
-        drop(k);
-        let k = root.create_sub(&format!(r"{EXPLORER}\DisallowRun"))?;
-        for (i, exe) in BLOCKED.iter().enumerate() {
-            k.set_string(&(i + 1).to_string(), exe)?;
-        }
-        drop(k);
-        let k = root.create_sub(SYSTEM)?;
-        k.set_dword("DisableTaskMgr", 1)?;
-        k.set_dword("DisableRegistryTools", 1)?;
-        drop(k);
-        root.create_sub(CMD_POLICY)?.set_dword("DisableCMD", 2)?;
-
-        // With a program, the account's shell becomes the launcher (black screen,
-        // just that program). Without one, no custom shell: a plain locked desktop.
-        let winlogon = root.create_sub(WINLOGON)?;
-        let Some(launch) = launch.filter(|l| !l.program.is_empty()) else {
-            if let Some(m) = root.open_sub(MARKER, true)? {
-                for v in ["Program", "Args", "WorkDir", "Profile"] {
-                    m.delete_value(v)?;
-                }
+    /// Take our launcher out of the account's Shell; any other shell stays.
+    fn remove_shell(root: &Key) -> Result<()> {
+        if let Some(k) = root.open_sub(WINLOGON, true)? {
+            if our_shell(&k.get_string("Shell").unwrap_or_default()) {
+                k.delete_value("Shell")?;
             }
-            return Ok(());
-        };
+        }
+        Ok(())
+    }
+
+    /// What a restricted account is to run.
+    pub struct Program {
+        program: String,
+        args: String,
+        dir: String,
+        profile: String,
+    }
+
+    /// Turn an app's program setting into what the launcher starts; an error
+    /// when the program (or shortcut) isn't there.
+    pub fn resolve_launch(launch: &Launch) -> Result<Program> {
         // A shortcut (such as one Miracle makes for a company folder) is opened
         // here, as administrator, so the account needs no access to wherever the
         // shortcut file lives; its target, arguments and folder are what it runs.
@@ -653,20 +669,68 @@ mod imp {
                 args = format!("02 \"0\" \"{}\"", work.trim_end_matches('\\'));
             }
         }
-        let launcher: PathBuf = shell_dir().join(LAUNCHER_EXE);
-        if !launcher.exists() {
-            bail!("The launcher {} is missing.", launcher.display());
+        Ok(Program { program, args, dir, profile })
+    }
+
+    /// Write the launcher's settings, all or none: a new program must never
+    /// run with another one's arguments or folder.
+    fn write_settings(key: &Key, values: &[(&str, &str)], set: impl Fn(&Key, &str, &str) -> Result<()>) -> Result<()> {
+        let before: Vec<_> = values.iter().map(|(name, _)| (*name, key.get_string(name))).collect();
+        for (name, value) in values {
+            if let Err(e) = set(key, name, value) {
+                for (name, old) in before {
+                    let restored = match old {
+                        Some(old) => key.set_string(name, &old),
+                        None => key.delete_value(name),
+                    };
+                    if let Err(back) = restored {
+                        tracing::error!("could not restore {name}: {back:#}");
+                    }
+                }
+                return Err(e);
+            }
         }
-        if launcher_shell().encode_utf16().count() > SHELL_LIMIT {
-            bail!("The launcher's folder name is too long for Windows: {}", launcher.display());
-        }
-        let m = root.create_sub(MARKER)?;
-        m.set_string("Program", &program)?;
-        m.set_string("Args", &args)?;
-        m.set_string("WorkDir", &dir)?;
-        m.set_string("Profile", &profile)?;
-        winlogon.set_string("Shell", &launcher_shell())?;
         Ok(())
+    }
+
+    fn restrict(root: &Key, program: Option<&Program>) -> Result<()> {
+        root.create_sub(MARKER)?.set_dword("Restricted", 1)?;
+        let k = root.create_sub(EXPLORER)?;
+        for v in ["NoRun", "NoControlPanel", "NoWinKeys", "NoViewContextMenu", "DisallowRun"] {
+            k.set_dword(v, 1)?;
+        }
+        k.set_dword("NoDrives", 4)?;
+        k.set_dword("NoViewOnDrive", 4)?;
+        drop(k);
+        let k = root.create_sub(&format!(r"{EXPLORER}\DisallowRun"))?;
+        for (i, exe) in BLOCKED.iter().enumerate() {
+            k.set_string(&(i + 1).to_string(), exe)?;
+        }
+        drop(k);
+        let k = root.create_sub(SYSTEM)?;
+        k.set_dword("DisableTaskMgr", 1)?;
+        k.set_dword("DisableRegistryTools", 1)?;
+        drop(k);
+        root.create_sub(CMD_POLICY)?.set_dword("DisableCMD", 2)?;
+
+        // With a program, the account's shell becomes the launcher (black screen,
+        // just that program). Without one, no custom shell: a plain locked desktop.
+        let Some(program) = program else {
+            remove_shell(root)?;
+            if let Some(m) = root.open_sub(MARKER, true)? {
+                for v in ["Program", "Args", "WorkDir", "Profile"] {
+                    m.delete_value(v)?;
+                }
+            }
+            return Ok(());
+        };
+        write_settings(
+            &root.create_sub(MARKER)?,
+            &[("Program", &program.program), ("Args", &program.args), ("WorkDir", &program.dir), ("Profile", &program.profile)],
+            |key, name, value| key.set_string(name, value),
+        )?;
+        // Last, over the old value: the account is never without a shell.
+        root.create_sub(WINLOGON)?.set_string("Shell", &launcher_shell())
     }
 
     /// Remove exactly what [`restrict`] sets; other settings of the account stay
@@ -708,6 +772,110 @@ mod imp {
         Ok(())
     }
 
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        /// A scratch copy of an account's settings, removed when dropped.
+        struct Scratch(String, Key);
+        impl Scratch {
+            fn new(name: &str) -> Self {
+                let path = format!(r"Software\AccessPortalTest-{name}-{}", std::process::id());
+                let key = Key::create(HKEY_CURRENT_USER, &path).unwrap();
+                Scratch(path, key)
+            }
+            fn get(&self, key: &str, value: &str) -> Option<String> {
+                self.1.open_sub(key, false).unwrap().and_then(|k| k.get_string(value))
+            }
+            fn restricted(&self) -> bool {
+                self.1.open_sub(SYSTEM, false).unwrap().and_then(|k| k.get_dword("DisableTaskMgr")) == Some(1)
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                if let Ok(Some(software)) = Key::open(HKEY_CURRENT_USER, "Software", true) {
+                    let _ = software.delete_tree(self.0.trim_start_matches(r"Software\"));
+                }
+            }
+        }
+
+        fn program(name: &str) -> Program {
+            let windows = std::env::var("SystemRoot").unwrap();
+            resolve_launch(&Launch { program: format!(r"{windows}\System32\{name}"), ..Default::default() }).unwrap()
+        }
+
+        #[test]
+        fn a_program_that_is_not_there_is_refused() {
+            for path in [r"C:\no\such\program.exe", r"\\no-such-host.invalid\share\program.exe", r"C:\no\such\shortcut.lnk"] {
+                let launch = Launch { program: path.into(), ..Default::default() };
+                let error = resolve_launch(&launch).err().expect(path).to_string();
+                assert!(error.contains("does not exist"), "{error}");
+            }
+        }
+
+        #[test]
+        fn the_shell_value_is_one_windows_runs_and_we_recognise() {
+            let shell = launcher_shell();
+            assert!(shell.encode_utf16().count() <= SHELL_LIMIT, "{shell}");
+            assert!(shell.to_lowercase().contains(r#"\system32\conhost.exe --headless ""#), "{shell}");
+            assert!(our_shell(&shell), "{shell}");
+        }
+
+        #[test]
+        fn desktop_and_program_and_back() {
+            let account = Scratch::new("switch");
+            let root = &account.1;
+            restrict(root, Some(&program("charmap.exe"))).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            assert!(account.get(MARKER, "Program").unwrap().ends_with("charmap.exe"));
+            restrict(root, Some(&program("notepad.exe"))).unwrap();
+            assert!(account.get(MARKER, "Program").unwrap().ends_with("notepad.exe"));
+
+            remove_shell(root).unwrap();
+            unrestrict(root).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), None);
+            assert_eq!(account.get(MARKER, "Program"), None);
+            assert!(!account.restricted());
+
+            restrict(root, Some(&program("charmap.exe"))).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            assert!(account.restricted());
+
+            // An app without a program: a locked desktop.
+            restrict(root, None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), None);
+            assert_eq!(account.get(MARKER, "Program"), None);
+            assert!(account.restricted());
+        }
+
+        #[test]
+        fn a_shell_that_is_not_ours_is_left_on_a_locked_desktop() {
+            let account = Scratch::new("foreign");
+            account.1.create_sub(WINLOGON).unwrap().set_string("Shell", "other.exe").unwrap();
+            restrict(&account.1, None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell").as_deref(), Some("other.exe"));
+        }
+
+        #[test]
+        fn settings_are_written_all_or_none() {
+            let account = Scratch::new("undo");
+            let key = account.1.create_sub(MARKER).unwrap();
+            key.set_string("Program", "old.exe").unwrap();
+            key.set_string("Args", "old").unwrap();
+            let result = write_settings(&key, &[("Program", "new.exe"), ("Args", "new"), ("WorkDir", "new"), ("Profile", "new")], |key, name, value| {
+                if name == "WorkDir" {
+                    bail!("the registry refused");
+                }
+                key.set_string(name, value)
+            });
+            assert!(result.is_err());
+            assert_eq!(key.get_string("Program").as_deref(), Some("old.exe"));
+            assert_eq!(key.get_string("Args").as_deref(), Some("old"));
+            assert_eq!(key.get_string("WorkDir"), None);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
