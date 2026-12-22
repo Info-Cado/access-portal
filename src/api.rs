@@ -545,10 +545,10 @@ async fn set_desktop_mode(
     Json(input): Json<DesktopSwitch>,
 ) -> ApiResult {
     let user = existing_user(&state, id).await?;
-    // One black-screen program per person: the assigned app that has one. When
-    // restricted, the account opens just this program; its folder is the only
-    // one the account may reach.
-    let launch = pick_launch(db::apps_for_user(&state.pool, id).await?);
+    // One black-screen program per Windows account, whichever portal user of it
+    // has one. When restricted, the account opens just this program; its folder
+    // is the only one the account may reach.
+    let launch = account_launch(&state, &user.win_username).await?;
     step_switch(&user.win_username, input.full);
     let mode = host::set_desktop_mode(&user.win_username, input.full, launch.as_ref())
         .await
@@ -728,7 +728,7 @@ fn pick_launch(apps: Vec<crate::models::App>) -> Option<host::Launch> {
 
 /// The program configured for any portal user that signs in as this Windows
 /// account (several may share it; the first with a program wins).
-async fn account_launch(state: &AppState, name: &str) -> Result<Option<host::Launch>, ApiError> {
+pub(crate) async fn account_launch(state: &AppState, name: &str) -> Result<Option<host::Launch>, ApiError> {
     for user in db::list_users(&state.pool).await? {
         if user.win_username.eq_ignore_ascii_case(name) {
             if let Some(found) = pick_launch(db::apps_for_user(&state.pool, user.id).await?) {
@@ -1327,6 +1327,14 @@ fn check_profile(profile: &str, program: Option<&str>, work_dir: Option<&str>) -
     }
 }
 
+/// The program's folder has to be there (on Windows, where it runs).
+fn check_folder_exists(work_dir: &str) -> Result<(), ApiError> {
+    if cfg!(windows) && !std::path::Path::new(work_dir.trim()).is_dir() {
+        return Err(bad(&format!("The folder {} does not exist on this computer.", work_dir.trim())));
+    }
+    Ok(())
+}
+
 /// A data folder inside a Windows profile (C:\Users\...) can't be used by other
 /// accounts: Windows keeps them out of each profile, so the program falls back
 /// to its own folder. Say so instead of letting it silently misbehave.
@@ -1370,6 +1378,7 @@ async fn create_app(
     }
     if let Some(dir) = opt(&input.work_dir) {
         check_data_folder(dir)?;
+        check_folder_exists(dir)?;
     }
     let profile = check_profile(&input.profile, opt(&input.program), opt(&input.work_dir))?;
     let id = db::create_app(
@@ -1413,6 +1422,7 @@ async fn update_app(
     }
     if let Some(dir) = opt(&input.work_dir) {
         check_data_folder(dir)?;
+        check_folder_exists(dir)?;
     }
     let profile = check_profile(&input.profile, opt(&input.program), opt(&input.work_dir))?;
     if db::app_by_id(&state.pool, id).await?.is_none() {

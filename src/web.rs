@@ -598,20 +598,17 @@ async fn rdp_socket(
 }
 
 /// Whether the user's Windows account can open its program: true for accounts
-/// without one, and for full desktops. A refusal is noted for the administrator.
+/// which don't start through the launcher, and for full desktops. A refusal is
+/// noted for the administrator.
 async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
     let account = &user.win_username;
-    let mut has_program = false;
-    for other in db::list_users(&state.pool).await.unwrap_or_default() {
-        if other.win_username.eq_ignore_ascii_case(account) {
-            let apps = db::apps_for_user(&state.pool, other.id).await.unwrap_or_default();
-            has_program |= apps.iter().any(|a| a.program.as_deref().is_some_and(|p| !p.trim().is_empty()));
-        }
-    }
-    if !has_program {
+    let Err(e) = host::launcher_ready().await else { return true };
+    // The same program the account is set up with; an account that lost its
+    // program still starts through the launcher.
+    let program = matches!(crate::api::account_launch(state, account).await, Ok(Some(_)));
+    if !program && !host::uses_launcher(account).await {
         return true;
     }
-    let Err(e) = host::launcher_ready().await else { return true };
     // A full desktop doesn't use the launcher.
     if host::desktop_mode_cached(account).await.is_ok_and(|mode| mode != "app") {
         return true;
@@ -621,7 +618,7 @@ async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -
         .log(
             "session_failed",
             "Not connected: the program launcher is missing or blocked. Check the antivirus on this computer \
-             and allow the folder C:\\ProgramData\\AccessPortal-Shell",
+             and allow the folder C:\\Program Files\\AccessPortal\\Shell",
         )
         .await;
     false

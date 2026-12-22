@@ -4,7 +4,7 @@
 //!
 //! What to start is in the account's HKCU\Software\AccessPortal (Program, Args,
 //! WorkDir, Profile). Built by ../build.rs into the portal, which puts it in
-//! %ProgramData%\AccessPortal-Shell (users may run it, only administrators may
+//! %ProgramFiles%\AccessPortal\Shell (users may run it, only administrators may
 //! change it). Standard library only: the few Windows calls are declared here.
 //!
 //! The portal reads the log this writes (see `src/host.rs`): keep "started …
@@ -23,6 +23,7 @@ use std::time::{Duration, SystemTime};
 
 #[link(name = "advapi32")]
 extern "system" {
+    fn RegDeleteKeyValueW(key: isize, sub: *const u16, value: *const u16) -> i32;
     fn RegGetValueW(key: isize, sub: *const u16, value: *const u16, flags: u32, kind: *mut u32, data: *mut c_void, size: *mut u32) -> i32;
 }
 #[link(name = "user32")]
@@ -56,9 +57,37 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+
+/// Whether the portal still restricts this account (its mark is a number; text
+/// counts too).
+fn restricted() -> bool {
+    const RRF_RT_REG_DWORD: u32 = 0x10;
+    let (key, name) = (wide(r"Software\AccessPortal"), wide("Restricted"));
+    let (mut number, mut size) = (0u32, 4u32);
+    let data: *mut u32 = &mut number;
+    let found = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), data.cast(), &mut size)
+    };
+    (found == 0 && number == 1) || setting("Restricted").as_deref() == Some("1")
+}
+
+/// An account that is not restricted any more but still starts here (an older
+/// version of the portal gave it its desktop back and did not know this
+/// launcher): take the launcher out of its Shell and start the desktop. With
+/// no Shell of its own left, Explorer comes up as the desktop, not as a window.
+fn open_desktop() {
+    note("this account is not restricted: starting the desktop");
+    let (key, name) = (wide(r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon"), wide("Shell"));
+    unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr()) };
+    if let Err(e) = Command::new(windows_dir().join("explorer.exe")).spawn() {
+        note(&format!("could not start the desktop: {e}"));
+        sign_out();
+    }
+}
+
 /// A text value of HKCU\Software\AccessPortal.
 fn setting(name: &str) -> Option<String> {
-    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
     const RRF_RT_REG_SZ: u32 = 0x2;
     let (key, name) = (wide(r"Software\AccessPortal"), wide(name));
     let mut size = 0u32;
@@ -203,9 +232,11 @@ fn main() {
     let profile = setting("Profile").filter(|p| !p.is_empty()).unwrap_or_else(|| "generic".into());
     let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let mut request = CloseRequest::new(&here);
-    // The portal makes the launcher the shell only together with a program, so
-    // without one something is wrong: never open a desktop instead.
+    // A restricted account without a program never gets a desktop.
     let Some(program) = program else {
+        if !restricted() {
+            return open_desktop();
+        }
         return cannot_start("No program is set up for this account.", request);
     };
 
@@ -246,6 +277,34 @@ mod tests {
             assert!(same_request(at + Duration::from_millis(apart), at));
         }
         assert!(!same_request(at, at + Duration::from_secs(1)));
+    }
+
+    /// Arguments arrive as they were stored, and the folder is used as given.
+    #[test]
+    fn arguments_and_folder_arrive_as_stored() {
+        const OUT: &str = "AP_LAUNCHER_ARGS";
+        if let Some(out) = std::env::var_os(OUT) {
+            let args: Vec<String> = std::env::args().skip(5).collect();
+            let folder = std::env::current_dir().unwrap().display().to_string();
+            std::fs::write(out, format!("{folder}\n{}", args.join("\n"))).unwrap();
+            return;
+        }
+        let folder = std::env::temp_dir().join(format!("ap ડેટા 1 {}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let out = folder.join("args.txt");
+        let args = concat!(
+            "launcher::tests::arguments_and_folder_arrive_as_stored --exact --nocapture --test-threads=1 ",
+            r#"02 "0" "C:\Miracle Companies\કંપની" "say \"hi\"" "ends\\" last\"#
+        );
+        let me = std::env::current_exe().unwrap().display().to_string();
+        let work = format!("{}\\", folder.display());
+        let status = program_command(&me, args, &work).env(OUT, &out).status().unwrap();
+        assert!(status.success());
+        let seen = std::fs::read_to_string(&out).unwrap();
+        let mut lines = seen.lines();
+        assert_eq!(lines.next().unwrap().trim_end_matches('\\'), folder.display().to_string());
+        assert_eq!(lines.collect::<Vec<_>>(), ["02", "0", r"C:\Miracle Companies\કંપની", "say \"hi\"", r"ends\", r"last\"]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[link(name = "kernel32")]

@@ -256,11 +256,20 @@ Release (`v<version>`, with the installer) on
 [Releases](https://github.com/Info-Cado/access-portal/releases). `-SkipGitHub`
 leaves GitHub alone.
 
+**The launcher** a restricted account starts through is in
+`C:\Program Files\AccessPortal\Shell`. Only administrators can change it. If a
+user sees "Your program can't be opened right now", check the antivirus and
+allow that folder. Its files are installed again by the portal.
+
 **Going back to a version from before the native launcher** (`wscript.exe` +
-`app-shell.vbs`): the older app does not recognise sessions started by
-`access-portal-shell.exe` and would sign them out without closing the program
-safely. After installing it, first save each restricted user's apps again and
-have them sign out and in, and only then use **Sign out of Windows** on them.
+`app-shell.vbs`): first switch every account that needs a desktop to **Full
+desktop** while the new version is still installed. After installing the older
+version, save each restricted user's apps again and have them sign out and in,
+and only then use **Sign out of Windows** on them: the older app does not
+recognise sessions started by `access-portal-shell.exe` and would sign them out
+without closing the program safely. An account given **Full desktop** in the
+older version gets its desktop at its next sign-in. An account restricted there
+without a program still gets only a message and a sign-out.
 
 ## Where things live
 
