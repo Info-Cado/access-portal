@@ -46,173 +46,80 @@ host with the stored Windows credentials, decodes the screen, and streams what
 changed to the browser; mouse and keyboard travel back the same way. The page is
 `src/session.html`.
 
-### The screen: tiles + motion hybrid (`src/tiles.rs`, `src/video.rs`) and optional Windows H.264 (`src/gfx.rs`)
+### The screen: lossless graphics pipeline + tiles (`src/gfx.rs`, `src/tiles.rs`, `src/video.rs`)
 
-By default (`EGFX=off`), both local-network and internet sessions receive
-bit-exact lossless FastPath bitmaps (with `SurfaceCommands` `FrameMarker`
-Begin/End when sent, plus pre-apply scanline-wrap frame boundary detection for
-legacy bitmap strips) into the portal's tile + motion-hybrid encoder. This keeps
-ClearType text bit-exact lossless on every link, eliminates strip-by-strip
-tearing, reuses repeated tiles from a browser cache, and moves scrolled tables
-or dragged windows as an exact 17-byte surface copy (`FMT_COPY`) instead of
-re-encoding them.
+By default (`EGFX=off`, `EGFX_LOSSLESS=on`), both local-network and internet
+sessions use Windows' graphics pipeline (MS-RDPEGFX) with H.264 disabled and
+RemoteFX Adaptive Graphics set to Lossless (`ImageQuality = 1`). Windows sends
+bit-exact `Planar` updates plus copy, fill and cache commands bracketed by real
+`StartFrame` / `EndFrame` boundaries. The portal composites each frame in memory
+(`LosslessCompositor`) and hands whole frames to the tile encoder, with
+`FrameAcknowledge` backpressure so Windows paces itself to the browser link.
 
-Windows' graphics pipeline (MS-RDPEGFX, `EGFX=on`) remains available as an
-opt-in mode: Windows encodes the screen as H.264 (AVC444) on the host's graphics
-card at up to 60 frames a second, and the portal forwards it to WebCodecs.
-
-- Windows on this kind of host sends H.264 as AVC444: two 4:2:0 pictures per
-  frame in one stream. The browser decodes both and draws the main view, a full
-  4:2:0 picture of the screen.
-- Each picture is drawn once, clipped to the areas Windows says changed.
-- Surfaces are drawn off screen and copied to the visible screen when Windows
-  ends the frame, so a half-drawn frame (part new, part old) is never shown.
-  When a single unscaled surface is mapped, only the dirty bounding box is
-  copied to the visible canvas.
-- When an `EndFrame` immediately follows an H.264 picture, its frame id is
-  fused into the binary header instead of sending a separate JSON message.
-- Decoded lossless updates (ClearCodec, planar, uncompressed) are sent as
-  24-bit palette/RGB PNGs rather than 32-bit RGBA.
-- Frames are acknowledged to Windows only after the browser drew them, so a slow
-  link gets fewer frames rather than a growing delay.
-- The session loop serves the browser before the host, so input and
-  acknowledgements never queue behind screen data.
-
-Measured on the development laptop (RTX 3050 Ti, 1920x1080, dragging a window):
-50-57 frames a second, input to next frame from Windows about 11 ms, the browser
-decoding a picture in about 1 ms and drawing a frame in 2-3 ms, about 3-4 Mbit/s.
-
-On start the app sets the Windows side up for this: H.264 encoding and session
-rendering on the graphics card, and 60 frames a second (`tune_remote_desktop` in
-`src/host.rs`). Sessions already open keep their old setup until their user
-signs out, and the frame rate applies after a reboot.
-
-It also turns off Windows' "Don't display last signed-in" setting, so after a
-restart the sign-in screen shows the last account that signed in instead of
-an empty "Other user" box asking for a name. It only changes what that screen
-shows: no automatic sign-in, and no account, password or Remote Desktop change.
-
-Browsers that cannot decode H.264 (`?vd=2` is not sent) get the older path
-below, and `EGFX=off` turns the pipeline off.
+- **Policy rule:** On start (`tune_remote_desktop` in `src/host.rs`) and during
+  host setup (`src/host_setup.ps1`), the portal sets `ImageQuality = 1` only if
+  the value is absent, and records `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1`.
+  It never overwrites an existing administrator or Group Policy value. Setting
+  `EGFX_LOSSLESS=off` in `portal.env` removes `ImageQuality` only if the portal
+  set it, and falls back to classic bitmaps with strip coalescing.
+- **No restart needed:** `ImageQuality = 1` applies to new RDP sessions at once;
+  already-running sessions keep their negotiated codec until reconnect.
+- **Optional GPU H.264 passthrough (`EGFX=on`):** Forwards Windows' AVC444 H.264
+  stream directly to WebCodecs instead of using tiles (useful if smooth
+  full-screen photo/video motion matters more than exact ClearType text).
 
 ### Local network mode
 
-On the local network the link is fast, so H.264 costs more than it saves. A
-session whose link stays inside the local network skips H.264 and the motion
-hybrid: Windows sends its plain lossless bitmaps, and the portal sends every
-change as fast-packed tiles in one batch, so the browser paints the whole change
-at once. A link counts as local when it is:
+A session counts as local when it uses a direct LAN address, a direct Tailscale
+link with round-trip time ≤ 8 ms, or a local WebSocket. Local sessions use fast
+single-batch tile packing and disable the motion-hybrid H.264 encoder. Photos go
+as JPEG first on Wi-Fi and refine to lossless PNG once still; above 320 Mbit/s
+they go lossless at once (`LAN_MODE=off` forces internet mode).
 
-- a direct link between two local-network addresses (the browser's may be an
-  mDNS `….local` name), or
-- a direct link between two Tailscale addresses with a round trip of 8 ms or
-  less (when both computers run Tailscale, the browser often picks that path), or
-- a WebSocket straight from a local-network address (not through the tunnel).
+### Tile encoder (`src/tiles.rs`)
 
-Text and windows go as lossless PNG. Photo-like areas (a wallpaper, a picture),
-where a lossless tile is several times bigger than a JPEG, go as JPEG first and
-are resent lossless once the screen has been still for 150 ms, in small pieces
-one at a time so a new change never waits behind them. A lossless photo can be
-more than the whole Wi-Fi link: dragging a window over a photo wallpaper took
-7.5 MB/s, about all of the laptop's 60 Mbit/s Wi-Fi, so every change queued.
-The portal measures the link from the browser's acknowledgements of big
-batches; at 320 Mbit/s or more (wired gigabit) photos go lossless at once, and
-below 160 Mbit/s they go back to JPEG first. Tiles are packed on up to 8 cores.
+The screen is a 256-pixel grid. Only pixels that differ from what the browser
+already shows are sent, packed in parallel on a persistent worker pool (up to 8
+cores):
 
-Measured over Wi-Fi on the development laptop, dragging a window over a photo
-wallpaper: 59-66 frames a second against 43-50 before, the picture catches up
-240 ms after the mouse stops against 300-430 ms, the longest wait for a batch
-fell from 200-290 ms to 40-60 ms, and the data from 7.5 to 4.5 MB/s. A key
-press shows in 35-50 ms, almost all of it Windows drawing (the link adds 2-5
-ms). `LAN_MODE=off` turns local network mode off.
+- **Solid regions:** 16-byte fill command (`FMT_SOLID`).
+- **Scrolled lists and dragged windows:** exact, byte-for-byte verified 17-byte
+  surface copy (`FMT_COPY`), seeded by EGFX `SurfaceToSurface` copy hints.
+- **Text and UI (≤ 256 colours):** lossless indexed palette PNG (`Fast` on LAN
+  and normal internet; `Balanced` on slow links under 2 Mbit/s).
+- **Repeated lossless tiles:** 192-slot 128-bit content-addressed browser cache
+  (2-byte reference on hit); pointer shapes use a 32-slot SHA-256 cache.
+- **Moving photos (> 256 colours):** temporary JPEG (4:4:4 Q90 on normal links;
+  smaller 4:2:0 Q72 on slow links under 2 Mbit/s), replaced by a bit-exact
+  lossless PNG 150 ms after motion stops.
 
-### Screen updates without H.264 (`src/tiles.rs`)
+When a frame exceeds the per-batch byte cap on a slow link, the portal freezes
+that frame's pixels until all batches of it are sent and presents the offscreen
+surface whole on the final batch (`BATCH_FLAG_PRESENT`), so partial frames are
+never shown. On any browser decode or cache error, the browser asks the portal
+to reset the cache and repaint cleanly.
 
-The screen is a grid of 256-pixel tiles. Only the part of a tile that really
-differs from what the browser already shows is sent:
-
-- uniform solid-colour regions as a 16-byte fill command (no PNG encode or decode);
-- scrolled tables and dragged windows as a verified, byte-for-byte exact 17-byte
-  surface copy command (`FMT_COPY`) before tile diffing;
-- text and UI (up to 256 colours) as palette PNG with link-aware compression
-  (`Fast` + `Adaptive` on gigabit LAN, `Balanced` + `NoFilter` on Wi-Fi/normal
-  internet, `High` + `NoFilter` on slow links under 2 Mbit/s), packed in
-  parallel across CPU cores;
-- photo-like areas as JPEG 4:4:4 first and a lossless PNG once the screen has
-  been still for 150 ms with no batches in flight;
-- repeated lossless tiles (for example closing a dialog or switching tabs) hit a
-  192-slot SHA-256 content-addressed cache in the browser and resend as a 2-byte
-  reference.
-
-Multi-batch screen updates assemble onto an offscreen canvas and present whole
-once the final batch of the frame arrives (or after at most 100 ms so continuous
-changes never starve the visible picture), avoiding strip-by-strip tearing. If a
-tile decode fails or a cache slot is missing, the browser asks the portal to
-reset the tile cache and repaint the screen cleanly. Pointer shapes are also
-cached across cursor switches (32-slot SHA-256 cache) so moving between text and
-buttons sends a short reference instead of re-encoding PNGs.
-
-An idle screen sends nothing. Updates go in small batches, and the browser
-acknowledges each one; the portal never has more than four (`MAX_IN_FLIGHT = 4`)
-on the way. On a slow link, changes therefore wait as flags instead of queued
-data, and the newest pixels are what gets sent next.
-
-By default the session matches the viewer's native display area (CSS size ×
-`devicePixelRatio`) with the matching Windows scale factor, drawn 1:1 with no
-resampling. Set `SESSION_SIZE=1920x1080` (or another `WxH`) for a fixed size
-instead.
+By default (`SESSION_SIZE=auto`), sessions match the viewer's native pixel area
+(CSS size × `devicePixelRatio`) with the matching Windows scale factor, drawn
+1:1. Set `SESSION_SIZE=1920x1080` (or another `WxH`) to override it.
 
 ### Motion hybrid (`src/video.rs`)
 
-Still areas go out as crisp tiles; an area that keeps changing — a scrolling
-report, a dragged window — switches to an H.264 stream, which is far cheaper for
-continuous motion than resending images. When the motion stops, a final crisp
-tile is sent and the area returns to tiles, so text stays sharp and an idle
-screen still costs nothing.
-
-The screen is a grid of 512-pixel blocks (aligned to the tile grid). A block that
-stays busy for a few frames gets its own H.264 encoder (`openh264`) and is sent as
-a keyframe followed by delta frames, at up to ~50 fps; a block that goes quiet is
-torn down. Each packet carries the block, a generation (so a stale packet from a
-block's previous run is ignored), and a sequence number (so the browser can
-tell a missing packet). The browser decodes each block with its own WebCodecs
-`VideoDecoder`, coalesces decoded frames to the latest picture, and presents
-only that block's rectangle so it never exposes an unfinished tile sweep; a
-browser without WebCodecs H.264 simply gets the tile stream. Set `VIDEO=off` to
+On internet links, 512-pixel photographic blocks that stay busy promote to
+parallel `openh264` H.264 streams (decoded by WebCodecs `VideoDecoder`).
+Multi-block frames are grouped (`kind 10`) and presented atomically on the
+browser (incomplete groups are discarded rather than half-shown). When motion
+stops, the block stops and tiles repaint it bit-exact. Set `VIDEO=off` to
 disable it.
 
 ### Peer-to-peer link (`src/transport.rs`)
 
-The session page first tries a direct WebRTC data channel to the portal (UDP,
-peer to peer). Codec capability checks (`VideoDecoder` and `AudioDecoder`) run
-in parallel with WebRTC offer creation and ICE gathering, and both sides stop
-waiting shortly after ICE candidates stop arriving so a slow or blocked STUN
-server cannot stall connection setup. Signalling is one HTTPS request to
-`/rtc/<app>`. If no direct path comes up within 8 seconds (or ICE reports
-failure) it falls back to a WebSocket on `/ws/<app>`, carrying exactly the same
-messages. Hovering the Files button shows which one is in use.
-
-The direct channel is **ordered and reliable** (like the WebSocket), because
-video and drawing commands need their order: a lost packet is resent and
-everything after it waits for it. Tiles carry a batch sequence number, and the browser tracks the newest
-batch drawn into each 256-pixel cell, so a tile that arrives late (after a newer
-update to the same area) is skipped rather than overwriting fresher pixels. Up to
-`MAX_IN_FLIGHT` batches are sent before waiting for the browser to acknowledge
-them, which keeps a high-latency link busy without letting data pile up.
-
-Screen changes are sent the instant the host finishes drawing them (no batching
-timer), so the only delay the portal adds to a redraw is its own encoding, under
-a millisecond.
-
-- `ICE_SERVERS` lists the STUN/TURN servers used to find a path (default: a
-  public STUN server). STUN alone is enough when at least one side can be reached
-  directly. Behind two strict NATs a direct path is impossible and the session
-  needs a **TURN relay**: run one (e.g. coturn) on a host with a public address
-  and point `ICE_SERVERS`, `ICE_USERNAME` and `ICE_CREDENTIAL` at it. Without a
-  TURN server those clients fall back to the WebSocket.
-- `P2P=off` disables the direct link.
-- The web page and signalling still need to be reachable by the user; only the
-  session traffic goes direct.
+The session page tries a direct reliable/ordered WebRTC data channel first
+(`/rtc/<app>`), running WebCodecs checks and ICE gathering in parallel and
+stopping ICE wait once candidates go quiet. If no direct link opens within 8 s,
+it falls back to a WebSocket (`/ws/<app>`). Set `P2P=off` to disable WebRTC, or
+set `ICE_SERVERS`, `ICE_USERNAME` and `ICE_CREDENTIAL` for a TURN relay behind
+strict NATs.
 
 Channels used on the RDP connection:
 
