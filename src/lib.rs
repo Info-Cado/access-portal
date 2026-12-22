@@ -141,7 +141,10 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         .connect_with(connect_opts)
         .await
         .with_context(|| format!("opening the database {}", config.database_url))?;
-    sqlx::migrate!("./migrations")
+    let migrations = sqlx::migrate!("./migrations");
+    // The version before this one cannot use a changed database.
+    backup::copy_before_update(&pool, data_dir, &migrations).await?;
+    migrations
         .run(&pool)
         .await
         .context("updating the database")?;
