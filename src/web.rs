@@ -643,15 +643,18 @@ async fn watch_sign_in(
             Some(true) => break,
             Some(false) => {}
         }
+        // Ours goes first: the same lock is taken again for the second look.
+        drop(hold.take());
+        let Some(_unchanged) = host::still_unrestricted(&account).await else { continue };
         let out = tokio::task::spawn_blocking(move || host::end_at_once_blocking(&new)).await.unwrap_or(0);
         tracing::warn!("signed {account} out: Windows did not give it its restricted settings ({out} session(s))");
         if let Some(a) = &actor {
             a.log(
                 "restriction",
                 &format!(
-                    "Signed {account} out of Windows: the sign-in did not have the account's restricted settings. If it happens \
-                     again, open {account} in the portal and switch Full desktop on and then off. If that does not help, \
-                     give the person a new Windows account."
+                    "Signed {account} out of Windows: the sign-in did not have the account's restricted settings. Try again in a \
+                     minute, or restart the computer first. If it happens again, open {account} in the portal and switch Full \
+                     desktop on and then off. If that does not help, give the person a new Windows account."
                 ),
             )
             .await;

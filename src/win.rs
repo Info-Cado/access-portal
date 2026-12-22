@@ -481,8 +481,21 @@ pub fn expand_env(s: &str) -> String {
 
 pub use reg::{HKEY_LOCAL_MACHINE, HKEY_USERS};
 
-/// An open registry key; closed on drop.
-pub struct Key(reg::HKEY);
+/// An open registry key; closed on drop. One opened as a backup program opens
+/// what is below it the same way (the second field).
+pub struct Key(reg::HKEY, bool);
+
+/// The account's settings are there and cannot be read, even as a backup program.
+#[derive(Debug)]
+pub struct Unreadable;
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the account's settings cannot be read")
+    }
+}
+
+impl std::error::Error for Unreadable {}
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -499,7 +512,7 @@ impl Key {
         let access = if write { reg::KEY_ALL_ACCESS } else { reg::KEY_READ };
         let rc = unsafe { reg::RegOpenKeyExW(parent, w.as_ptr(), 0, access, &mut key) };
         match rc {
-            0 => Ok(Some(Key(key))),
+            0 => Ok(Some(Key(key, false))),
             ERROR_FILE_NOT_FOUND => Ok(None),
             _ => bail!("opening the registry key {path}: {}", error_text(rc)),
         }
@@ -515,10 +528,13 @@ impl Key {
         if rc != 0 {
             bail!("creating the registry key {path}: {}", error_text(rc));
         }
-        Ok(Key(key))
+        Ok(Key(key, false))
     }
 
     pub fn open_sub(&self, path: &str, write: bool) -> Result<Option<Key>> {
+        if self.1 {
+            return self.open_as_backup(path);
+        }
         Key::open(self.0, path, write)
     }
 
@@ -526,9 +542,30 @@ impl Key {
     /// says (the account can take administrators off it). `None` when it is
     /// not there.
     pub fn open_as_backup(&self, path: &str) -> Result<Option<Key>> {
+        Key::backup(self.0, path)
+    }
+
+    /// [`Key::open_as_backup`] below a key that is always there (HKEY_USERS).
+    pub fn backup(parent: reg::HKEY, path: &str) -> Result<Option<Key>> {
         // Not to be read says that it is there.
-        if matches!(Key::open(self.0, path, false), Ok(None)) {
+        if matches!(Key::open(parent, path, false), Ok(None)) {
             return Ok(None);
+        }
+        let _rights = BackupRestore::begin()?;
+        let w = wide(path);
+        let mut key: reg::HKEY = null_mut();
+        let rc = unsafe {
+            reg::RegCreateKeyExW(parent, w.as_ptr(), 0, null(), reg::REG_OPTION_BACKUP_RESTORE, reg::KEY_ALL_ACCESS, null(), &mut key, null_mut())
+        };
+        if rc != 0 {
+            bail!("opening the registry key {path}: {}", error_text(rc));
+        }
+        Ok(Some(Key(key, true)))
+    }
+
+    pub fn create_sub(&self, path: &str) -> Result<Key> {
+        if !self.1 {
+            return Key::create(self.0, path);
         }
         let _rights = BackupRestore::begin()?;
         let w = wide(path);
@@ -537,13 +574,30 @@ impl Key {
             reg::RegCreateKeyExW(self.0, w.as_ptr(), 0, null(), reg::REG_OPTION_BACKUP_RESTORE, reg::KEY_ALL_ACCESS, null(), &mut key, null_mut())
         };
         if rc != 0 {
-            bail!("opening the registry key {path}: {}", error_text(rc));
+            bail!("creating the registry key {path}: {}", error_text(rc));
         }
-        Ok(Some(Key(key)))
+        Ok(Key(key, true))
     }
 
-    pub fn create_sub(&self, path: &str) -> Result<Key> {
-        Key::create(self.0, path)
+    /// The key's owner and permission list (SDDL).
+    pub fn rights(&self) -> Result<String> {
+        use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
+        let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
+        let mut needed = 0u32;
+        unsafe { reg::RegGetKeySecurity(self.0, what, null_mut(), &mut needed) };
+        // u64s, so that the descriptor is aligned.
+        let mut buffer = vec![0u64; needed as usize / 8 + 1];
+        let rc = unsafe { reg::RegGetKeySecurity(self.0, what, buffer.as_mut_ptr().cast(), &mut needed) };
+        if rc != 0 {
+            bail!("reading the rights of a registry key: {}", error_text(rc));
+        }
+        let mut text: *mut u16 = null_mut();
+        if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
+            bail!("reading the rights of a registry key: {}", error_text(unsafe { GetLastError() }));
+        }
+        let sddl = unsafe { from_pwstr(text) };
+        unsafe { LocalFree(text.cast()) };
+        Ok(sddl)
     }
 
     fn query(&self, name: &str) -> Option<(u32, Vec<u8>)> {
@@ -660,7 +714,7 @@ impl Key {
 /// switched on: to load and unload another account's settings file, and to
 /// read and change a backup folder's contents however their lists are written.
 /// Only this thread gets them, and only until this is dropped.
-pub struct BackupRestore;
+pub struct BackupRestore(std::marker::PhantomData<*const ()>);
 
 thread_local! {
     /// How many [`BackupRestore`] this thread holds: they end together, with
@@ -673,13 +727,13 @@ impl BackupRestore {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
         if HOLDING.get() > 0 {
             HOLDING.set(HOLDING.get() + 1);
-            return Ok(BackupRestore);
+            return Ok(BackupRestore(std::marker::PhantomData));
         }
         unsafe {
             if sec::ImpersonateSelf(sec::SecurityImpersonation) == 0 {
                 bail!("acting with backup rights: {}", error_text(GetLastError()));
             }
-            let me = BackupRestore; // reverts on any early return
+            let me = BackupRestore(std::marker::PhantomData); // reverts on any early return
             let mut token: HANDLE = null_mut();
             if OpenThreadToken(GetCurrentThread(), sec::TOKEN_ADJUST_PRIVILEGES | sec::TOKEN_QUERY, 1, &mut token) == 0 {
                 bail!("acting with backup rights: {}", error_text(GetLastError()));
@@ -744,16 +798,18 @@ pub struct Hive {
 }
 
 impl Hive {
-    /// `None` when the settings file can't be opened.
+    /// `None` when the settings file can't be opened, [`Unreadable`] when it
+    /// is open and its top key is not to be read. Everything is opened as a
+    /// backup program does: the account can take administrators off its keys.
     pub fn open(sid: &str, profile_dir: &Path) -> Result<Option<Hive>> {
-        if let Some(root) = Key::open(HKEY_USERS, sid, true)? {
+        if let Some(root) = Key::backup(HKEY_USERS, sid).context(Unreadable)? {
             return Ok(Some(Hive { root: Some(root), temp: None, _rights: None }));
         }
         let rights = BackupRestore::begin()?;
-        let temp = format!("ap_{sid}");
+        let temp = format!("{LOADED}{}_{sid}", run_token());
         guard_hives();
         // Left loaded by a run that stopped half way: use it, unload it after.
-        if Key::open(HKEY_USERS, &temp, false)?.is_none() {
+        if matches!(Key::open(HKEY_USERS, &temp, false), Ok(None)) {
             let (t, f) = (wide(&temp), wide_path(&profile_dir.join("NTUSER.DAT")));
             let rc = unsafe { reg::RegLoadKeyW(HKEY_USERS, t.as_ptr(), f.as_ptr()) };
             if rc != 0 {
@@ -762,7 +818,7 @@ impl Hive {
             }
         }
         let mut hive = Hive { root: None, temp: Some(wide(&temp)), _rights: Some(rights) };
-        hive.root = Key::open(HKEY_USERS, &temp, true)?;
+        hive.root = Key::backup(HKEY_USERS, &temp).context(Unreadable)?;
         if hive.root.is_none() {
             return Ok(None);
         }
@@ -796,12 +852,22 @@ impl Drop for Hive {
 // A settings file the portal has loaded stays loaded when the portal stops
 // without closing it, and Windows then signs that account in with a temporary
 // profile. So a small second process waits for this one to end and unloads
-// what is left, and each start unloads it too. (The kind of loading that ends
-// by itself with the process needs the same rights on every key of the file,
-// which an account's settings do not have.)
+// what it left, and each start unloads all there is. (The kind of loading that
+// ends by itself with the process needs the same rights on every key of the
+// file, which an account's settings do not have.)
 
 /// The names the portal loads settings files under start with this.
-const LOADED: &str = "ap_S-";
+const LOADED: &str = "ap_";
+
+/// What this run's own names start with after [`LOADED`], so that its guard
+/// never touches what a later portal loads.
+fn run_token() -> &'static str {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        format!("{}-{}", std::process::id(), started.as_millis())
+    });
+    &TOKEN
+}
 
 /// Unload every settings file a portal left loaded. Returns how many.
 pub fn unload_left_over_hives() -> usize {
@@ -822,7 +888,8 @@ pub fn unload_left_over_hives() -> usize {
     names.iter().filter(|name| unsafe { reg::RegUnLoadKeyW(HKEY_USERS, wide(name).as_ptr()) } == 0).count()
 }
 
-/// Start the process that unloads what this one leaves loaded, once.
+/// Start the process that unloads what this one leaves loaded, once. It reads
+/// a pipe from the portal, which ends when the portal does, however it does.
 fn guard_hives() {
     use std::os::windows::process::CommandExt;
     static GUARD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
@@ -831,21 +898,24 @@ fn guard_hives() {
         return;
     }
     let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    // Programs by their full names: nothing is looked for elsewhere.
+    let tool = |name: &str| system.join(name).display().to_string();
     let script = format!(
-        "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
-         [Microsoft.Win32.Registry]::Users.GetSubKeyNames() | Where-Object {{ $_ -like '{LOADED}*' }} | \
-         ForEach-Object {{ reg.exe unload \"HKU\\$_\" }}",
-        std::process::id()
+        "{find} \"^\" >nul & for /f \"delims=\" %k in ('{reg} query HKU ^| {find} /l /c:\"{LOADED}{token}_\"') do {reg} unload \"%k\"",
+        find = tool("findstr.exe"),
+        reg = tool("reg.exe"),
+        token = run_token(),
     );
-    let child = std::process::Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+    let child = std::process::Command::new(tool("cmd.exe"))
+        .raw_arg(format!("/d /s /c \"{script}\""))
         .current_dir(&system)
-        .stdin(std::process::Stdio::null())
+        .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .creation_flags(0x0800_0000)
         .spawn();
     match child {
+        // The pipe stays open inside the kept child, and nothing is written.
         Ok(child) => *guard = Some(child),
         Err(e) => tracing::warn!("starting the guard for loaded settings files: {e}"),
     }

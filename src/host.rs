@@ -221,6 +221,14 @@ fn account_could_write(sddl: &str, sid: &str) -> bool {
     owner == Some(sid) || aces(sddl).1.iter().any(|a| a.kind == "A" && a.who == sid && a.bits() & 0x000C_0002 != 0)
 }
 
+/// Ask once more, with nothing changing the account meanwhile, before its new
+/// session is ended: an administrator may just be giving it a full desktop.
+/// The answer "not restricted" comes with what keeps it so while it is ended.
+pub async fn still_unrestricted(win_username: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    let hold = lock_account(win_username).await;
+    (signed_in_restricted(win_username).await == Some(false)).then_some(hold)
+}
+
 /// After the sign-in: whether Windows made a restricted session (`None`: not
 /// signed in yet, or the account need not be restricted any more).
 pub async fn signed_in_restricted(win_username: &str) -> Option<bool> {
@@ -283,6 +291,10 @@ impl Ace<'_> {
                 b"DC" => 0x2,
                 b"WD" => 0x0004_0000,
                 b"WO" => 0x0008_0000,
+                // Registry keys.
+                b"KA" => 0x000F_003F,
+                b"KR" => 0x0002_0019,
+                b"KW" => 0x0002_0006,
                 _ => 0,
             }
         })
@@ -365,7 +377,10 @@ fn sign_in_task(xml: &str, them: impl Fn(&str) -> bool, machine: impl Fn(&str) -
     let stored_password = value(principals, "LogonType").is_some_and(|t| t != "InteractiveToken");
     let off = part("Settings").and_then(|s| value(s, "Enabled")).is_some_and(|on| on == "false");
     let Some(actions) = part("Actions") else { return false };
-    let windows_own = !actions.contains("<Exec>") && value(actions, "ClassId").is_some_and(|class| machine(&class));
+    // No program in any form (an action may carry attributes: `<Exec id=..>`),
+    // and every component one of the whole computer.
+    let mut classes = actions.split("<ClassId>").skip(1).map(|rest| rest.split('<').next().unwrap_or("").trim()).peekable();
+    let windows_own = !actions.contains("<Exec") && classes.peek().is_some() && classes.all(machine);
     as_them && !stored_password && !off && !windows_own
 }
 
@@ -876,7 +891,7 @@ mod imp {
     /// Whether a signed-in account has a program set.
     pub fn has_program(name: &str) -> Result<bool> {
         let Some(user) = win::user_info(name)? else { return Ok(false) };
-        let root = Key::open(windows_sys::Win32::System::Registry::HKEY_USERS, &user.sid, false)?;
+        let root = Key::backup(win::HKEY_USERS, &user.sid)?;
         Ok(match root {
             Some(root) => !program_of(&root)?.is_empty(),
             None => false,
@@ -1079,26 +1094,31 @@ mod imp {
         let record = recorded(sid)?;
         // Loaded: the account has a session, which this connection comes back
         // to. Nothing is refused then; that would keep its open work from it.
-        let loaded = live(sid).unwrap_or(None);
-        if record.as_deref() == Some("full") && loaded != Some(true) {
+        let session = loaded(sid);
+        if record.as_deref() == Some("full") && live(sid).unwrap_or(None) != Some(true) {
             return Ok(());
         }
         // Never signed in: there is no profile to have left anything in.
         if !win::has_profile(sid) {
             return Ok(());
         }
+        // So that the check after the sign-in is made even when this stops early.
+        out.restricted = record.as_deref() == Some("app");
         let dir = win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
-        if loaded.is_none() && record.as_deref() == Some("app") {
+        if !session && record.as_deref() == Some("app") {
             check_profile(name, &dir, sid, out);
             if !out.refused.is_empty() {
-                out.restricted = true;
                 return Ok(());
             }
         }
         // The account's own settings say what it is, not the record alone.
+        let mut closed = false;
         let hive = match Hive::open(sid, &dir).and_then(|h| h.ok_or_else(|| anyhow!("Could not open the settings of {name}."))) {
             Ok(hive) => match restricted_at_all(hive.root()) {
-                Ok(false) => return Ok(()),
+                Ok(false) => {
+                    out.restricted = false;
+                    return Ok(());
+                }
                 Ok(true) => Some(hive),
                 Err(e) => {
                     out.problems.push(format!("{e:#}"));
@@ -1106,6 +1126,7 @@ mod imp {
                 }
             },
             Err(e) => {
+                closed = e.downcast_ref::<win::Unreadable>().is_some();
                 out.problems.push(format!("{e:#}"));
                 None
             }
@@ -1114,6 +1135,20 @@ mod imp {
             return Ok(());
         }
         out.restricted = true;
+        // Windows loads such settings or not, but the account means to keep
+        // the portal or itself out of them: what is in them cannot be trusted.
+        if let Some(hive) = &hive {
+            match hive.root().rights() {
+                Ok(rights) => closed = super::profile_is_shut_out(&rights, sid),
+                Err(e) => out.problems.push(format!("{e:#}")),
+            }
+        }
+        if closed {
+            out.refused.push(format!(
+                "The account changed the rights on its own settings, so {name} cannot be restricted safely. Give the person a new \
+                 Windows account."
+            ));
+        }
         match win::move_aside(&dir, MANDATORY) {
             Ok(Some(to)) => out.done.push(format!("Moved {MANDATORY} (it would have replaced the account's settings) to {}", to.display())),
             Ok(None) => {}
@@ -1124,7 +1159,7 @@ mod imp {
             remove_sign_in_commands(hive.root(), out);
         }
         disable_sign_in_tasks(name, sid, out);
-        if loaded.is_some() {
+        if session {
             let kept = std::mem::take(&mut out.refused);
             out.problems.extend(kept);
         }
@@ -1245,11 +1280,7 @@ mod imp {
     }
 
     pub fn settings_loaded(name: &str) -> bool {
-        let users = windows_sys::Win32::System::Registry::HKEY_USERS;
-        match win::user_info(name) {
-            Ok(Some(user)) => matches!(Key::open(users, &user.sid, false), Ok(Some(_))),
-            _ => false,
-        }
+        matches!(win::user_info(name), Ok(Some(user)) if loaded(&user.sid))
     }
 
     /// Whether the session Windows has made for the account is a restricted
@@ -1265,9 +1296,8 @@ mod imp {
         if recorded(sid)?.as_deref() == Some("full") {
             return Ok(None);
         }
-        let users = windows_sys::Win32::System::Registry::HKEY_USERS;
         // Not loaded, or not to be read at this moment: asked again.
-        let Ok(Some(root)) = Key::open(users, sid, false) else { return Ok(None) };
+        let Ok(Some(root)) = Key::backup(win::HKEY_USERS, sid) else { return Ok(None) };
         restricted_at_all(&root).map(Some)
     }
 
@@ -1296,11 +1326,15 @@ mod imp {
     /// The account's own setting, only when it is already open (it is signed
     /// in): its settings file is never loaded for this.
     fn live(sid: &str) -> Result<Option<bool>> {
-        let users = windows_sys::Win32::System::Registry::HKEY_USERS;
-        match Key::open(users, sid, false)? {
+        match Key::backup(win::HKEY_USERS, sid)? {
             Some(root) => says_restricted(&root).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// Whether the account's settings are loaded, readable or not.
+    fn loaded(sid: &str) -> bool {
+        !matches!(Key::open(win::HKEY_USERS, sid, false), Ok(None))
     }
 
     pub fn is_restricted(sid: &str) -> bool {
@@ -1997,6 +2031,34 @@ mod imp {
             assert!(out.done.is_empty());
         }
 
+        #[test]
+        fn settings_that_keep_administrators_out_are_still_read_and_changed() {
+            let dir = folder("closed");
+            let windows = std::env::var("SystemDrive").unwrap();
+            std::fs::copy(format!(r"{windows}\Users\Default\NTUSER.DAT"), dir.join("NTUSER.DAT")).unwrap();
+            let sid = format!("S-closed-{}", std::process::id());
+            let name = format!("apt_{}", std::process::id());
+            cmd(&format!(r#"reg load HKU\{name} "{}""#, dir.join("NTUSER.DAT").display()));
+            let script = format!(
+                "$k=[Microsoft.Win32.Registry]::Users.OpenSubKey('{name}','ReadWriteSubTree','ChangePermissions,ReadPermissions');\
+                 $a=$k.GetAccessControl('Access');\
+                 $a.AddAccessRule((New-Object Security.AccessControl.RegistryAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')),'FullControl','ContainerInherit','None','Deny')));\
+                 $k.SetAccessControl($a); $k.Close()"
+            );
+            assert!(std::process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).status().unwrap().success());
+            cmd(&format!(r"reg unload HKU\{name}"));
+            win::drop_backup_rights();
+            {
+                let hive = Hive::open(&sid, &dir).unwrap().expect("loads");
+                let key = hive.root().create_sub(r"Software\AccessPortalTest").unwrap();
+                key.set_string("value", "x").unwrap();
+                let read = hive.root().open_sub(r"Software\AccessPortalTest", false).unwrap().unwrap();
+                assert_eq!(read.get_string("value").as_deref(), Some("x"));
+                assert!(crate::host::profile_is_shut_out(&hive.root().rights().unwrap(), "S-1-5-21-1-2-3-1001"));
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+
         /// Run by the test below, in a process that it kills.
         #[test]
         #[ignore]
@@ -2013,7 +2075,10 @@ mod imp {
             let windows = std::env::var("SystemDrive").unwrap();
             std::fs::copy(format!(r"{windows}\Users\Default\NTUSER.DAT"), dir.join("NTUSER.DAT")).unwrap();
             let sid = format!("S-test-{}", std::process::id());
-            let loaded = || matches!(Key::open(windows_sys::Win32::System::Registry::HKEY_USERS, &format!("ap_{sid}"), false), Ok(Some(_)) | Err(_));
+            let loaded = || {
+                let names = std::process::Command::new("reg").args(["query", "HKU"]).output().unwrap().stdout;
+                String::from_utf8_lossy(&names).lines().any(|line| line.contains(r"\ap_") && line.ends_with(&sid))
+            };
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "hold_a_settings_file"])
                 .env("AP_HOLD", &dir)
@@ -3815,6 +3880,13 @@ mod start_settings_tests {
         let component = |class: &str| format!("<ComHandler><ClassId>{class}</ClassId></ComHandler>");
         assert!(!found("anita", "InteractiveToken", "true", &component("{machine}")));
         assert!(found("anita", "InteractiveToken", "true", &component("{own}")));
+        // A program beside a component is the account's choice, however the
+        // action is written.
+        for program in [PROGRAM, "<Exec id=\"a\"><Command>x.exe</Command></Exec>"] {
+            assert!(found("anita", "InteractiveToken", "true", &format!("{program}{}", component("{machine}"))));
+        }
+        let both = format!("{}{}", component("{machine}"), component("{own}"));
+        assert!(found("anita", "InteractiveToken", "true", &both));
     }
 
     #[test]
