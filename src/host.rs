@@ -19,7 +19,8 @@
 //! must run as an administrator for this to work.
 //!
 //! Everything here calls Windows directly (see `win.rs`); only "Fix everything"
-//! (`host_setup.ps1`) and the launcher's closer still use PowerShell.
+//! (`host_setup.ps1`) and the launcher's closer still use PowerShell. The
+//! launcher itself is a small program of its own (`launcher/main.rs`).
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -85,7 +86,7 @@ pub async fn set_desktop_mode(win_username: &str, full: bool, launch: Option<&La
     if launch.is_some() {
         // Once per run is enough (it also sets the folder's permissions).
         static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let present = shell_dir().join("app-shell.vbs").exists() && shell_dir().join("app-close.ps1").exists();
+        let present = shell_dir().join(LAUNCHER_EXE).exists() && shell_dir().join("app-close.ps1").exists();
         if !(present && INSTALLED.load(std::sync::atomic::Ordering::Relaxed)) {
             blocking(install_launcher_files).await??;
             INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -257,7 +258,7 @@ pub async fn check_password(name: &str, password: &str) -> Result<bool> {
 /// the one the PowerShell scripts had before.
 #[cfg(windows)]
 mod imp {
-    use super::{shell_dir, AccountChanges, Launch};
+    use super::{shell_dir, AccountChanges, Launch, LAUNCHER_EXE, SCRIPT_LAUNCHER};
     use crate::win::{self, Hive, Key, UserInfo};
     use anyhow::{anyhow, bail, Result};
     use serde_json::{json, Value};
@@ -433,6 +434,38 @@ mod imp {
     // Home delivers but refuses to launch an RDP "alternate shell", so the
     // launch is done through the account's own shell, which Home does run.
     const OLD_SHELL: &str = r"*\access-portal\*-shell.vbs*";
+    /// The script this launcher replaced.
+    const SCRIPT_SHELL: &str = r"*\app-shell.vbs*";
+
+    /// Whether a Shell value is one of ours, of any version.
+    fn our_shell(shell: &str) -> bool {
+        like(shell, OLD_SHELL) || like(shell, SCRIPT_SHELL) || like(shell, &format!(r"*\{LAUNCHER_EXE}*"))
+    }
+
+    /// The Shell value that starts the launcher.
+    fn launcher_shell() -> String {
+        format!("\"{}\"", shell_dir().join(LAUNCHER_EXE).display())
+    }
+
+    /// Point an account still set up with this portal's old script (exactly the
+    /// one in its launcher folder) at the launcher; its program settings stay. A session already open keeps the script it runs.
+    pub fn move_to_launcher(name: &str) -> Result<bool> {
+        let Some(user) = win::user_info(name)? else { return Ok(false) };
+        if builtin(&user.sid) || !win::has_profile(&user.sid) {
+            return Ok(false);
+        }
+        let dir = win::profile_path(&user.sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
+        let Some(hive) = Hive::open(&user.sid, &dir)? else {
+            bail!("Could not open the settings of {name}.");
+        };
+        let Some(k) = hive.root().open_sub(WINLOGON, true)? else { return Ok(false) };
+        let script = shell_dir().join(SCRIPT_LAUNCHER).display().to_string().to_lowercase();
+        if !k.get_string("Shell").is_some_and(|shell| shell.to_lowercase().contains(&script)) {
+            return Ok(false);
+        }
+        k.set_string("Shell", &launcher_shell())?;
+        Ok(true)
+    }
     const MARKER: &str = r"Software\AccessPortal";
     const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
     const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -519,7 +552,7 @@ mod imp {
         if action == "app" || action == "full" {
             if let Some(k) = root.open_sub(WINLOGON, true)? {
                 let current = k.get_string("Shell").unwrap_or_default();
-                if like(&current, OLD_SHELL) || like(&current, r"*\app-shell.vbs*") {
+                if our_shell(&current) {
                     k.delete_value("Shell")?;
                 }
             }
@@ -601,7 +634,7 @@ mod imp {
                 args = format!("02 \"0\" \"{}\"", work.trim_end_matches('\\'));
             }
         }
-        let launcher: PathBuf = shell_dir().join("app-shell.vbs");
+        let launcher: PathBuf = shell_dir().join(LAUNCHER_EXE);
         if !launcher.exists() {
             bail!("The launcher {} is missing.", launcher.display());
         }
@@ -610,7 +643,7 @@ mod imp {
         m.set_string("Args", &args)?;
         m.set_string("WorkDir", &dir)?;
         m.set_string("Profile", &profile)?;
-        winlogon.set_string("Shell", &format!("wscript.exe \"{}\"", launcher.display()))?;
+        winlogon.set_string("Shell", &launcher_shell())?;
         Ok(())
     }
 
@@ -735,78 +768,17 @@ pub fn sign_out_blocking(win_username: &str) -> usize {
     }
 }
 
-/// The black-screen launcher, set as a restricted account's shell. It starts the
-/// account's program (HKCU\Software\AccessPortal: Program, Args, WorkDir),
+/// The black-screen launcher, set as a restricted account's shell (see
+/// launcher/main.rs, built by build.rs). It starts the account's program,
 /// watches for the portal's close request and runs app-close.ps1 when one comes,
 /// and signs the session out once the program has closed.
-const LAUNCHER_VBS: &str = r##"Option Explicit
-Dim sh, fso, here, prog, args, work, profile, cmd, ex, req, closer, started, asked, stamp, logPath, helper
-Set sh = CreateObject("WScript.Shell")
-Set fso = CreateObject("Scripting.FileSystemObject")
-' A short log in the user's own temp folder, for diagnosing (admins can read it).
-logPath = sh.ExpandEnvironmentStrings("%TEMP%") & "\access-portal-launcher.log"
-Sub Note(text)
-  On Error Resume Next
-  Dim f
-  Set f = fso.OpenTextFile(logPath, 8, True)
-  f.WriteLine Now & "  " & text
-  f.Close
-End Sub
-prog = ""
-args = ""
-work = ""
-profile = ""
-On Error Resume Next
-prog = sh.RegRead("HKCU\Software\AccessPortal\Program")
-args = sh.RegRead("HKCU\Software\AccessPortal\Args")
-work = sh.RegRead("HKCU\Software\AccessPortal\WorkDir")
-profile = sh.RegRead("HKCU\Software\AccessPortal\Profile")
-On Error GoTo 0
-If profile = "" Then profile = "generic"
-If prog = "" Then
-  sh.Run "explorer.exe"
-  WScript.Quit
-End If
-If work <> "" Then sh.CurrentDirectory = work
-cmd = """" & prog & """"
-If args <> "" Then cmd = cmd & " " & args
-' The portal asks for a safe close by writing this file (only admins can write
-' there); app-close.ps1 then walks the program through its own exit.
-here = fso.GetParentFolderName(WScript.ScriptFullName)
-req = here & "\close\" & LCase(sh.ExpandEnvironmentStrings("%USERNAME%")) & ".req"
-closer = here & "\app-close.ps1"
-started = Now
-asked = ""
-Set ex = sh.Exec(cmd)
-Note "started " & cmd & " (pid " & ex.ProcessID & ", profile " & profile & ")"
-Do While ex.Status = 0
-  WScript.Sleep 250
-  If fso.FileExists(req) Then
-    stamp = CStr(fso.GetFile(req).DateLastModified)
-    If CDate(stamp) >= started And stamp <> asked Then
-      asked = stamp
-      Note "close requested (" & stamp & "): running app-close.ps1"
-      ' Exec, not Run: Run goes through the shell, which refuses programs the
-      ' account's restrictions block (powershell is one); conhost --headless
-      ' keeps the closer's console from showing.
-      On Error Resume Next
-      Set helper = sh.Exec("conhost.exe --headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File """ & closer & """ -ProcessId " & ex.ProcessID & " -AppProfile " & profile)
-      If Err.Number <> 0 Then
-        Note "could not start app-close.ps1: " & Err.Description
-        Err.Clear
-      Else
-        Do While helper.Status = 0
-          WScript.Sleep 300
-        Loop
-        Note "app-close.ps1 finished (exit " & helper.ExitCode & ")"
-      End If
-      On Error GoTo 0
-    End If
-  End If
-Loop
-Note "program closed: signing out"
-' The program has closed: end the session.
-sh.Run "shutdown.exe /l", 0, False"##;
+#[cfg_attr(not(windows), allow(dead_code))]
+const LAUNCHER_EXE: &str = "access-portal-shell.exe";
+#[cfg(windows)]
+const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/access-portal-shell.exe"));
+/// The VBScript launcher of earlier versions.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SCRIPT_LAUNCHER: &str = "app-shell.vbs";
 
 /// Closes the program the way a person would, so it shuts down cleanly (an
 /// accounting program killed with its tables open can corrupt them). If the
@@ -879,9 +851,90 @@ fn install_launcher_files() -> Result<()> {
         bail!("Could not set the permissions of {}.", dir.display());
     }
     let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
-    std::fs::write(dir.join("app-shell.vbs"), crlf(LAUNCHER_VBS)).context("writing the launcher")?;
+    replace_program(&dir.join(LAUNCHER_EXE), LAUNCHER).context("writing the launcher")?;
     std::fs::write(dir.join("app-close.ps1"), crlf(CLOSER_PS1)).context("writing the launcher's closer")?;
     Ok(())
+}
+
+/// Put a program in place, also while its old version is running: Windows lets
+/// a running program be renamed but not overwritten. Old copies are removed
+/// once nobody runs them (at this or a later update).
+#[cfg(windows)]
+fn replace_program(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let dir = path.parent().context("the launcher has no folder")?;
+    for entry in std::fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&format!("{stem}.old-")) {
+            let _ = std::fs::remove_file(entry.path()); // fails while it runs
+        }
+    }
+    if std::fs::read(path).is_ok_and(|old| old == bytes) {
+        return Ok(());
+    }
+    let new = path.with_extension("new");
+    std::fs::write(&new, bytes)?;
+    if path.exists() {
+        let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        std::fs::rename(path, dir.join(format!("{stem}.old-{at}.exe")))?;
+    }
+    std::fs::rename(&new, path)?;
+    Ok(())
+}
+
+/// Run at start: where an earlier version installed its VBScript launcher,
+/// update the launcher files, move the accounts over, and remove the script
+/// once no account and no session uses it.
+pub async fn update_launcher() {
+    #[cfg(windows)]
+    {
+        if !shell_dir().exists() || !crate::win::is_elevated() {
+            return;
+        }
+        if let Err(e) = blocking(install_launcher_files).await.and_then(|r| r) {
+            tracing::warn!("updating the launcher: {e:#}");
+            return;
+        }
+        let script = shell_dir().join(SCRIPT_LAUNCHER);
+        if !script.exists() {
+            return;
+        }
+        let names = match blocking(crate::win::user_names).await.and_then(|r| r) {
+            Ok(names) => names,
+            Err(e) => return tracing::warn!("moving accounts to the new launcher: {e:#}"),
+        };
+        let mut all_moved = true;
+        for name in names {
+            let _one_at_a_time = lock_account(&name).await;
+            let who = name.clone();
+            match blocking(move || imp::move_to_launcher(&who)).await.and_then(|r| r) {
+                Ok(true) => tracing::info!("moved {name} to the new launcher"),
+                Ok(false) => {}
+                Err(e) => {
+                    all_moved = false;
+                    tracing::warn!("moving {name} to the new launcher: {e:#}");
+                }
+            }
+        }
+        if all_moved && !blocking(script_in_use).await.unwrap_or(true) {
+            if let Err(e) = std::fs::remove_file(&script) {
+                tracing::warn!("removing the old launcher: {e}");
+            }
+        }
+    }
+}
+
+/// Whether a session still runs the VBScript launcher. A script host whose
+/// command line can't be read counts, so nothing in use is taken away.
+#[cfg(windows)]
+fn script_in_use() -> bool {
+    crate::win::processes().into_iter().any(|(pid, exe)| runs_script_launcher(pid, &exe))
+}
+
+#[cfg(windows)]
+fn runs_script_launcher(pid: u32, exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("wscript.exe")
+        && crate::win::command_line(pid).is_none_or(|line| line.to_lowercase().contains(SCRIPT_LAUNCHER))
 }
 
 /// How a safe close of a user's black-screen program ended.
@@ -919,23 +972,17 @@ fn clear_close_request(win_username: &str) {
     let _ = std::fs::remove_file(close_request_path(win_username));
 }
 
-/// Session ids running the black-screen launcher: a `wscript.exe` whose
-/// command line names app-shell.vbs. A wscript.exe whose command line can't be
-/// read counts too, so a black-screen program is never mistaken for a desktop
-/// (which would be signed out without the safe close).
+/// Session ids running the black-screen launcher: the launcher program (an
+/// older copy renamed by an update too), or a session still running the
+/// VBScript launcher of an earlier version, so a black-screen program is never
+/// mistaken for a desktop (which would be signed out without the safe close).
 pub fn kiosk_sessions_blocking() -> Vec<u32> {
     #[cfg(windows)]
     {
         let mut ids: Vec<u32> = crate::win::processes()
             .into_iter()
-            .filter(|(_, exe)| exe.eq_ignore_ascii_case("wscript.exe"))
-            .filter_map(|(pid, _)| {
-                let session = crate::win::session_of(pid)?;
-                match crate::win::command_line(pid) {
-                    Some(line) => line.to_lowercase().contains("app-shell.vbs").then_some(session),
-                    None => Some(session),
-                }
-            })
+            .filter(|(pid, exe)| exe.to_lowercase().starts_with("access-portal-shell") || runs_script_launcher(*pid, exe))
+            .filter_map(|(pid, _)| crate::win::session_of(pid))
             .collect();
         ids.sort_unstable();
         ids.dedup();

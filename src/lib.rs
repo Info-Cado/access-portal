@@ -142,6 +142,9 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         .await
         .context("updating the database")?;
 
+    // Restricted accounts of an earlier version move to the current launcher.
+    tokio::spawn(host::update_launcher());
+
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);
 
