@@ -19,7 +19,8 @@
 //! must run as an administrator for this to work.
 //!
 //! Everything here calls Windows directly (see `win.rs`); only "Fix everything"
-//! (`host_setup.ps1`) and the launcher's closer still use PowerShell.
+//! (`host_setup.ps1`) and the launcher's closer still use PowerShell. The
+//! launcher itself is a small program of its own (`launcher/main.rs`).
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -82,10 +83,10 @@ fn remember(win_username: &str, mode: Result<String>) -> Result<String> {
 pub async fn set_desktop_mode(win_username: &str, full: bool, launch: Option<&Launch>) -> Result<String> {
     let launch = if full { None } else { launch };
     #[cfg(windows)]
-    if launch.is_some() {
+    if !full {
         // Once per run is enough (it also sets the folder's permissions).
         static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        let present = shell_dir().join("app-shell.vbs").exists() && shell_dir().join("app-close.ps1").exists();
+        let present = shell_dir().join(LAUNCHER_EXE).exists() && shell_dir().join("app-close.ps1").exists();
         if !(present && INSTALLED.load(std::sync::atomic::Ordering::Relaxed)) {
             blocking(install_launcher_files).await??;
             INSTALLED.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -108,6 +109,22 @@ pub struct Launch {
 /// The Miracle accounting program: opened on the app's company folder and
 /// closed the way Miracle needs (see CLOSER_PS1).
 pub const PROFILE_MIRACLE: &str = "miracle";
+
+/// Fail early, before an account is made for it, when a program can't be set
+/// up: it isn't there, or the launcher can't be put in place.
+pub async fn check_program(launch: Option<&Launch>) -> Result<()> {
+    #[cfg(windows)]
+    if let Some(launch) = launch.filter(|l| !l.program.is_empty()).cloned() {
+        blocking(move || {
+            install_launcher_files()?;
+            imp::resolve_launch(&launch).map(|_| ())
+        })
+        .await??;
+    }
+    #[cfg(not(windows))]
+    let _ = launch;
+    Ok(())
+}
 
 /// Create a local Windows account for a portal user: a standard user in the
 /// "Portal RDP Users" group, password never expires, restricted.
@@ -257,11 +274,10 @@ pub async fn check_password(name: &str, password: &str) -> Result<bool> {
 /// the one the PowerShell scripts had before.
 #[cfg(windows)]
 mod imp {
-    use super::{shell_dir, AccountChanges, Launch};
+    use super::{old_shell_dir, shell_dir, AccountChanges, Launch, LAUNCHER_EXE, SCRIPT_LAUNCHER};
     use crate::win::{self, Hive, Key, UserInfo};
     use anyhow::{anyhow, bail, Result};
     use serde_json::{json, Value};
-    use std::path::PathBuf;
 
     pub const PORTAL_GROUP: &str = "Portal RDP Users";
     const NOT_ADMIN: &str = "The portal is not running as an administrator, so it cannot read or change Windows accounts.";
@@ -433,6 +449,70 @@ mod imp {
     // Home delivers but refuses to launch an RDP "alternate shell", so the
     // launch is done through the account's own shell, which Home does run.
     const OLD_SHELL: &str = r"*\access-portal\*-shell.vbs*";
+    /// The script this launcher replaced.
+    const SCRIPT_SHELL: &str = r"*\app-shell.vbs*";
+
+    /// Whether a Shell value is one of ours, of any version.
+    fn our_shell(shell: &str) -> bool {
+        like(shell, OLD_SHELL) || like(shell, SCRIPT_SHELL) || like(shell, &format!(r"*\{LAUNCHER_EXE}*"))
+    }
+
+    /// The Shell value that starts the launcher. Windows opens the desktop when
+    /// it can't start the Shell program itself (a launcher removed or blocked
+    /// by an antivirus), so the program named is one Windows always has, which
+    /// then starts the launcher: without it the screen stays black. Windows
+    /// also opens the desktop for a value longer than [`SHELL_LIMIT`].
+    fn launcher_shell() -> String {
+        let windows = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        format!("{windows}\\System32\\conhost.exe --headless \"{}\"", shell_dir().join(LAUNCHER_EXE).display())
+    }
+
+    const SHELL_LIMIT: usize = 259;
+
+    /// Point an account still set up with an earlier version's launcher (the
+    /// script, or the program under ProgramData: exactly this portal's) at the
+    /// launcher; its program settings stay. A session already open keeps the
+    /// one it runs.
+    pub fn move_to_launcher(name: &str, portal_user: bool) -> Result<bool> {
+        let Some(user) = win::user_info(name)? else { return Ok(false) };
+        // Other accounts' settings are never opened: loading them while their
+        // owner signs in could give that sign-in a temporary profile.
+        if !portal_user && !portal_sids()?.unwrap_or_default().contains(&user.sid) {
+            return Ok(false);
+        }
+        if builtin(&user.sid) || !win::has_profile(&user.sid) {
+            return Ok(false);
+        }
+        let dir = win::profile_path(&user.sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?;
+        let Some(hive) = Hive::open(&user.sid, &dir)? else {
+            bail!("Could not open the settings of {name}.");
+        };
+        move_shell(hive.root())
+    }
+
+    fn move_shell(root: &Key) -> Result<bool> {
+        let Some(k) = root.open_sub(WINLOGON, true)? else { return Ok(false) };
+        let shell = k.get_string("Shell").unwrap_or_default().to_lowercase();
+        let old = [SCRIPT_LAUNCHER, LAUNCHER_EXE]
+            .iter()
+            .any(|file| shell.contains(&old_shell_dir().join(file).display().to_string().to_lowercase()));
+        if !old {
+            return Ok(false);
+        }
+        // Without the mark the launcher would take the account for one that was
+        // given a full desktop again.
+        root.create_sub(MARKER)?.set_dword("Restricted", 1)?;
+        k.set_string("Shell", &launcher_shell())?;
+        Ok(true)
+    }
+
+    /// Whether a signed-in account has a program set.
+    pub fn has_program(name: &str) -> Result<bool> {
+        let Some(user) = win::user_info(name)? else { return Ok(false) };
+        let key = Key::open(windows_sys::Win32::System::Registry::HKEY_USERS, &format!(r"{}\{MARKER}", user.sid), false)?;
+        Ok(key.and_then(|k| k.get_string("Program")).is_some_and(|p| !p.is_empty()))
+    }
+
     const MARKER: &str = r"Software\AccessPortal";
     const WINLOGON: &str = r"Software\Microsoft\Windows NT\CurrentVersion\Winlogon";
     const EXPLORER: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
@@ -500,35 +580,23 @@ mod imp {
         // Lean sessions, for accounts the portal manages (see `lean`).
         let managed = !is_admin && portal_sids()?.unwrap_or_default().iter().any(|s| s == sid);
 
-        let profile_dir = if win::has_profile(sid) {
-            win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?
-        } else {
-            // Never signed in, so nothing has been set: Windows would give a full desktop.
-            if action != "app" {
-                return Ok("full".into());
-            }
-            let made = win::create_profile(sid, name)?;
-            win::profile_path(sid).unwrap_or(made)
-        };
-
+        // Never signed in, so nothing has been set: Windows would give a full desktop.
+        let signed_in_before = win::has_profile(sid);
+        if !signed_in_before && action != "app" {
+            return Ok("full".into());
+        }
         // The account's settings: already open if it is signed in, else its file.
-        let Some(hive) = Hive::open(sid, &profile_dir)? else {
-            bail!("Could not open the settings of {name}.");
+        let open = || {
+            let profile_dir = if signed_in_before {
+                win::profile_path(sid).ok_or_else(|| anyhow!("Could not open the settings of {name}."))?
+            } else {
+                let made = win::create_profile(sid, name)?;
+                win::profile_path(sid).unwrap_or(made)
+            };
+            Hive::open(sid, &profile_dir)?.ok_or_else(|| anyhow!("Could not open the settings of {name}."))
         };
+        let hive = change(action, launch, open, Hive::root)?;
         let root = hive.root();
-        if action == "app" || action == "full" {
-            if let Some(k) = root.open_sub(WINLOGON, true)? {
-                let current = k.get_string("Shell").unwrap_or_default();
-                if like(&current, OLD_SHELL) || like(&current, r"*\app-shell.vbs*") {
-                    k.delete_value("Shell")?;
-                }
-            }
-        }
-        if action == "app" {
-            restrict(root, launch)?;
-        } else if action == "full" {
-            unrestrict(root)?;
-        }
         if managed && (action == "app" || action == "full") {
             lean(root)?;
         }
@@ -543,7 +611,123 @@ mod imp {
         Ok(mode.into())
     }
 
-    fn restrict(root: &Key, launch: Option<&Launch>) -> Result<()> {
+    /// The program to set up, checked: it and the launcher are there.
+    fn check_launch(action: &str, launch: Option<&Launch>) -> Result<Option<Program>> {
+        let Some(launch) = launch.filter(|l| action == "app" && !l.program.is_empty()) else { return Ok(None) };
+        let program = resolve_launch(launch)?;
+        let launcher = shell_dir().join(LAUNCHER_EXE);
+        if !launcher.exists() {
+            bail!("The launcher {} is missing.", launcher.display());
+        }
+        if launcher_shell().encode_utf16().count() > SHELL_LIMIT {
+            bail!("The launcher's folder name is too long for Windows: {}", launcher.display());
+        }
+        Ok(Some(program))
+    }
+
+    /// Check, then open the account's settings and change them. Nothing is
+    /// opened or touched for a program that isn't there (a typing slip, a
+    /// network drive that is away): the account stays exactly as it was.
+    fn change<S>(action: &str, launch: Option<&Launch>, open: impl FnOnce() -> Result<S>, root: fn(&S) -> &Key) -> Result<S> {
+        let program = check_launch(action, launch)?;
+        let settings = open()?;
+        apply(root(&settings), action, program.as_ref())?;
+        Ok(settings)
+    }
+
+    fn apply(root: &Key, action: &str, program: Option<&Program>) -> Result<()> {
+        match action {
+            "app" => restrict(root, program),
+            "full" => {
+                remove_shell(root)?;
+                unrestrict(root)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Take our launcher out of the account's Shell; any other shell stays.
+    fn remove_shell(root: &Key) -> Result<()> {
+        if let Some(k) = root.open_sub(WINLOGON, true)? {
+            if our_shell(&k.get_string("Shell").unwrap_or_default()) {
+                k.delete_value("Shell")?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a restricted account is to run.
+    pub struct Program {
+        program: String,
+        args: String,
+        dir: String,
+        profile: String,
+    }
+
+    /// Turn an app's program setting into what the launcher starts; an error
+    /// when the program (or shortcut) isn't there.
+    pub fn resolve_launch(launch: &Launch) -> Result<Program> {
+        // A shortcut (such as one Miracle makes for a company folder) is opened
+        // here, as administrator, so the account needs no access to wherever the
+        // shortcut file lives; its target, arguments and folder are what it runs.
+        let mut program = launch.program.trim().trim_matches('"').to_string();
+        let mut args = String::new();
+        let mut dir = String::new();
+        if program.to_lowercase().ends_with(".lnk") {
+            if !std::path::Path::new(&program).exists() {
+                bail!("The shortcut '{program}' does not exist.");
+            }
+            (program, args, dir) = win::resolve_shortcut(std::path::Path::new(&program))?;
+        }
+        if program.is_empty() || !std::path::Path::new(&program).is_file() {
+            bail!("The program '{program}' does not exist.");
+        }
+        let kind = std::path::Path::new(&program).extension().and_then(|e| e.to_str()).unwrap_or_default().to_lowercase();
+        if !["exe", "com", "bat", "cmd"].contains(&kind.as_str()) {
+            bail!("'{program}' is not a program (.exe, .com, .bat or .cmd).");
+        }
+        for folder in [dir.as_str(), launch.work_dir.as_deref().unwrap_or_default()] {
+            if !folder.is_empty() && !std::path::Path::new(folder).is_dir() {
+                bail!("The folder '{folder}' does not exist.");
+            }
+        }
+        if dir.is_empty() {
+            dir = std::path::Path::new(&program).parent().map(|p| p.display().to_string()).unwrap_or_default();
+        }
+        // Miracle opens a company folder given as its third argument (what its
+        // own "create shortcut" writes), so miracle.exe plus the app's data
+        // folder is enough; a shortcut's own arguments win when there are some.
+        let profile = launch.profile.clone().unwrap_or_default();
+        if let Some(work) = launch.work_dir.as_deref().filter(|w| !w.is_empty()) {
+            if profile.eq_ignore_ascii_case("miracle") && args.is_empty() {
+                args = format!("02 \"0\" \"{}\"", work.trim_end_matches('\\'));
+            }
+        }
+        Ok(Program { program, args, dir, profile })
+    }
+
+    /// Write the launcher's settings, all or none: a new program must never
+    /// run with another one's arguments or folder.
+    fn write_settings(key: &Key, values: &[(&str, &str)], set: impl Fn(&Key, &str, &str) -> Result<()>) -> Result<()> {
+        let before: Vec<_> = values.iter().map(|(name, _)| (*name, key.get_string(name))).collect();
+        for (name, value) in values {
+            if let Err(e) = set(key, name, value) {
+                for (name, old) in before {
+                    let restored = match old {
+                        Some(old) => key.set_string(name, &old),
+                        None => key.delete_value(name),
+                    };
+                    if let Err(back) = restored {
+                        tracing::error!("could not restore {name}: {back:#}");
+                    }
+                }
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    fn restrict(root: &Key, program: Option<&Program>) -> Result<()> {
         root.create_sub(MARKER)?.set_dword("Restricted", 1)?;
         let k = root.create_sub(EXPLORER)?;
         for v in ["NoRun", "NoControlPanel", "NoWinKeys", "NoViewContextMenu", "DisallowRun"] {
@@ -564,54 +748,31 @@ mod imp {
         root.create_sub(CMD_POLICY)?.set_dword("DisableCMD", 2)?;
 
         // With a program, the account's shell becomes the launcher (black screen,
-        // just that program). Without one, no custom shell: a plain locked desktop.
-        let winlogon = root.create_sub(WINLOGON)?;
-        let Some(launch) = launch.filter(|l| !l.program.is_empty()) else {
+        // just that program). An account that never had one gets no custom shell:
+        // a plain locked desktop. One that had a program and has none now keeps
+        // the launcher, which says so and signs out: it never gets a desktop.
+        // (Switching to Full desktop ends that.)
+        let Some(program) = program else {
+            let shell = root.open_sub(WINLOGON, false)?.and_then(|k| k.get_string("Shell")).unwrap_or_default();
+            let had = our_shell(&shell)
+                || root.open_sub(MARKER, false)?.and_then(|k| k.get_string("Program")).is_some_and(|p| !p.is_empty());
             if let Some(m) = root.open_sub(MARKER, true)? {
                 for v in ["Program", "Args", "WorkDir", "Profile"] {
                     m.delete_value(v)?;
                 }
             }
+            if had {
+                root.create_sub(WINLOGON)?.set_string("Shell", &launcher_shell())?;
+            }
             return Ok(());
         };
-        // A shortcut (such as one Miracle makes for a company folder) is opened
-        // here, as administrator, so the account needs no access to wherever the
-        // shortcut file lives; its target, arguments and folder are what it runs.
-        let mut program = launch.program.trim().trim_matches('"').to_string();
-        let mut args = String::new();
-        let mut dir = String::new();
-        if program.to_lowercase().ends_with(".lnk") {
-            if !std::path::Path::new(&program).exists() {
-                bail!("The shortcut '{program}' does not exist.");
-            }
-            (program, args, dir) = win::resolve_shortcut(std::path::Path::new(&program))?;
-        }
-        if program.is_empty() || !std::path::Path::new(&program).exists() {
-            bail!("The program '{program}' does not exist.");
-        }
-        if dir.is_empty() {
-            dir = std::path::Path::new(&program).parent().map(|p| p.display().to_string()).unwrap_or_default();
-        }
-        // Miracle opens a company folder given as its third argument (what its
-        // own "create shortcut" writes), so miracle.exe plus the app's data
-        // folder is enough; a shortcut's own arguments win when there are some.
-        let profile = launch.profile.clone().unwrap_or_default();
-        if let Some(work) = launch.work_dir.as_deref().filter(|w| !w.is_empty()) {
-            if profile.eq_ignore_ascii_case("miracle") && args.is_empty() {
-                args = format!("02 \"0\" \"{}\"", work.trim_end_matches('\\'));
-            }
-        }
-        let launcher: PathBuf = shell_dir().join("app-shell.vbs");
-        if !launcher.exists() {
-            bail!("The launcher {} is missing.", launcher.display());
-        }
-        let m = root.create_sub(MARKER)?;
-        m.set_string("Program", &program)?;
-        m.set_string("Args", &args)?;
-        m.set_string("WorkDir", &dir)?;
-        m.set_string("Profile", &profile)?;
-        winlogon.set_string("Shell", &format!("wscript.exe \"{}\"", launcher.display()))?;
-        Ok(())
+        write_settings(
+            &root.create_sub(MARKER)?,
+            &[("Program", &program.program), ("Args", &program.args), ("WorkDir", &program.dir), ("Profile", &program.profile)],
+            |key, name, value| key.set_string(name, value),
+        )?;
+        // Last, over the old value: the account is never without a shell.
+        root.create_sub(WINLOGON)?.set_string("Shell", &launcher_shell())
     }
 
     /// Remove exactly what [`restrict`] sets; other settings of the account stay
@@ -653,6 +814,194 @@ mod imp {
         Ok(())
     }
 
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
+
+        /// A scratch copy of an account's settings, removed when dropped.
+        struct Scratch(String, Key);
+        impl Scratch {
+            fn new(name: &str) -> Self {
+                let path = format!(r"Software\AccessPortalTest-{name}-{}", std::process::id());
+                let key = Key::create(HKEY_CURRENT_USER, &path).unwrap();
+                Scratch(path, key)
+            }
+            fn get(&self, key: &str, value: &str) -> Option<String> {
+                self.1.open_sub(key, false).unwrap().and_then(|k| k.get_string(value))
+            }
+            fn restricted(&self) -> bool {
+                self.1.open_sub(SYSTEM, false).unwrap().and_then(|k| k.get_dword("DisableTaskMgr")) == Some(1)
+            }
+        }
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                if let Ok(Some(software)) = Key::open(HKEY_CURRENT_USER, "Software", true) {
+                    let _ = software.delete_tree(self.0.trim_start_matches(r"Software\"));
+                }
+            }
+        }
+
+        fn program(name: &str) -> Program {
+            let windows = std::env::var("SystemRoot").unwrap();
+            resolve_launch(&Launch { program: format!(r"{windows}\System32\{name}"), ..Default::default() }).unwrap()
+        }
+
+        #[test]
+        fn a_program_that_is_not_there_is_refused() {
+            for path in [r"C:\no\such\program.exe", r"\\no-such-host.invalid\share\program.exe", r"C:\no\such\shortcut.lnk"] {
+                let launch = Launch { program: path.into(), ..Default::default() };
+                let error = resolve_launch(&launch).err().expect(path).to_string();
+                assert!(error.contains("does not exist"), "{error}");
+            }
+        }
+
+        #[test]
+        fn the_shell_value_is_one_windows_runs_and_we_recognise() {
+            let shell = launcher_shell();
+            assert!(shell.encode_utf16().count() <= SHELL_LIMIT, "{shell}");
+            assert!(shell.to_lowercase().contains(r#"\system32\conhost.exe --headless ""#), "{shell}");
+            assert!(our_shell(&shell), "{shell}");
+        }
+
+        #[test]
+        fn desktop_and_program_and_back() {
+            let account = Scratch::new("switch");
+            let root = &account.1;
+            restrict(root, Some(&program("charmap.exe"))).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            assert!(account.get(MARKER, "Program").unwrap().ends_with("charmap.exe"));
+            restrict(root, Some(&program("notepad.exe"))).unwrap();
+            assert!(account.get(MARKER, "Program").unwrap().ends_with("notepad.exe"));
+
+            remove_shell(root).unwrap();
+            unrestrict(root).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), None);
+            assert_eq!(account.get(MARKER, "Program"), None);
+            assert!(!account.restricted());
+
+            restrict(root, Some(&program("charmap.exe"))).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            assert!(account.restricted());
+
+            // The program taken away: the launcher stays, never a desktop.
+            restrict(root, None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            assert_eq!(account.get(MARKER, "Program"), None);
+            assert!(account.restricted());
+        }
+
+        #[test]
+        fn a_refused_program_leaves_the_account_as_it_was() {
+            let account = Scratch::new("refused");
+            let windows = std::env::var("SystemRoot").unwrap();
+            let charmap = format!(r"{windows}\System32\charmap.exe");
+            let opened = std::cell::Cell::new(0);
+            let set_up = |program: &str, work_dir: Option<&str>| {
+                let launch = Launch { program: program.into(), work_dir: work_dir.map(str::to_owned), ..Default::default() };
+                let open = || {
+                    opened.set(opened.get() + 1);
+                    Ok(&account.1)
+                };
+                change("app", Some(&launch), open, |key| *key).map(|_| ())
+            };
+            let settings = || (account.get(WINLOGON, "Shell"), account.get(MARKER, "Program"), account.restricted());
+            let refused = [r"C:\no\such\program.exe", r"C:\Windows", r"C:\Windows\win.ini"];
+            // Never restricted: nothing is opened or written.
+            for bad in refused {
+                assert!(set_up(bad, None).is_err(), "{bad}");
+            }
+            assert!(set_up(&charmap, Some(r"C:\no\such\folder")).is_err());
+            assert_eq!((opened.get(), settings()), (0, (None, None, false)));
+            // Set up, then a slip: the old program stays.
+            set_up(&charmap, None).unwrap();
+            let before = settings();
+            assert!(set_up(refused[0], None).is_err());
+            assert_eq!((opened.get(), settings()), (1, before));
+        }
+
+        #[test]
+        fn a_folder_with_spaces_other_letters_and_a_last_backslash() {
+            let folder = std::env::temp_dir().join(format!("ap કંપની 1 {}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let work = format!(r"{}\", folder.display());
+            let windows = std::env::var("SystemRoot").unwrap();
+            let launch = Launch {
+                program: format!(r#" "{windows}\System32\charmap.exe" "#),
+                work_dir: Some(work),
+                profile: Some("miracle".into()),
+            };
+            let program = resolve_launch(&launch).unwrap();
+            assert_eq!(program.args, format!("02 \"0\" \"{}\"", folder.display()));
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+
+        #[test]
+        fn an_account_that_lost_its_program_keeps_the_launcher() {
+            let account = Scratch::new("lost");
+            let root = &account.1;
+            restrict(root, Some(&program("charmap.exe"))).unwrap();
+            apply(root, "app", None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            assert_eq!(account.get(MARKER, "Program"), None);
+            assert!(account.restricted());
+            // And again: still no desktop.
+            apply(root, "app", None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+            // A full desktop ends it; restricting then is a locked desktop.
+            apply(root, "full", None).unwrap();
+            apply(root, "app", None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell"), None);
+            assert!(account.restricted());
+        }
+
+        #[test]
+        fn only_this_portals_old_launchers_are_moved() {
+            let account = Scratch::new("move");
+            let root = &account.1;
+            let shell = root.create_sub(WINLOGON).unwrap();
+            let script = format!(r#"wscript.exe //B "{}""#, old_shell_dir().join(SCRIPT_LAUNCHER).display());
+            let program_data = format!(r#"C:\Windows\System32\conhost.exe --headless "{}""#, old_shell_dir().join(LAUNCHER_EXE).display());
+            for old in [script, program_data] {
+                shell.set_string("Shell", &old).unwrap();
+                assert!(move_shell(root).unwrap(), "{old}");
+                assert_eq!(account.get(WINLOGON, "Shell"), Some(launcher_shell()));
+                assert_eq!(root.open_sub(MARKER, false).unwrap().and_then(|k| k.get_dword("Restricted")), Some(1));
+            }
+            for other in ["explorer.exe", r#"wscript.exe "D:\other\app-shell.vbs""#, launcher_shell().as_str()] {
+                shell.set_string("Shell", other).unwrap();
+                assert!(!move_shell(root).unwrap(), "{other}");
+                assert_eq!(account.get(WINLOGON, "Shell").as_deref(), Some(other));
+            }
+        }
+
+        #[test]
+        fn a_shell_that_is_not_ours_is_left_on_a_locked_desktop() {
+            let account = Scratch::new("foreign");
+            account.1.create_sub(WINLOGON).unwrap().set_string("Shell", "other.exe").unwrap();
+            restrict(&account.1, None).unwrap();
+            assert_eq!(account.get(WINLOGON, "Shell").as_deref(), Some("other.exe"));
+        }
+
+        #[test]
+        fn settings_are_written_all_or_none() {
+            let account = Scratch::new("undo");
+            let key = account.1.create_sub(MARKER).unwrap();
+            key.set_string("Program", "old.exe").unwrap();
+            key.set_string("Args", "old").unwrap();
+            let result = write_settings(&key, &[("Program", "new.exe"), ("Args", "new"), ("WorkDir", "new"), ("Profile", "new")], |key, name, value| {
+                if name == "WorkDir" {
+                    bail!("the registry refused");
+                }
+                key.set_string(name, value)
+            });
+            assert!(result.is_err());
+            assert_eq!(key.get_string("Program").as_deref(), Some("old.exe"));
+            assert_eq!(key.get_string("Args").as_deref(), Some("old"));
+            assert_eq!(key.get_string("WorkDir"), None);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -735,78 +1084,17 @@ pub fn sign_out_blocking(win_username: &str) -> usize {
     }
 }
 
-/// The black-screen launcher, set as a restricted account's shell. It starts the
-/// account's program (HKCU\Software\AccessPortal: Program, Args, WorkDir),
+/// The black-screen launcher, set as a restricted account's shell (see
+/// launcher/main.rs, built by build.rs). It starts the account's program,
 /// watches for the portal's close request and runs app-close.ps1 when one comes,
 /// and signs the session out once the program has closed.
-const LAUNCHER_VBS: &str = r##"Option Explicit
-Dim sh, fso, here, prog, args, work, profile, cmd, ex, req, closer, started, asked, stamp, logPath, helper
-Set sh = CreateObject("WScript.Shell")
-Set fso = CreateObject("Scripting.FileSystemObject")
-' A short log in the user's own temp folder, for diagnosing (admins can read it).
-logPath = sh.ExpandEnvironmentStrings("%TEMP%") & "\access-portal-launcher.log"
-Sub Note(text)
-  On Error Resume Next
-  Dim f
-  Set f = fso.OpenTextFile(logPath, 8, True)
-  f.WriteLine Now & "  " & text
-  f.Close
-End Sub
-prog = ""
-args = ""
-work = ""
-profile = ""
-On Error Resume Next
-prog = sh.RegRead("HKCU\Software\AccessPortal\Program")
-args = sh.RegRead("HKCU\Software\AccessPortal\Args")
-work = sh.RegRead("HKCU\Software\AccessPortal\WorkDir")
-profile = sh.RegRead("HKCU\Software\AccessPortal\Profile")
-On Error GoTo 0
-If profile = "" Then profile = "generic"
-If prog = "" Then
-  sh.Run "explorer.exe"
-  WScript.Quit
-End If
-If work <> "" Then sh.CurrentDirectory = work
-cmd = """" & prog & """"
-If args <> "" Then cmd = cmd & " " & args
-' The portal asks for a safe close by writing this file (only admins can write
-' there); app-close.ps1 then walks the program through its own exit.
-here = fso.GetParentFolderName(WScript.ScriptFullName)
-req = here & "\close\" & LCase(sh.ExpandEnvironmentStrings("%USERNAME%")) & ".req"
-closer = here & "\app-close.ps1"
-started = Now
-asked = ""
-Set ex = sh.Exec(cmd)
-Note "started " & cmd & " (pid " & ex.ProcessID & ", profile " & profile & ")"
-Do While ex.Status = 0
-  WScript.Sleep 250
-  If fso.FileExists(req) Then
-    stamp = CStr(fso.GetFile(req).DateLastModified)
-    If CDate(stamp) >= started And stamp <> asked Then
-      asked = stamp
-      Note "close requested (" & stamp & "): running app-close.ps1"
-      ' Exec, not Run: Run goes through the shell, which refuses programs the
-      ' account's restrictions block (powershell is one); conhost --headless
-      ' keeps the closer's console from showing.
-      On Error Resume Next
-      Set helper = sh.Exec("conhost.exe --headless powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File """ & closer & """ -ProcessId " & ex.ProcessID & " -AppProfile " & profile)
-      If Err.Number <> 0 Then
-        Note "could not start app-close.ps1: " & Err.Description
-        Err.Clear
-      Else
-        Do While helper.Status = 0
-          WScript.Sleep 300
-        Loop
-        Note "app-close.ps1 finished (exit " & helper.ExitCode & ")"
-      End If
-      On Error GoTo 0
-    End If
-  End If
-Loop
-Note "program closed: signing out"
-' The program has closed: end the session.
-sh.Run "shutdown.exe /l", 0, False"##;
+#[cfg_attr(not(windows), allow(dead_code))]
+const LAUNCHER_EXE: &str = "access-portal-shell.exe";
+#[cfg(windows)]
+const LAUNCHER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/access-portal-shell.exe"));
+/// The VBScript launcher of earlier versions.
+#[cfg_attr(not(windows), allow(dead_code))]
+const SCRIPT_LAUNCHER: &str = "app-shell.vbs";
 
 /// Closes the program the way a person would, so it shuts down cleanly (an
 /// accounting program killed with its tables open can corrupt them). If the
@@ -854,34 +1142,313 @@ if ($AppProfile -eq 'miracle') {
   [void][ApClose]::PostMessage($h, 0x10, [IntPtr]::Zero, [IntPtr]::Zero)
 }"##;
 
-/// The folder holding the launcher: readable by every user, writable by admins.
+/// The folder holding the launcher, under Program Files: ordinary users can't
+/// create anything there, and application rules allow programs to run from it.
 fn shell_dir() -> std::path::PathBuf {
+    std::env::var_os("ProgramFiles")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| r"C:\Program Files".into())
+        .join("AccessPortal")
+        .join("Shell")
+}
+
+/// Where earlier versions put their launcher. Sessions still running one watch
+/// for close requests there, and accounts may still point at it.
+fn old_shell_dir() -> std::path::PathBuf {
     std::env::var_os("ProgramData")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| r"C:\ProgramData".into())
         .join("AccessPortal-Shell")
 }
 
-/// Write the launcher, its closer and the close-request folder.
+/// What an account moved to this launcher is remembered by.
+#[cfg(windows)]
+const MOVED: &str = "accounts-moved";
+
+/// Whether this portal could have put the launcher there: it runs as an
+/// administrator, or the launcher is there.
+pub fn can_install_launcher() -> bool {
+    #[cfg(windows)]
+    {
+        crate::win::is_elevated() || shell_dir().join(LAUNCHER_EXE).exists()
+    }
+    #[cfg(not(windows))]
+    false
+}
+
+/// The argument with which the launcher does nothing and exits at once.
+#[cfg(windows)]
+const SELF_CHECK: &str = "--self-check";
+
+/// Make sure the launcher can be started before a program account connects:
+/// it is there, it is ours, users may run it and it starts. One that fails is
+/// installed again, once. A good answer is remembered for a short while.
+pub async fn launcher_ready() -> Result<()> {
+    #[cfg(windows)]
+    {
+        blocking(|| {
+            // Whoever may change the folder above could swap the whole folder.
+            let dir = shell_dir();
+            ready_in(&dir, LAUNCHER, dir.parent(), install_launcher_files)
+        })
+        .await?
+    }
+    #[cfg(not(windows))]
+    Ok(())
+}
+
+#[cfg(windows)]
+fn ready_in(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    above: Option<&std::path::Path>,
+    reinstall: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    use std::time::{Instant, SystemTime};
+    type Good = (std::path::PathBuf, Instant, u64, SystemTime);
+    static GOOD: std::sync::Mutex<Option<Good>> = std::sync::Mutex::new(None);
+    const REMEMBERED: std::time::Duration = std::time::Duration::from_secs(30);
+    let exe = dir.join(LAUNCHER_EXE);
+    let stamp = || std::fs::metadata(&exe).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    // Permissions don't change a file's time, so they are read every time.
+    let runnable = || {
+        let admins_only = |path: &std::path::Path| crate::win::access(path).is_some_and(|a| a.admins_only);
+        crate::win::access(&exe).is_some_and(|a| a.admins_only && a.users_run)
+            && admins_only(dir)
+            && above.is_none_or(admins_only)
+            && admins_only(&dir.join("app-close.ps1"))
+            && admins_only(&dir.join("close"))
+    };
+    let good = GOOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if let (Some((path, at, len, modified)), Some(now)) = (good, stamp()) {
+        if path == exe && at.elapsed() < REMEMBERED && (len, modified) == now && runnable() {
+            return Ok(());
+        }
+    }
+    let verify = || -> Result<()> {
+        // Compared first: a file that isn't ours is never run.
+        if !std::fs::read(&exe).with_context(|| format!("reading {}", exe.display()))?.eq(bytes) {
+            bail!("{} is not this version's launcher", exe.display());
+        }
+        if !dir.join("app-close.ps1").exists() {
+            bail!("the launcher's closer is missing");
+        }
+        if !runnable() {
+            bail!("the permissions of {} are not as the portal sets them", exe.display());
+        }
+        self_check(&exe)
+    };
+    if let Err(first) = verify() {
+        tracing::warn!("the launcher failed its check ({first:#}); installing it again");
+        reinstall()?;
+        verify()?;
+    }
+    let found = stamp().map(|(len, modified)| (exe.clone(), Instant::now(), len, modified));
+    *GOOD.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    Ok(())
+}
+
+/// Start the launcher with [`SELF_CHECK`]: an antivirus that blocks it shows up
+/// here.
+#[cfg(windows)]
+fn self_check(exe: &std::path::Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(exe)
+        .arg(SELF_CHECK)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .with_context(|| format!("starting {}", exe.display()))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                bail!("{} did not start properly ({status})", exe.display());
+            }
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            bail!("{} did not answer its check", exe.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Write the launcher, its closer and the close-request folder. Users may read
+/// and run them but never change them.
 #[cfg(windows)]
 fn install_launcher_files() -> Result<()> {
-    use std::os::windows::process::CommandExt;
     let dir = shell_dir();
+    let above = dir.parent().context("the launcher has no folder")?;
+    std::fs::create_dir_all(above).with_context(|| format!("creating {}", above.display()))?;
+    crate::win::protect(above)?;
+    install_into(&dir, LAUNCHER, crate::win::protect)
+}
+
+/// One installation at a time: accounts are set up in parallel, and two of them
+/// replacing the launcher together could leave none.
+#[cfg(any(windows, test))]
+fn install_into(dir: &std::path::Path, launcher: &[u8], protect: impl Fn(&std::path::Path) -> Result<()>) -> Result<()> {
+    static INSTALLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = INSTALLING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    // The folder first: what is then made inside it is already protected.
+    protect(dir)?;
     std::fs::create_dir_all(dir.join("close")).with_context(|| format!("creating {}", dir.display()))?;
-    // Users may read and run the launcher but never change it.
-    let ok = std::process::Command::new("icacls")
-        .arg(&dir)
-        .args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX", "/Q"])
-        .creation_flags(0x0800_0000)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        bail!("Could not set the permissions of {}.", dir.display());
-    }
+    protect(&dir.join("close"))?;
     let crlf = |s: &str| s.replace("\r\n", "\n").replace('\n', "\r\n");
-    std::fs::write(dir.join("app-shell.vbs"), crlf(LAUNCHER_VBS)).context("writing the launcher")?;
+    replace_program(&dir.join(LAUNCHER_EXE), launcher, |from, to| std::fs::rename(from, to)).context("writing the launcher")?;
     std::fs::write(dir.join("app-close.ps1"), crlf(CLOSER_PS1)).context("writing the launcher's closer")?;
+    // Entries set on a file itself (a deny, or a right for somebody) go too.
+    protect(&dir.join(LAUNCHER_EXE))?;
+    protect(&dir.join("app-close.ps1"))?;
     Ok(())
+}
+
+/// Put a program in place, also while its old version is running: Windows lets
+/// a running program be renamed but not overwritten. If the new one can't be
+/// put there, the old one is put back. Old copies are removed once the program
+/// is in place and nobody runs them (at this or a later update).
+#[cfg(any(windows, test))]
+fn replace_program(
+    path: &std::path::Path,
+    bytes: &[u8],
+    rename: impl Fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let once = &rename;
+    // An antivirus may hold a file that was just written for a moment.
+    let rename = |from: &std::path::Path, to: &std::path::Path| {
+        for _ in 0..4 {
+            if rename(from, to).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        rename(from, to)
+    };
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+    let dir = path.parent().context("the launcher has no folder")?;
+    let prefix = format!("{stem}.old-");
+    let old_copies = || -> Result<Vec<std::path::PathBuf>> {
+        let mut copies: Vec<_> = std::fs::read_dir(dir)?
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect();
+        copies.sort(); // named by time: the newest is last
+        Ok(copies)
+    };
+    // An update that stopped half way left no program: put the last one back.
+    if !path.exists() {
+        if let Some(last) = old_copies()?.pop() {
+            rename(&last, path).context("putting the previous version back")?;
+        }
+    }
+    if !std::fs::read(path).is_ok_and(|old| old == bytes) {
+        let new = path.with_extension("new");
+        std::fs::write(&new, bytes)?;
+        // In one step where Windows allows it, so a sign-in never finds no
+        // launcher: a launcher that isn't running is simply replaced, and a
+        // running one keeps a second name, so its first can be taken over.
+        if path.exists() {
+            if once(&new, path).is_ok() {
+                remove_copies(old_copies()?);
+                return Ok(());
+            }
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let kept = dir.join(format!("{prefix}{at}.exe"));
+            if std::fs::hard_link(path, &kept).is_ok() && once(&new, path).is_ok() {
+                remove_copies(old_copies()?);
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&kept);
+        }
+        let mut aside = None;
+        if path.exists() {
+            let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+            let old = dir.join(format!("{prefix}{at}.exe"));
+            rename(path, &old)?;
+            aside = Some(old);
+        }
+        if let Err(e) = rename(&new, path) {
+            if let Some(old) = aside {
+                if let Err(back) = rename(&old, path) {
+                    tracing::error!("could not put the previous launcher back from {}: {back}", old.display());
+                }
+            }
+            return Err(e.into());
+        }
+    }
+    remove_copies(old_copies()?);
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn remove_copies(copies: Vec<std::path::PathBuf>) {
+    for copy in copies {
+        let _ = std::fs::remove_file(copy); // fails while it runs
+    }
+}
+
+/// Run at start: where an earlier version installed its launcher (the VBScript
+/// one, or this program under ProgramData), install the launcher and move the
+/// accounts over. The old files stay: an account that wasn't looked at may
+/// still point at them. Only accounts the portal manages are looked at: members
+/// of its group, and `portal_accounts` (the ones its users sign in as).
+pub async fn update_launcher(portal_accounts: Vec<String>) {
+    #[cfg(windows)]
+    {
+        if !(old_shell_dir().exists() || shell_dir().exists()) || !crate::win::is_elevated() {
+            return;
+        }
+        if let Err(e) = blocking(install_launcher_files).await.and_then(|r| r) {
+            tracing::warn!("updating the launcher: {e:#}");
+            return;
+        }
+        // Once they have all moved, their settings are not opened again, unless
+        // an older version has been here since (it writes its script anew).
+        let moved = shell_dir().join(MOVED);
+        let written = |path: std::path::PathBuf| std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let script = written(old_shell_dir().join(SCRIPT_LAUNCHER));
+        if !old_shell_dir().exists() || written(moved.clone()).is_some_and(|at| script.is_none_or(|s| s < at)) {
+            return;
+        }
+        let names = match blocking(crate::win::user_names).await.and_then(|r| r) {
+            Ok(names) => names,
+            Err(e) => return tracing::warn!("moving accounts to the new launcher: {e:#}"),
+        };
+        let mut all_moved = true;
+        for name in names {
+            let _one_at_a_time = lock_account(&name).await;
+            let who = name.clone();
+            let used = portal_accounts.iter().any(|a| a.eq_ignore_ascii_case(&name));
+            match blocking(move || imp::move_to_launcher(&who, used)).await.and_then(|r| r) {
+                Ok(true) => tracing::info!("moved {name} to the new launcher"),
+                Ok(false) => {}
+                Err(e) => {
+                    all_moved = false;
+                    tracing::warn!("moving {name} to the new launcher: {e:#}");
+                }
+            }
+        }
+        if all_moved {
+            if let Err(e) = std::fs::write(&moved, "") {
+                tracing::warn!("noting that the accounts have moved: {e}");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = portal_accounts;
+}
+
+#[cfg(windows)]
+fn runs_script_launcher(pid: u32, exe: &str) -> bool {
+    exe.eq_ignore_ascii_case("wscript.exe")
+        && crate::win::command_line(pid).is_none_or(|line| line.to_lowercase().contains(SCRIPT_LAUNCHER))
 }
 
 /// How a safe close of a user's black-screen program ended.
@@ -897,10 +1464,15 @@ pub enum SafeClose {
     NotKiosk,
 }
 
-/// Where the portal asks a session's launcher to close its program.
-fn close_request_path(win_username: &str) -> std::path::PathBuf {
-    let base = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\ProgramData".into());
-    base.join("AccessPortal-Shell").join("close").join(format!("{}.req", win_username.to_lowercase()))
+/// Where the portal asks a session's launcher to close its program: the
+/// launcher's folder, and the old one while there is one.
+fn close_request_paths(win_username: &str) -> Vec<std::path::PathBuf> {
+    let name = format!("{}.req", win_username.to_lowercase());
+    let mut paths = vec![shell_dir().join("close").join(&name)];
+    if old_shell_dir().exists() {
+        paths.push(old_shell_dir().join("close").join(name));
+    }
+    paths
 }
 
 /// Ask the launcher in this account's sessions to close its program safely (it
@@ -908,34 +1480,33 @@ fn close_request_path(win_username: &str) -> std::path::PathBuf {
 /// second). Doesn't wait. The request is a file only admins can
 /// write; the launcher acts on each new one once.
 pub fn request_close(win_username: &str) -> std::io::Result<()> {
-    let path = close_request_path(win_username);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    let at = format!("{:?}", std::time::SystemTime::now());
+    for path in close_request_paths(win_username) {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, &at)?;
     }
-    std::fs::write(&path, format!("{:?}", std::time::SystemTime::now()))
+    Ok(())
 }
 
 fn clear_close_request(win_username: &str) {
-    let _ = std::fs::remove_file(close_request_path(win_username));
+    for path in close_request_paths(win_username) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
-/// Session ids running the black-screen launcher: a `wscript.exe` whose
-/// command line names app-shell.vbs. A wscript.exe whose command line can't be
-/// read counts too, so a black-screen program is never mistaken for a desktop
-/// (which would be signed out without the safe close).
+/// Session ids running the black-screen launcher: the launcher program (an
+/// older copy renamed by an update too), or a session still running the
+/// VBScript launcher of an earlier version, so a black-screen program is never
+/// mistaken for a desktop (which would be signed out without the safe close).
 pub fn kiosk_sessions_blocking() -> Vec<u32> {
     #[cfg(windows)]
     {
         let mut ids: Vec<u32> = crate::win::processes()
             .into_iter()
-            .filter(|(_, exe)| exe.eq_ignore_ascii_case("wscript.exe"))
-            .filter_map(|(pid, _)| {
-                let session = crate::win::session_of(pid)?;
-                match crate::win::command_line(pid) {
-                    Some(line) => line.to_lowercase().contains("app-shell.vbs").then_some(session),
-                    None => Some(session),
-                }
-            })
+            .filter(|(pid, exe)| exe.to_lowercase().starts_with("access-portal-shell") || runs_script_launcher(*pid, exe))
+            .filter_map(|(pid, _)| crate::win::session_of(pid))
             .collect();
         ids.sort_unstable();
         ids.dedup();
@@ -943,6 +1514,20 @@ pub fn kiosk_sessions_blocking() -> Vec<u32> {
     }
     #[cfg(not(windows))]
     Vec::new()
+}
+
+/// Whether this signed-in account is set up with a program of its own (rather
+/// than a desktop). Unreadable settings count as yes.
+pub fn has_program_blocking(win_username: &str) -> bool {
+    #[cfg(windows)]
+    {
+        imp::has_program(win_username).unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = win_username;
+        false
+    }
 }
 
 /// This account's sessions that run the black-screen launcher.
@@ -1021,10 +1606,11 @@ fn started_miracle(log: &std::path::Path) -> bool {
 pub async fn close_safely(win_username: &str, app: &str, timeout: std::time::Duration) -> SafeClose {
     use std::time::{Duration, Instant};
     let who = win_username.to_string();
-    let Ok((sessions, kiosk, logs)) = blocking(move || {
+    let Ok((sessions, kiosk, logs, unwatched)) = blocking(move || {
         let (sessions, kiosk) = kiosk_sessions_of(&who);
         let logs = launcher_logs(&who, &kiosk);
-        (sessions, kiosk, logs)
+        let unwatched = sessions > 0 && kiosk.is_empty() && has_program_blocking(&who);
+        (sessions, kiosk, logs, unwatched)
     })
     .await
     else {
@@ -1032,6 +1618,12 @@ pub async fn close_safely(win_username: &str, app: &str, timeout: std::time::Dur
     };
     if sessions == 0 {
         return SafeClose::NoSession;
+    }
+    if unwatched {
+        // Its launcher was stopped (by an antivirus, say): the program may still
+        // be open, so this is not a desktop that can be signed out.
+        tracing::warn!("{win_username} has a program but no launcher running; not signing it out");
+        return SafeClose::Busy;
     }
     if kiosk.is_empty() {
         return SafeClose::NotKiosk;
@@ -1651,6 +2243,193 @@ pub fn disk_free(path: &std::path::Path) -> Option<u64> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    use super::*;
+
+    fn folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("ap-install-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn old_copy(dir: &std::path::Path, at: u32, bytes: &[u8]) {
+        std::fs::write(dir.join(LAUNCHER_EXE.replace(".exe", &format!(".old-{at}.exe"))), bytes).unwrap();
+    }
+
+    #[test]
+    fn many_installs_at_once_leave_the_launcher_in_place() {
+        let dir = folder("parallel");
+        let exe = dir.join(LAUNCHER_EXE);
+        for round in 0..100u32 {
+            // Missing on even rounds, outdated on odd ones.
+            if round % 2 == 0 {
+                let _ = std::fs::remove_file(&exe);
+            } else {
+                std::fs::write(&exe, b"outdated").unwrap();
+            }
+            let start = std::sync::Barrier::new(8);
+            std::thread::scope(|s| {
+                for _ in 0..8 {
+                    s.spawn(|| {
+                        start.wait();
+                        install_into(&dir, b"current", |_| Ok(())).unwrap();
+                    });
+                }
+            });
+            assert_eq!(std::fs::read(&exe).unwrap(), b"current", "round {round}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_failed_replacement_puts_the_old_launcher_back() {
+        let dir = folder("undo");
+        let exe = dir.join(LAUNCHER_EXE);
+        std::fs::write(&exe, b"old").unwrap();
+        let failed = replace_program(&exe, b"new", |from, to| {
+            if from.extension().is_some_and(|e| e == "new") {
+                return Err(std::io::Error::other("held by an antivirus"));
+            }
+            std::fs::rename(from, to)
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A launcher in use is replaced, and there is never a moment without one.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_launcher_is_replaced_without_a_gap() {
+        let dir = folder("running");
+        let exe = dir.join(LAUNCHER_EXE);
+        let windows = std::env::var("SystemRoot").unwrap();
+        std::fs::copy(format!(r"{windows}\System32\PING.EXE"), &exe).unwrap();
+        let mut running = std::process::Command::new(&exe)
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let missing = std::thread::scope(|s| {
+            let watch = s.spawn(|| {
+                let mut missing = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    missing += u32::from(!exe.exists());
+                }
+                missing
+            });
+            replace_program(&exe, b"new", |from, to| std::fs::rename(from, to)).unwrap();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            watch.join().unwrap()
+        });
+        assert_eq!(missing, 0);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        running.kill().unwrap();
+        running.wait().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_start_after_a_stop_half_way_restores_the_launcher() {
+        let dir = folder("halfway");
+        let exe = dir.join(LAUNCHER_EXE);
+        old_copy(&dir, 1, b"older");
+        old_copy(&dir, 2, b"previous");
+        // Even when the new one still can't be put there.
+        let failed = replace_program(&exe, b"new", |from, to| {
+            if from.extension().is_some_and(|e| e == "new") {
+                return Err(std::io::Error::other("blocked"));
+            }
+            std::fs::rename(from, to)
+        });
+        assert!(failed.is_err());
+        assert_eq!(std::fs::read(&exe).unwrap(), b"previous");
+        install_into(&dir, b"new", |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod ready_tests {
+    use super::*;
+    use std::time::Instant;
+
+    fn icacls(path: &std::path::Path, args: &[&str]) {
+        assert!(std::process::Command::new("icacls").arg(path).args(args).output().unwrap().status.success());
+    }
+
+    #[test]
+    fn a_launcher_that_cannot_start_is_installed_again_or_refused() {
+        let dir = std::env::temp_dir().join(format!("ap-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exe = dir.join(LAUNCHER_EXE);
+        let installs = std::cell::Cell::new(0);
+        let install = || {
+            installs.set(installs.get() + 1);
+            install_into(&dir, LAUNCHER, crate::win::protect)
+        };
+        let check = || ready_in(&dir, LAUNCHER, None, install);
+        let timed = || {
+            let start = Instant::now();
+            check().unwrap();
+            start.elapsed()
+        };
+
+        println!("missing, installed: {:?}", timed());
+        assert_eq!(installs.get(), 1);
+        println!("remembered: {:?}", timed());
+        assert_eq!(installs.get(), 1);
+
+        std::fs::write(&exe, b"not a program").unwrap();
+        println!("replaced, installed again: {:?}", timed());
+        assert_eq!(installs.get(), 2);
+
+        std::fs::remove_file(&exe).unwrap();
+        check().unwrap();
+        assert_eq!(installs.get(), 3);
+
+        icacls(&exe, &["/deny", "*S-1-5-32-545:(X)"]);
+        check().unwrap();
+        assert_eq!(installs.get(), 4);
+        for path in [&dir, &exe, &dir.join("app-close.ps1"), &dir.join("close")] {
+            assert_eq!(crate::win::access(path), Some(crate::win::Access { admins_only: true, users_run: true }), "{}", path.display());
+        }
+
+        // Somebody else may write, to the file or the folder, or owns it.
+        for (path, args) in [
+            (&exe, ["/grant", "*S-1-5-32-545:(M)"]),
+            (&dir, ["/grant", "*S-1-1-0:(W)"]),
+            (&exe, ["/setowner", "*S-1-5-32-545"]),
+        ] {
+            let before = installs.get();
+            icacls(path, &args);
+            assert!(!crate::win::access(path).unwrap().admins_only, "{args:?}");
+            check().unwrap();
+            assert_eq!(installs.get(), before + 1, "{args:?}");
+            assert!(crate::win::access(path).unwrap().admins_only, "{args:?}");
+        }
+        // A deny that stops nothing is cleared too, not refused for ever.
+        icacls(&dir, &["/deny", "*S-1-5-32-546:(W)"]);
+        std::fs::write(&exe, b"not a program").unwrap();
+        check().unwrap();
+
+        let so_far = installs.get();
+        std::thread::sleep(std::time::Duration::from_secs(31));
+        println!("not remembered any more, unchanged: {:?}", timed());
+        assert_eq!(installs.get(), so_far);
+
+        // It stays broken: refused, after one try.
+        std::fs::write(&exe, b"not a program").unwrap();
+        assert!(ready_in(&dir, LAUNCHER, None, || Ok(())).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

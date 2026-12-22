@@ -237,7 +237,11 @@ async fn create_user(
     };
     check_app_ids(&state, &input.app_ids).await?;
     let win_password = if input.create_windows_account {
-        // The account is made first, so a failure leaves nothing half done.
+        // The program is checked, then the account is made first, so a failure
+        // leaves nothing half done.
+        let mut apps = db::list_apps(&state.pool).await?;
+        apps.retain(|a| input.app_ids.contains(&a.id));
+        host::check_program(pick_launch(apps).as_ref()).await.map_err(host_error)?;
         let password = new_windows_password();
         step(format!("Creating the Windows account {win_username}…"));
         host::create_account(win_username, &password).await.map_err(host_error)?;
@@ -319,6 +323,8 @@ async fn create_windows_account(
     Path(id): Path<i64>,
 ) -> ApiResult {
     let user = existing_user(&state, id).await?;
+    let launch = pick_launch(db::apps_for_user(&state.pool, id).await?);
+    host::check_program(launch.as_ref()).await.map_err(host_error)?;
     let password = new_windows_password();
     step(format!("Creating the Windows account {}…", user.win_username));
     host::create_account(&user.win_username, &password).await.map_err(host_error)?;
@@ -539,10 +545,10 @@ async fn set_desktop_mode(
     Json(input): Json<DesktopSwitch>,
 ) -> ApiResult {
     let user = existing_user(&state, id).await?;
-    // One black-screen program per person: the assigned app that has one. When
-    // restricted, the account opens just this program; its folder is the only
-    // one the account may reach.
-    let launch = pick_launch(db::apps_for_user(&state.pool, id).await?);
+    // One black-screen program per Windows account, whichever portal user of it
+    // has one. When restricted, the account opens just this program; its folder
+    // is the only one the account may reach.
+    let launch = account_launch(&state, &user.win_username).await?;
     step_switch(&user.win_username, input.full);
     let mode = host::set_desktop_mode(&user.win_username, input.full, launch.as_ref())
         .await
@@ -722,7 +728,7 @@ fn pick_launch(apps: Vec<crate::models::App>) -> Option<host::Launch> {
 
 /// The program configured for any portal user that signs in as this Windows
 /// account (several may share it; the first with a program wins).
-async fn account_launch(state: &AppState, name: &str) -> Result<Option<host::Launch>, ApiError> {
+pub(crate) async fn account_launch(state: &AppState, name: &str) -> Result<Option<host::Launch>, ApiError> {
     for user in db::list_users(&state.pool).await? {
         if user.win_username.eq_ignore_ascii_case(name) {
             if let Some(found) = pick_launch(db::apps_for_user(&state.pool, user.id).await?) {
@@ -1273,7 +1279,7 @@ fn step_switch(win_username: &str, full: bool) {
 
 fn busy_message(user: &User) -> String {
     format!(
-        "{}'s app has a window with unsaved work open, so it was left running (closing it now could lose that work). \
+        "{}'s app may have unsaved work open, so it was left running (closing it now could lose that work). \
          Ask them to save and close it, or force the sign-out.",
         user.username
     )
@@ -1326,6 +1332,14 @@ fn check_profile(profile: &str, program: Option<&str>, work_dir: Option<&str>) -
     }
 }
 
+/// The program's folder has to be there (on Windows, where it runs).
+fn check_folder_exists(work_dir: &str) -> Result<(), ApiError> {
+    if cfg!(windows) && !std::path::Path::new(work_dir.trim()).is_dir() {
+        return Err(bad(&format!("The folder {} does not exist on this computer.", work_dir.trim())));
+    }
+    Ok(())
+}
+
 /// A data folder inside a Windows profile (C:\Users\...) can't be used by other
 /// accounts: Windows keeps them out of each profile, so the program falls back
 /// to its own folder. Say so instead of letting it silently misbehave.
@@ -1369,6 +1383,7 @@ async fn create_app(
     }
     if let Some(dir) = opt(&input.work_dir) {
         check_data_folder(dir)?;
+        check_folder_exists(dir)?;
     }
     let profile = check_profile(&input.profile, opt(&input.program), opt(&input.work_dir))?;
     let id = db::create_app(
@@ -1412,6 +1427,7 @@ async fn update_app(
     }
     if let Some(dir) = opt(&input.work_dir) {
         check_data_folder(dir)?;
+        check_folder_exists(dir)?;
     }
     let profile = check_profile(&input.profile, opt(&input.program), opt(&input.work_dir))?;
     if db::app_by_id(&state.pool, id).await?.is_none() {
