@@ -497,6 +497,7 @@ pub async fn sync(pool: &sqlx::SqlitePool, repair: bool) -> anyhow::Result<()> {
         let mine: Vec<App> = db::apps_for_user(pool, user.id).await?.into_iter().filter(is_miracle).collect();
         users.push((user.win_username.clone(), mine));
     }
+    let names: Vec<String> = users.iter().map(|(name, _)| name.clone()).collect();
     let grants = db::backup_grants(pool).await?;
     let folders = db::backup_folders(pool).await?;
     // Nothing to do, and no need to look at any account.
@@ -505,7 +506,9 @@ pub async fn sync(pool: &sqlx::SqlitePool, repair: bool) -> anyhow::Result<()> {
     }
 
     let plan = tokio::task::spawn_blocking(move || plan(&users, &apps, &grants, folders)).await?;
-    let restricted = restricted_accounts(&plan.others).await;
+    // Only the portal restricts accounts, so only its own are asked.
+    let portals: Vec<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    let restricted = restricted_accounts(&plan.others, &portals).await;
     let mut errors = plan.errors.clone();
     for job in plan.jobs {
         if let Err(e) = run_job(pool, &job, &plan.others, &restricted, repair).await {
@@ -698,10 +701,16 @@ fn other_accounts(errors: &mut Vec<String>) -> Vec<(String, String)> {
 
 /// The accounts the portal restricts to one program: they can't use Miracle
 /// outside it, so they need nothing the folder used to give everyone.
+///
+/// Reading this opens the account's settings, which can get in the way of its
+/// sign-in, so only the portal's accounts are asked: those of its users
+/// (`portal_users`, in small letters) and of its Remote Desktop group.
 #[cfg(windows)]
-async fn restricted_accounts(accounts: &[(String, String)]) -> HashSet<String> {
+async fn restricted_accounts(accounts: &[(String, String)], portal_users: &[String]) -> HashSet<String> {
     let mut restricted = HashSet::new();
-    for (name, _) in accounts.iter().filter(|(name, _)| !name.is_empty()) {
+    let group = host::portal_group_sids();
+    let ours = |name: &str, sid: &String| portal_users.contains(&name.to_lowercase()) || group.contains(sid);
+    for (name, _) in accounts.iter().filter(|(name, sid)| !name.is_empty() && ours(name, sid)) {
         match host::desktop_mode_cached(name).await {
             Ok(mode) if mode != "app" => {}
             // Unknown counts as restricted: never open the folder on a guess.

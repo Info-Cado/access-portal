@@ -396,7 +396,8 @@ with a Miracle app write backups but not open the finished ones
 - Administrators keep everything. **To restore**, an administrator opens Miracle
   on the computer and restores as usual; "Run as administrator" is not needed.
 - Accounts of this computer that are not restricted by the portal and have no
-  Miracle app keep what the folder gave everyone. A new account gets it within
+  Miracle app keep what the folder gave everyone. (The portal only looks into
+  the settings of its own accounts to tell.) A new account gets it within
   5 minutes.
 - An account with a Miracle app follows the table above everywhere, also when
   used directly, and even if it could open backups before.

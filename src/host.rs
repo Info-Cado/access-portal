@@ -1152,6 +1152,16 @@ fn shell_dir() -> std::path::PathBuf {
         .join("Shell")
 }
 
+/// The SIDs of the accounts in the portal's Remote Desktop group.
+#[cfg(windows)]
+pub(crate) fn portal_group_sids() -> Vec<String> {
+    let members = crate::win::group_members(imp::PORTAL_GROUP).unwrap_or_else(|e| {
+        tracing::warn!("reading the portal's accounts: {e:#}");
+        None
+    });
+    members.unwrap_or_default().into_iter().map(|(sid, _)| sid).collect()
+}
+
 /// Where earlier versions put their launcher. Sessions still running one watch
 /// for close requests there, and accounts may still point at it.
 fn old_shell_dir() -> std::path::PathBuf {
