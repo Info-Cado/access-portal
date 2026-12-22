@@ -145,6 +145,11 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);
 
+    // A Windows update can leave Remote Desktop accepting nobody. Tried again
+    // later, as the network may not be up yet right after a restart.
+    #[cfg(windows)]
+    tokio::spawn(repair_remote_desktop(pool.clone()));
+
     // Administrators keep everyday access to the apps' data folders.
     match db::list_apps(&pool).await {
         Ok(apps) => {
@@ -223,6 +228,23 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         address,
         data_dir: data_dir.to_path_buf(),
     })
+}
+
+/// Repair RDP Wrapper if nobody can connect after the portal started.
+#[cfg(windows)]
+async fn repair_remote_desktop(pool: sqlx::SqlitePool) {
+    for minutes in [1, 10, 60] {
+        tokio::time::sleep(std::time::Duration::from_secs(minutes * 60)).await;
+        if api::rdp_listening().await {
+            return;
+        }
+        let detail = match tokio::task::spawn_blocking(host::repair_dead_wrapper_blocking).await {
+            Ok(Some(Ok(()))) => "Repaired Remote Desktop: it was not accepting connections".to_string(),
+            Ok(Some(Err(e))) => format!("Could not repair Remote Desktop: {e}"),
+            _ => continue,
+        };
+        activity::admin(&pool, None, &detail).await;
+    }
 }
 
 /// Black-screen sessions already asked to close (logged once, asked every check).

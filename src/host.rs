@@ -1464,6 +1464,9 @@ pub fn set_shadow_policy(ask: bool) {
 /// What this computer needs to serve portal sessions, checked (and with `fix`,
 /// repaired) by `host_setup.ps1`: one JSON object per check.
 pub fn setup_blocking(fix: &[String]) -> anyhow::Result<Vec<serde_json::Value>> {
+    // One fix at a time: the app's own repair and a click must not overlap.
+    static FIXING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _fixing = (!fix.is_empty()).then(|| FIXING.lock().unwrap_or_else(|e| e.into_inner()));
     let action = if fix.is_empty() { "check" } else { "fix" };
     let result = run_setup_script(action, fix, '[').and_then(|v| match v {
         serde_json::Value::Array(list) => Ok(list),
@@ -1487,6 +1490,27 @@ pub fn setup_blocking(fix: &[String]) -> anyhow::Result<Vec<serde_json::Value>> 
         Err(e) => tracing::warn!("setup {action} {}: {e:#}", fix.join(",")),
     }
     result
+}
+
+/// Whether RDP Wrapper is in place but nobody can connect, which is how a
+/// Windows update breaks it. Repairing then disconnects nobody.
+fn wrapper_is_dead(checks: &[serde_json::Value]) -> bool {
+    checks.iter().any(|c| c["id"] == "wrapper" && c["ok"] == false && c["dead"] == true)
+}
+
+/// Repair RDP Wrapper if a Windows update broke it: `None` if there was nothing
+/// to repair, else whether it works now (or what went wrong).
+pub fn repair_dead_wrapper_blocking() -> Option<Result<(), String>> {
+    if !wrapper_is_dead(&setup_blocking(&[]).ok()?) {
+        return None;
+    }
+    let checks = match setup_blocking(&["wrapper".to_string()]) {
+        Ok(checks) => checks,
+        Err(e) => return Some(Err(format!("{e:#}"))),
+    };
+    let wrapper = checks.iter().find(|c| c["id"] == "wrapper")?;
+    let text = |key: &str| wrapper[key].as_str().map(str::to_string);
+    Some(if wrapper["ok"] == true { Ok(()) } else { Err(text("error").or_else(|| text("detail")).unwrap_or_default()) })
 }
 
 /// Windows, Remote Desktop and antivirus facts for a problem report
@@ -1552,5 +1576,34 @@ pub fn disk_free(path: &std::path::Path) -> Option<u64> {
     {
         let _ = path;
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_a_dead_wrapper_is_repaired_by_itself() {
+        let wrapper = |ok: bool, dead: bool| vec![json!({ "id": "rdp", "ok": true }), json!({ "id": "wrapper", "ok": ok, "dead": dead })];
+        assert!(wrapper_is_dead(&wrapper(false, true)));
+        assert!(!wrapper_is_dead(&wrapper(true, false)));
+        // Not installed, or Remote Desktop turned off: the admin decides.
+        assert!(!wrapper_is_dead(&wrapper(false, false)));
+        assert!(!wrapper_is_dead(&[json!({ "id": "wrapper", "ok": false })]));
+        assert!(!wrapper_is_dead(&[]));
+    }
+
+    /// The repair in host_setup.ps1, with stand-ins for the service and the downloads.
+    #[cfg(windows)]
+    #[test]
+    fn setup_script_repairs_and_puts_back() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/host_setup.test.ps1");
+        let out = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", dir])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     }
 }

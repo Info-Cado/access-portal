@@ -225,13 +225,19 @@ after an update) use to come back with them, without asking
   Microsoft Defender exclusions for its folder and for the folder it is
   downloaded to, `C:\ProgramData\AccessPortal\rdpwrap-setup`) and its settings for this
   Windows build, fetched from the portal's update service first and then from
-  community sources; after a Windows update breaks it, the same button fixes it;
+  community sources. A repair counts only once Remote Desktop accepts
+  connections: each published settings file is tried in turn, and if none works
+  the old files are put back and the row says so. After a Windows update breaks
+  it, the same button fixes it;
 - the "Portal RDP Users" group and its permission to sign in over Remote Desktop;
 - Windows' PDF printer driver;
 - the Remote Desktop settings the portal is tuned for.
 
 Fixing RDP Wrapper restarts Remote Desktop (connected users drop for a moment;
 it asks first). A banner in the app points here while anything is missing.
+If RDP Wrapper is installed but nobody can connect when the portal starts (as
+after a Windows update), the portal repairs it by itself after a minute, and
+notes it under Activity.
 Every check and fix result also goes to `portal.log`. **Repair** on the RDP
 Wrapper row reinstalls it from scratch even when it looks fine (antivirus
 exclusions first, its settings for this build kept), for when an antivirus
@@ -617,6 +623,7 @@ get around per-user Windows licensing.
 | `src/backup.rs` | daily backups and restoring one |
 | `src/devices.rs` | the user's microphone and camera (MS-RDPEAI, MS-RDPECAM) |
 | `src/host_setup.ps1` | checks and sets up a computer for the portal |
+| `src/host_setup.test.ps1` | tests its RDP Wrapper repair (run by `cargo test` on Windows) |
 | `scripts/release.ps1` | builds, signs and publishes an update |
 | `provision/` | the sign-up service (Cloudflare Worker) and its deploy script |
 | `admin-app/` | the Access Portal app (Tauri): `src-tauri/` starts the portal, tray icon; `src/` the window's page (React + shadcn/ui) |

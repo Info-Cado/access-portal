@@ -1,7 +1,7 @@
 # Access Portal: checks (and fixes) what this computer needs to serve portal
 # sessions. Run by the portal (src/host.rs) as administrator.
 #
-#   AP_ACTION = check | fix | info
+#   AP_ACTION = check | fix | info | load (only defines the functions, for tests)
 #   AP_FIX    = comma-separated check ids to fix (with AP_ACTION=fix)
 #   AP_INI_URLS = extra places to look for RDP Wrapper settings, tried first
 #
@@ -30,6 +30,7 @@ $iniSources += @(
 )
 $portalGroup = 'Portal RDP Users'
 $ts = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+$termService = 'HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters'
 $rdpTcp = "$ts\WinStations\RDP-Tcp"
 $policies = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
 
@@ -90,85 +91,132 @@ $wanted = @(
   @($policies, 'fDisableCameraRedir', 0)
 )
 
-function Fetch-Ini($version) {
+# RDP Wrapper only sees line ends of CR+LF: a file with bare LF (as GitHub serves
+# some) is one long line to it, so it finds no settings and nothing listens.
+function CrLf($text) { "$text" -replace "`r?`n", "`r`n" }
+function Covers($text, $version) { "`r`n$text`r`n".Contains("`r`n[$version]`r`n") }
+
+# Every published settings file that covers this build, ready for RDP Wrapper.
+function Fetch-Inis($version) {
   foreach ($url in $iniSources) {
     try {
       $text = (Invoke-WebRequest $url -UseBasicParsing -TimeoutSec 30).Content
       if ($text -is [byte[]]) { $text = [Text.Encoding]::UTF8.GetString($text) }
-      if ($text.Contains("[$version]")) { return $text }
+      $text = CrLf $text
+      if (Covers $text $version) { $text }
     } catch {}
   }
-  $null
 }
 
+# Restarts Remote Desktop; true when it accepts connections and keeps doing so.
 function Restart-RemoteDesktop {
   Restart-Service TermService -Force -ErrorAction SilentlyContinue
-  for ($i = 0; $i -lt 30 -and -not (Listening); $i++) { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 40 -and -not (Listening); $i++) { Start-Sleep -Milliseconds 500 }
+  Start-Sleep -Seconds 2
+  Listening
 }
 
 # RDP Wrapper: install it if it's missing (with $force: reinstall it from
-# scratch, e.g. after an antivirus removed parts of it), then make sure its
-# settings cover this Windows build.
+# scratch, e.g. after an antivirus removed parts of it), then find settings with
+# which Remote Desktop really accepts connections. If none do, everything is put
+# back as it was.
 function Install-Wrapper($force) {
   $version = TermsrvVersion
-  $params = 'HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters'
+  $params = $termService
   $registered = (Get-ItemProperty $params).ServiceDll -like '*rdpwrap.dll'
   $present = Test-Path "$wrapDir\rdpwrap.dll"
-  if ($force -or -not $registered -or -not $present) {
-    # Microsoft Defender flags RDP Wrapper as a hacking tool and removes it,
-    # so its folder and the download folder are excluded first.
-    $excluded = $true
-    foreach ($dir in @($wrapDir, $wrapStage)) {
-      try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop } catch { $excluded = $false }
-    }
-    $hint = if ($excluded) {
-      'Microsoft Defender or another antivirus program removed it. Allow RDP Wrapper in the antivirus (or pause it for a minute) and click Repair.'
-    } else {
-      "Access Portal could not add a Microsoft Defender exclusion, so the antivirus removed it. In Windows Security (or the other antivirus) add exclusions for '$wrapDir' and '$wrapStage', then click Repair."
-    }
-    # Settings that cover this build are kept (the installer brings old ones).
-    $savedIni = if (Test-Path "$wrapDir\rdpwrap.ini") { Get-Content "$wrapDir\rdpwrap.ini" -Raw } else { '' }
-    Start-Sleep -Seconds 1
-    $tmp = Join-Path $wrapStage ([guid]::NewGuid().ToString('N'))
-    New-Item -ItemType Directory $tmp -Force | Out-Null
-    try {
-      try { Invoke-WebRequest $wrapZip -OutFile "$tmp\rdpwrap.zip" -UseBasicParsing -TimeoutSec 120 }
-      catch {
-        if ("$_" -match 'virus|unwanted software|malware') { throw "The RDP Wrapper download was blocked. $hint" }
-        throw "Could not download RDP Wrapper from GitHub: $_"
-      }
-      if (-not (Test-Path "$tmp\rdpwrap.zip")) { throw "The RDP Wrapper download disappeared. $hint" }
-      if ((Get-FileHash "$tmp\rdpwrap.zip" -Algorithm SHA256).Hash -ne $wrapZipSha256) { throw 'The RDP Wrapper download did not match the expected file.' }
-      Expand-Archive "$tmp\rdpwrap.zip" "$tmp\x" -Force
-      $setup = "$tmp\x\RDPWInst.exe"
-      if (-not (Test-Path $setup)) { throw "RDP Wrapper's installer disappeared after unpacking. $hint" }
-      # Its installer does nothing while Remote Desktop is still registered to
-      # RDP Wrapper, so that registration is cleared first.
-      if ($registered -and $present) {
-        # A working copy (Repair): uninstall it properly, which also unloads it.
-        Start-Process $setup -ArgumentList '-u' -Wait -WindowStyle Hidden | Out-Null
-      }
-      if ((Get-ItemProperty $params).ServiceDll -like '*rdpwrap.dll') {
-        # Its files are gone (usually an antivirus): point Remote Desktop back at Windows' own file.
-        Stop-Service TermService -Force -ErrorAction SilentlyContinue
-        Set-ItemProperty $params ServiceDll '%SystemRoot%\System32\termsrv.dll' -Type ExpandString
-      }
-      $p = Start-Process $setup -ArgumentList '-i' -Wait -PassThru -WindowStyle Hidden
-      if (-not (Test-Path "$wrapDir\rdpwrap.dll") -or (Get-ItemProperty $params).ServiceDll -notlike '*rdpwrap.dll') {
-        throw "RDP Wrapper did not install (its installer ended with code $($p.ExitCode)). $hint"
-      }
-      if ($savedIni.Contains("[$version]")) { [IO.File]::WriteAllText("$wrapDir\rdpwrap.ini", $savedIni) }
-    } finally { Remove-Item $wrapStage -Recurse -Force -ErrorAction SilentlyContinue }
-  }
+  if ($registered -and $present -and (PolicyValue $ts 'fDenyTSConnections') -ne 0) { throw 'Remote Desktop is off. Turn it on first.' }
   $ini = "$wrapDir\rdpwrap.ini"
-  $current = if (Test-Path $ini) { Get-Content $ini -Raw } else { '' }
-  if (-not $current.Contains("[$version]")) {
-    $text = Fetch-Ini $version
-    if (-not $text) { throw "No published RDP Wrapper settings support this Windows build ($version) yet. Try again in a few days." }
-    if (Test-Path $ini) { Copy-Item $ini ("$ini.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')) }
-    [IO.File]::WriteAllText($ini, $text)
+  $old = @{}
+  foreach ($file in @("$wrapDir\rdpwrap.dll", $ini)) { if (Test-Path $file) { $old[$file] = [IO.File]::ReadAllBytes($file) } }
+  $oldServiceDll = (Get-Item $params).GetValue('ServiceDll', $null, 'DoNotExpandEnvironmentNames')
+  # The settings already here come first (an installer brings old ones), then the
+  # published ones. Without any, nothing is touched.
+  $current = if (Test-Path $ini) { CrLf ([IO.File]::ReadAllText($ini)) } else { '' }
+  $fetched = -not (Covers $current $version)
+  $tries = @(if ($fetched) { Fetch-Inis $version } else { $current })
+  if ($tries.Count -eq 0) { throw "No published RDP Wrapper settings support this Windows build ($version) yet. Try again in a few days." }
+  $changed = $false
+  try {
+    if ($force -or -not $registered -or -not $present) {
+      # Microsoft Defender flags RDP Wrapper as a hacking tool and removes it,
+      # so its folder and the download folder are excluded first.
+      $excluded = $true
+      foreach ($dir in @($wrapDir, $wrapStage)) {
+        try { Add-MpPreference -ExclusionPath $dir -ErrorAction Stop } catch { $excluded = $false }
+      }
+      $hint = if ($excluded) {
+        'Microsoft Defender or another antivirus program removed it. Allow RDP Wrapper in the antivirus (or pause it for a minute) and click Repair.'
+      } else {
+        "Access Portal could not add a Microsoft Defender exclusion, so the antivirus removed it. In Windows Security (or the other antivirus) add exclusions for '$wrapDir' and '$wrapStage', then click Repair."
+      }
+      Start-Sleep -Seconds 1
+      $tmp = Join-Path $wrapStage ([guid]::NewGuid().ToString('N'))
+      New-Item -ItemType Directory $tmp -Force | Out-Null
+      try {
+        try { Invoke-WebRequest $wrapZip -OutFile "$tmp\rdpwrap.zip" -UseBasicParsing -TimeoutSec 120 }
+        catch {
+          if ("$_" -match 'virus|unwanted software|malware') { throw "The RDP Wrapper download was blocked. $hint" }
+          throw "Could not download RDP Wrapper from GitHub: $_"
+        }
+        if (-not (Test-Path "$tmp\rdpwrap.zip")) { throw "The RDP Wrapper download disappeared. $hint" }
+        if ((Get-FileHash "$tmp\rdpwrap.zip" -Algorithm SHA256).Hash -ne $wrapZipSha256) { throw 'The RDP Wrapper download did not match the expected file.' }
+        Expand-Archive "$tmp\rdpwrap.zip" "$tmp\x" -Force
+        $setup = "$tmp\x\RDPWInst.exe"
+        if (-not (Test-Path $setup)) { throw "RDP Wrapper's installer disappeared after unpacking. $hint" }
+        # Its installer does nothing while Remote Desktop is still registered to
+        # RDP Wrapper, so that registration is cleared first.
+        $changed = $true
+        if ($registered -and $present) {
+          # A working copy (Repair): uninstall it properly, which also unloads it.
+          Start-Process $setup -ArgumentList '-u' -Wait -WindowStyle Hidden | Out-Null
+        }
+        if ((Get-ItemProperty $params).ServiceDll -like '*rdpwrap.dll') {
+          # Its files are gone (usually an antivirus): point Remote Desktop back at Windows' own file.
+          Stop-Service TermService -Force -ErrorAction SilentlyContinue
+          Set-ItemProperty $params ServiceDll '%SystemRoot%\System32\termsrv.dll' -Type ExpandString
+        }
+        $p = Start-Process $setup -ArgumentList '-i' -Wait -PassThru -WindowStyle Hidden
+        if (-not (Test-Path "$wrapDir\rdpwrap.dll") -or (Get-ItemProperty $params).ServiceDll -notlike '*rdpwrap.dll') {
+          throw "RDP Wrapper did not install (its installer ended with code $($p.ExitCode)). $hint"
+        }
+      } finally { Remove-Item $wrapStage -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+    $changed = $true
+    $works = $false
+    while ($true) {
+      foreach ($text in $tries) {
+        [IO.File]::WriteAllText($ini, $text)
+        if (Restart-RemoteDesktop) { $works = $true; break }
+      }
+      if ($works -or $fetched) { break }
+      $tries = @(Fetch-Inis $version | Where-Object { $_ -ne $current })
+      $fetched = $true
+    }
+    if (-not $works) { throw "Remote Desktop still accepts no connections with the settings published for this Windows build ($version), so the old files were put back. Try again in a few days." }
+    if ($old[$ini] -and [Text.Encoding]::UTF8.GetString($old[$ini]) -ne $text) {
+      [IO.File]::WriteAllBytes(("$ini.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')), $old[$ini])
+    }
+  } catch {
+    if ($changed) { Restore-Wrapper $old $oldServiceDll }
+    throw
   }
-  Restart-RemoteDesktop
+}
+
+# Puts RDP Wrapper's files and registration back as they were. A registration
+# whose file was already gone becomes Windows' own.
+function Restore-Wrapper($old, $serviceDll) {
+  if ($serviceDll -like '*rdpwrap.dll' -and -not $old["$wrapDir\rdpwrap.dll"]) { $serviceDll = '%SystemRoot%\System32\termsrv.dll' }
+  Stop-Service TermService -Force -ErrorAction SilentlyContinue
+  try {
+    if ($old.Count -gt 0) { New-Item -ItemType Directory $wrapDir -Force | Out-Null }
+    foreach ($file in $old.Keys) {
+      # Written only when it differs: a file still in use can't be, and is unchanged.
+      $same = (Test-Path $file) -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -eq [Convert]::ToBase64String($old[$file])
+      if (-not $same) { [IO.File]::WriteAllBytes($file, $old[$file]) }
+    }
+    Set-ItemProperty $termService ServiceDll $serviceDll -Type ExpandString
+  } finally { Start-Service TermService -ErrorAction SilentlyContinue }
 }
 
 # ---------------------------------------------------------------- fixes
@@ -220,23 +268,27 @@ function Checks {
   $nla = (PolicyValue $rdpTcp 'SecurityLayer') -eq 2 -and (PolicyValue $rdpTcp 'UserAuthentication') -eq 1
   $svc = Get-Service TermService -ErrorAction SilentlyContinue
   $rdpOk = $deny -eq 0 -and $nla -and $svc -and $svc.Status -eq 'Running'
+  $listen = Listening
   $list += [ordered]@{ id = 'rdp'; label = 'Remote Desktop is on'; ok = $rdpOk
-    detail = $(if ($rdpOk) { "On, with network-level sign-in. ($os)" } else { "Off or not secure. ($os)" }); fix = 'Turn Remote Desktop on, require network-level sign-in, start the service.'; restarts = $false }
+    detail = $(if ($rdpOk -and -not $listen) { "On, but not accepting connections. ($os)" } elseif ($rdpOk) { "On, with network-level sign-in. ($os)" } else { "Off or not secure. ($os)" }); fix = 'Turn Remote Desktop on, require network-level sign-in, start the service.'; restarts = $false }
 
   $version = TermsrvVersion
-  $dll = PolicyValue 'HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters' 'ServiceDll'
+  $dll = PolicyValue $termService 'ServiceDll'
   $registered = $dll -like '*rdpwrap.dll'
   $wrapped = $registered -and (Test-Path "$wrapDir\rdpwrap.dll")
-  $iniOk = $wrapped -and (Test-Path "$wrapDir\rdpwrap.ini") -and (Get-Content "$wrapDir\rdpwrap.ini" -Raw).Contains("[$version]")
-  $listen = Listening
+  $iniText = if ($wrapped -and (Test-Path "$wrapDir\rdpwrap.ini")) { [IO.File]::ReadAllText("$wrapDir\rdpwrap.ini") } else { '' }
+  $iniOk = Covers $iniText $version
   $wrapOk = $wrapped -and $iniOk -and $listen
   $detail = if ($wrapOk) { "Installed and supports this Windows build ($version)." }
-    elseif ($registered) { 'Installed, but its files are gone (usually an antivirus removed them). Remote Desktop may not work at all until it is repaired.' }
+    elseif ($registered -and -not $wrapped) { 'Installed, but its files are gone (usually an antivirus removed them). Remote Desktop may not work at all until it is repaired.' }
     elseif (-not $wrapped) { "Not installed. Windows lets only one person use Remote Desktop at a time without it." }
+    elseif (-not $iniOk -and (Covers (CrLf $iniText) $version)) { 'Installed, but it cannot read its settings file.' }
     elseif (-not $iniOk) { "Installed, but its settings don't cover this Windows build ($version), usually after a Windows update." }
-    else { 'Installed, but Remote Desktop is not accepting connections.' }
+    else { "Installed with settings for this Windows build ($version), but Remote Desktop is not accepting connections." }
   $list += [ordered]@{ id = 'wrapper'; label = 'Several people can be connected at once (RDP Wrapper)'; ok = $wrapOk; detail = $detail
-    fix = 'Install RDP Wrapper (adding a Microsoft Defender exclusion for its folder) and fetch settings for this Windows build, then restart Remote Desktop.'; restarts = $true }
+    fix = 'Install RDP Wrapper (adding a Microsoft Defender exclusion for its folder) and fetch settings for this Windows build, then restart Remote Desktop.'; restarts = $true
+    # Nobody can connect, so the portal repairs this by itself when it starts.
+    dead = [bool]($registered -and $deny -eq 0 -and -not $listen) }
 
   $sid = GroupSid
   $right = $sid -and [ApLsa]::Has((SidBytes $sid), 'SeRemoteInteractiveLogonRight')
@@ -294,7 +346,7 @@ function Info {
     admin = Test-Admin
     termsrv = TermsrvVersion
     termservice = $(if ($svc) { "$($svc.Status)" } else { 'missing' })
-    service_dll = PolicyValue 'HKLM:\SYSTEM\CurrentControlSet\Services\TermService\Parameters' 'ServiceDll'
+    service_dll = PolicyValue $termService 'ServiceDll'
     rdp_listening = Listening
     wrapper_files = @(Get-ChildItem $wrapDir -ErrorAction SilentlyContinue | ForEach-Object { $_.Name })
     antivirus = $av
@@ -303,6 +355,7 @@ function Info {
     defender_threats = $threats
   }
 }
+if ($env:AP_ACTION -eq 'load') { return }
 if ($env:AP_ACTION -eq 'info') {
   ConvertTo-Json -InputObject (Info) -Compress -Depth 4
   return
