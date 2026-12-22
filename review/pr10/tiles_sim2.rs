@@ -468,7 +468,7 @@ fn run2(seed: u64, lan: bool, steps: usize, fail_every: u32) -> Option<Out> {
 
 fn run_with(drv: Driver, seed: u64, lan: bool, steps: usize) -> Out {
     let (w, h) = (900usize, 640usize);
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(seed + seed_base2());
     let frame = vec![255u8; w * h * 4];
     let mut sim = Sim {
         w, h,
@@ -641,6 +641,11 @@ fn report(name: &str, runs: &[(u64, bool, usize, u32)]) -> usize {
         bad += o.bad_checks;
     }
     bad
+}
+
+/// Shift every seed (REVIEW_SEED_BASE), to run new cases rather than the same ones.
+fn seed_base2() -> u64 {
+    std::env::var("REVIEW_SEED_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
 }
 
 fn steps2() -> usize {

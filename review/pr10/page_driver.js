@@ -98,7 +98,7 @@ process.on("unhandledRejection", () => {});
 const factory = new Function("env", `
   var canvas = env.canvas, ctx = env.ctx, document = env.document, Blob = env.Blob, createImageBitmap = env.createImageBitmap;
   var VideoDecoder = env.VideoDecoder, EncodedVideoChunk = env.EncodedVideoChunk, requestAnimationFrame = env.requestAnimationFrame;
-  var window = {}, bytesIn = 0, draw = Promise.resolve(), gotFrame = true, retries = 0, overlay = { classList: { add() {} } };
+  var rtt = null, window = {}, bytesIn = 0, draw = Promise.resolve(), gotFrame = true, retries = 0, overlay = { classList: { add() {} } };
   var lat = { decodeMs: 0, batches: 0 }, gstats = { frames: 0 };
   function painted() {}
   function send(m) { env.out(m); }

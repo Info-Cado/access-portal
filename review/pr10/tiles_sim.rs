@@ -215,7 +215,7 @@ fn rect_fill(frame: &mut [u8], w: usize, x: usize, y: usize, rw: usize, rh: usiz
 
 fn run(seed: u64, lan: bool, steps: usize, budget: usize, fail_store_every: usize) -> Outcome {
     let (w, h) = (700usize, 520usize);
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = StdRng::seed_from_u64(seed + seed_base());
     let mut frame = vec![255u8; w * h * 4];
     let mut tiles = Tiles::new(w as u16, h as u16, frame.len(), lan);
     tiles.set_lossless_link(lan && rng.gen_bool(0.3));
@@ -372,6 +372,11 @@ fn continue_flush(tiles: &mut Tiles, page: &mut Page, frame: &[u8], seq: &mut u3
     }
 }
 
+/// Shift every seed (REVIEW_SEED_BASE), to run new cases rather than the same ones.
+fn seed_base() -> u64 {
+    std::env::var("REVIEW_SEED_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
 #[test]
 fn review_random_lan() {
     let mut total = Outcome::default();
@@ -507,7 +512,7 @@ fn review_hash_cost() {
     let t = std::time::Instant::now();
     let mut n = 0;
     for chunk in rgb.chunks(256 * 256 * 3) {
-        n += TileCache::key(256, 256, chunk)[0] as usize;
+        n += TileCache::key_rgb(256, 256, chunk)[0] as usize;
     }
     eprintln!("sha256 of a 4K screen in 256x256 tiles: {:.1} ms ({n})", t.elapsed().as_secs_f64() * 1000.0);
     let frame = vec![0x5au8; 3840 * 2160 * 4];
