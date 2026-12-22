@@ -69,11 +69,7 @@ impl Config {
                 .collect(),
             ice_username: var("ICE_USERNAME", ""),
             ice_credential: var("ICE_CREDENTIAL", ""),
-            session_size: {
-                let v = var("SESSION_SIZE", "1920x1080");
-                v.split_once(['x', 'X'])
-                    .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
-            },
+            session_size: parse_session_size(&var("SESSION_SIZE", "auto")),
             video: var("VIDEO", "on") != "off",
             egfx: var("EGFX", "on") != "off",
             lan_mode: var("LAN_MODE", "on") != "off",
@@ -89,5 +85,31 @@ impl Config {
                 }
             },
         })
+    }
+}
+
+/// Parse `SESSION_SIZE` (`"auto"` -> `None`, `"1920x1080"` -> `Some((1920, 1080))`).
+pub(crate) fn parse_session_size(v: &str) -> Option<(u16, u16)> {
+    let trimmed = v.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return None;
+    }
+    trimmed
+        .split_once(['x', 'X'])
+        .and_then(|(w, h)| Some((w.trim().parse().ok()?, h.trim().parse().ok()?)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_session_size;
+
+    #[test]
+    fn parses_auto_and_explicit_session_sizes() {
+        assert_eq!(parse_session_size("auto"), None);
+        assert_eq!(parse_session_size("AUTO"), None);
+        assert_eq!(parse_session_size(""), None);
+        assert_eq!(parse_session_size("1920x1080"), Some((1920, 1080)));
+        assert_eq!(parse_session_size(" 2560 X 1440 "), Some((2560, 1440)));
+        assert_eq!(parse_session_size("invalid"), None);
     }
 }

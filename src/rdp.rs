@@ -65,6 +65,8 @@ pub struct Target {
     pub password: String,
     pub width: u16,
     pub height: u16,
+    /// Windows desktop scale factor in percent (100..=500), matching the viewer's display density.
+    pub scale: Option<u32>,
     /// Tell the browser why a session failed (admins only).
     pub show_errors: bool,
     /// Whether the session follows the browser window's size.
@@ -154,11 +156,78 @@ const FILE_CHUNK: u32 = 256 * 1024;
 /// Largest file copied out of the session.
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Clamp a browser-reported viewport to something an RDP server accepts.
+/// Maximum single-session dimensions that stay within both MS-RDPEDISP and
+/// H.264 High Profile Level 5.2 (4096x2304 / 36,864 macroblocks, covering 4K
+/// 3840x2160, 4K 16:10 3840x2400, DCI 4K 4096x2160, and portrait phones).
+const MAX_WIDTH: u32 = 4096;
+const MAX_HEIGHT: u32 = 2400;
+const MAX_AREA: u64 = 4096 * 2304;
+const MIN_DIM: u32 = 320;
+
+/// Valid Windows Remote Desktop DPI scale steps (percent).
+const WINDOWS_SCALES: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// Snap any percentage to the closest Windows DPI scale step (`100..=500`).
+pub fn snap_scale_factor(scale: u32) -> u32 {
+    let clamped = scale.clamp(100, 500);
+    WINDOWS_SCALES
+        .into_iter()
+        .min_by_key(|&step| step.abs_diff(clamped))
+        .unwrap_or(100)
+}
+
+/// Companion `deviceScaleFactor` (100, 140 or 180) required alongside
+/// `desktopScaleFactor` by MS-RDPBCGR 2.2.1.3.2 / MS-RDPEDISP 2.2.2.2.1.
+pub fn device_scale_factor(desktop_scale: u32) -> u32 {
+    if desktop_scale >= 180 {
+        180
+    } else if desktop_scale >= 140 {
+        140
+    } else {
+        100
+    }
+}
+
+/// Approximate physical display dimensions in millimetres matching `(w, h)` at
+/// `desktop_scale`% (at 96 logical DPI), clamped to MS-RDPEDISP's `10..=10000` mm.
+pub fn physical_dims_mm(w: u32, h: u32, desktop_scale: u32) -> (u32, u32) {
+    let dpi = 96.0 * (f64::from(desktop_scale.clamp(100, 500)) / 100.0);
+    let pw = ((f64::from(w) / dpi) * 25.4).round() as u32;
+    let ph = ((f64::from(h) / dpi) * 25.4).round() as u32;
+    (pw.clamp(10, 10_000), ph.clamp(10, 10_000))
+}
+
+/// Clamp a browser-reported viewport to something Windows RDP and H.264 accept,
+/// scaling both axes proportionally when over protocol/encoder limits so the
+/// aspect ratio is never distorted.
 pub fn sane_size(w: u32, h: u32) -> (u16, u16) {
-    let w = w.clamp(800, 3840) as u16;
-    let h = h.clamp(600, 2160) as u16;
-    (w - w % 4, h - h % 2)
+    let (w, h, _) = sane_size_and_scale(w, h, None);
+    (w, h)
+}
+
+/// Like [`sane_size`], and scales the requested Windows DPI factor down
+/// proportionally if the dimensions had to be reduced to fit protocol limits.
+pub fn sane_size_and_scale(w: u32, h: u32, scale: Option<u32>) -> (u16, u16, Option<u32>) {
+    let mut fw = f64::from(w.max(MIN_DIM));
+    let mut fh = f64::from(h.max(MIN_DIM));
+    let mut ratio = 1.0f64;
+    if fw > f64::from(MAX_WIDTH) {
+        ratio = ratio.min(f64::from(MAX_WIDTH) / fw);
+    }
+    if fh > f64::from(MAX_HEIGHT) {
+        ratio = ratio.min(f64::from(MAX_HEIGHT) / fh);
+    }
+    if fw * fh * ratio * ratio > MAX_AREA as f64 {
+        ratio = ratio.min((MAX_AREA as f64 / (fw * fh)).sqrt());
+    }
+    fw *= ratio;
+    fh *= ratio;
+    let cw = (fw.round() as u32).clamp(MIN_DIM, MAX_WIDTH) as u16;
+    let ch = (fh.round() as u32).clamp(MIN_DIM, MAX_HEIGHT) as u16;
+    let out_w = (cw & !3).max(MIN_DIM as u16);
+    let out_h = (ch & !1).max(MIN_DIM as u16);
+    let out_scale = scale.map(|s| snap_scale_factor((f64::from(s) * ratio).round() as u32));
+    (out_w, out_h, out_scale)
 }
 
 #[derive(Deserialize)]
@@ -182,9 +251,9 @@ enum ClientMsg {
     /// focus lost: release everything that is held down
     #[serde(rename = "rel")]
     ReleaseAll,
-    /// the browser window changed size
+    /// the browser window changed size (or display scale factor)
     #[serde(rename = "resize")]
-    Resize { w: u32, h: u32 },
+    Resize { w: u32, h: u32, #[serde(default)] sc: Option<u32> },
     /// text the user copied on their own computer
     #[serde(rename = "clip")]
     Clip { s: String },
@@ -203,9 +272,9 @@ enum ClientMsg {
     /// sound on or off for this browser
     #[serde(rename = "snd")]
     Sound { on: bool },
-    /// the session's screens: one entry per monitor, left to right
+    /// the session's screens: one entry per monitor, left to right, with optional per-monitor scale factors
     #[serde(rename = "monitors")]
-    Monitors { m: Vec<(u32, u32)> },
+    Monitors { m: Vec<(u32, u32)>, #[serde(default)] sc: Option<Vec<u32>> },
     /// measuring the link: answered at once with {"t":"pong","n":n}
     #[serde(rename = "ping")]
     Ping { n: f64 },
@@ -450,13 +519,14 @@ impl NetworkClient for NoNetwork {
 }
 
 fn config(target: &Target) -> Config {
+    let scale = snap_scale_factor(target.scale.unwrap_or(100));
     Config {
         desktop_size: DesktopSize { width: target.width, height: target.height },
         monitor_layout: None,
-        desktop_scale_factor: 0,
-        desktop_physical_size: None,
+        desktop_scale_factor: scale,
+        desktop_physical_size: Some(physical_dims_mm(u32::from(target.width), u32::from(target.height), scale)),
         desktop_orientation: None,
-        device_scale_factor: None,
+        device_scale_factor: Some(device_scale_factor(scale)),
         monitor_extended_layout: None,
         relative_mouse_input: false,
         // NLA only: never fall back to the graphical logon screen.
@@ -632,7 +702,8 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
     });
     let outcome = match connected {
         Ok((result, framed, clip_rx, gfx, extras)) => {
-            session(result, framed, clip_rx, target.resizable, target.video_ok && gfx.is_none(), target.lan, gfx, extras, io.as_mut()).await
+            let initial_scale = snap_scale_factor(target.scale.unwrap_or(100));
+            session(result, framed, clip_rx, target.resizable, initial_scale, target.video_ok && gfx.is_none(), target.lan, gfx, extras, io.as_mut()).await
         }
         Err(e) => Err(e),
     };
@@ -687,7 +758,10 @@ async fn send_gfx_ops(io: &mut dyn Transport, ops: Vec<crate::gfx::Op>) -> anyho
             Op::Reset { width, height } => json!({"o": "reset", "w": width, "h": height}),
             Op::CreateSurface { id, width, height } => json!({"o": "cs", "id": id, "w": width, "h": height}),
             Op::DeleteSurface { id } => json!({"o": "ds", "id": id}),
-            Op::MapSurface { id, x, y } => json!({"o": "ms", "id": id, "x": x, "y": y}),
+            Op::MapSurface { id, x, y, target_w, target_h } => match (target_w, target_h) {
+                (Some(tw), Some(th)) => json!({"o": "ms", "id": id, "x": x, "y": y, "tw": tw, "th": th}),
+                _ => json!({"o": "ms", "id": id, "x": x, "y": y}),
+            },
             Op::Fill { surface, rgb, rects } => json!({"o": "fill", "s": surface, "c": rgb, "r": rects}),
             Op::Copy { from, to, rect, points } => json!({"o": "copy", "f": from, "s": to, "r": rect, "p": points}),
             Op::ToCache { surface, slot, rect } => json!({"o": "tc", "s": surface, "slot": slot, "r": rect}),
@@ -908,12 +982,17 @@ async fn session(
     mut framed: TlsFramed,
     clip_rx: std::sync::mpsc::Receiver<ClipEvent>,
     resizable: bool,
+    initial_scale: u32,
     video_ok: bool,
     lan: bool,
     gfx: Option<crate::gfx::SharedRef>,
     mut extras: Extras,
     io: &mut dyn Transport,
 ) -> anyhow::Result<String> {
+    let mut current_scale = initial_scale;
+    // If a resize arrives before Display Control capabilities are received from
+    // Windows, remember it and apply it as soon as the channel is ready.
+    let mut pending_resize: Option<(u16, u16, u32)> = None;
     let mut notices = extras.notices.take();
     let mut sound_on = true;
     // Clipboard: what the user copied on their computer, what we asked the host
@@ -1385,13 +1464,23 @@ async fn session(
                         }
                         continue;
                     }
-                    Some(ClientMsg::Resize { w, h }) => {
-                        // The host answers with a Deactivation-Reactivation at the new size.
-                        let (w, h) = sane_size(w, h);
-                        if resizable && (w, h) != (image.width(), image.height()) {
-                            if let Some(frame) = stage.encode_resize(u32::from(w), u32::from(h), None, None) {
-                                let frame = frame.map_err(|e| anyhow!("RDP resize error: {e:#}"))?;
-                                framed.write_all(&frame).await.context("writing to the host")?;
+                    Some(ClientMsg::Resize { w, h, sc }) => {
+                        // The host answers with a Deactivation-Reactivation at the new size/scale.
+                        let (w, h, sc) = sane_size_and_scale(w, h, sc.or(Some(current_scale)));
+                        let scale = sc.unwrap_or(current_scale);
+                        if resizable && ((w, h) != (image.width(), image.height()) || scale != current_scale) {
+                            let phys = Some(physical_dims_mm(u32::from(w), u32::from(h), scale));
+                            match stage.encode_resize(u32::from(w), u32::from(h), Some(scale), phys) {
+                                Some(frame) => {
+                                    let frame = frame.map_err(|e| anyhow!("RDP resize error: {e:#}"))?;
+                                    framed.write_all(&frame).await.context("writing to the host")?;
+                                    current_scale = scale;
+                                    pending_resize = None;
+                                }
+                                None => {
+                                    // DisplayControl channel not ready yet: apply once capabilities arrive.
+                                    pending_resize = Some((w, h, scale));
+                                }
                             }
                         }
                         continue;
@@ -1507,18 +1596,27 @@ async fn session(
                         sound_on = on;
                         continue;
                     }
-                    Some(ClientMsg::Monitors { m }) => {
+                    Some(ClientMsg::Monitors { m, sc }) => {
                         // Two (or more) monitors side by side; one goes back to a plain resize.
-                        let monitors: Vec<(u32, u32)> = m.into_iter().take(4).map(|(w, h)| {
-                            let (w, h) = sane_size(w, h);
-                            (u32::from(w), u32::from(h))
+                        let scales = sc.unwrap_or_default();
+                        let monitors: Vec<(u32, u32, u32)> = m.into_iter().take(4).enumerate().map(|(i, (w, h))| {
+                            let req_sc = scales.get(i).copied().unwrap_or(current_scale);
+                            let (w, h, out_sc) = sane_size_and_scale(w, h, Some(req_sc));
+                            (u32::from(w), u32::from(h), out_sc.unwrap_or(100))
                         }).collect();
                         let frame = if monitors.len() <= 1 {
-                            let (w, h) = monitors.first().copied().unwrap_or((u32::from(image.width()), u32::from(image.height())));
-                            stage.encode_resize(w, h, None, None)
+                            let (w, h, s) = monitors
+                                .first()
+                                .copied()
+                                .unwrap_or((u32::from(image.width()), u32::from(image.height()), current_scale));
+                            current_scale = s;
+                            stage.encode_resize(w, h, Some(s), Some(physical_dims_mm(w, h, s)))
                         } else {
                             match monitor_layout(&monitors) {
-                                Ok(layout) => stage.encode_monitor_layout(&layout),
+                                Ok(layout) => {
+                                    current_scale = monitors[0].2;
+                                    stage.encode_monitor_layout(&layout)
+                                }
                                 Err(e) => {
                                     tracing::warn!("monitor layout: {e:#}");
                                     None
@@ -1736,6 +1834,19 @@ async fn session(
             }
         }
 
+        // Flush any resize that arrived before DisplayControl capabilities were received.
+        if let Some((w, h, scale)) = pending_resize {
+            if stage.display_control_capabilities().is_some() {
+                pending_resize = None;
+                let phys = Some(physical_dims_mm(u32::from(w), u32::from(h), scale));
+                if let Some(frame) = stage.encode_resize(u32::from(w), u32::from(h), Some(scale), phys) {
+                    let frame = frame.map_err(|e| anyhow!("RDP resize error: {e:#}"))?;
+                    framed.write_all(&frame).await.context("writing to the host")?;
+                    current_scale = scale;
+                }
+            }
+        }
+
         if tstat.since.elapsed() >= Duration::from_secs(1) {
             if tstat.batches > 0 {
                 tracing::debug!(
@@ -1850,17 +1961,25 @@ impl Default for TileStats {
     }
 }
 
-/// Monitors side by side, the first one primary.
-fn monitor_layout(monitors: &[(u32, u32)]) -> anyhow::Result<ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout> {
-    use ironrdp_displaycontrol::pdu::{DisplayControlMonitorLayout, MonitorLayoutEntry};
+/// Monitors side by side, the first one primary, carrying `(width, height, scale_percent)`.
+fn monitor_layout(monitors: &[(u32, u32, u32)]) -> anyhow::Result<ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout> {
+    use ironrdp_displaycontrol::pdu::{DeviceScaleFactor, DisplayControlMonitorLayout, MonitorLayoutEntry};
     let mut entries = Vec::new();
     let mut left = 0i32;
-    for (i, &(w, h)) in monitors.iter().enumerate() {
+    for (i, &(w, h, sc)) in monitors.iter().enumerate() {
+        let sc = snap_scale_factor(sc);
+        let (pw, ph) = physical_dims_mm(w, h, sc);
         let entry = if i == 0 {
             MonitorLayoutEntry::new_primary(w, h).map_err(|e| anyhow!("{e}"))?
         } else {
             MonitorLayoutEntry::new_secondary(w, h).map_err(|e| anyhow!("{e}"))?.with_position(left, 0).map_err(|e| anyhow!("{e}"))?
         };
+        let entry = entry
+            .with_desktop_scale_factor(sc)
+            .map_err(|e| anyhow!("{e}"))?
+            .with_device_scale_factor(DeviceScaleFactor::from_desktop_scale_factor(sc))
+            .with_physical_dimensions(pw, ph)
+            .map_err(|e| anyhow!("{e}"))?;
         entries.push(entry);
         left += w as i32;
     }
@@ -2122,5 +2241,41 @@ mod tests {
         assert!(!refine_due(true, false, false, still, 0), "nothing to sharpen");
         // Over the internet: as before, as soon as nothing new is waiting.
         assert!(refine_due(false, false, true, moving, 3));
+    }
+
+    #[test]
+    fn sane_size_handles_1080p_1440p_4k_phones_and_limits() {
+        // Common desktop sizes pass through 1:1 (aligned to 4x2).
+        assert_eq!(sane_size(1920, 1080), (1920, 1080));
+        assert_eq!(sane_size(2560, 1440), (2560, 1440));
+        assert_eq!(sane_size(3840, 2160), (3840, 2160));
+        assert_eq!(sane_size(3840, 2400), (3840, 2400));
+        // Portrait phones keep portrait orientation instead of forcing 800px width.
+        assert_eq!(sane_size(1179, 2556), (1104, 2400));
+        assert_eq!(sane_size(540, 1200), (540, 1200));
+        // 5K Retina (5120x2880 @ 200%) scales proportionally to fit H.264 Level 5.2 area,
+        // and adjusts scale factor proportionally so UI keeps the same physical size.
+        let (w, h, sc) = sane_size_and_scale(5120, 2880, Some(200));
+        assert!(u32::from(w) <= MAX_WIDTH && u32::from(h) <= MAX_HEIGHT);
+        assert!(u64::from(w) * u64::from(h) <= MAX_AREA);
+        // Aspect ratio preserved (16:9 within rounding).
+        assert!(((f64::from(w) / f64::from(h)) - (16.0 / 9.0)).abs() < 0.02);
+        assert_eq!(sc, Some(150));
+    }
+
+    #[test]
+    fn scale_snapping_and_physical_mm() {
+        assert_eq!(snap_scale_factor(80), 100);
+        assert_eq!(snap_scale_factor(100), 100);
+        assert_eq!(snap_scale_factor(130), 125);
+        assert_eq!(snap_scale_factor(145), 150);
+        assert_eq!(snap_scale_factor(200), 200);
+        assert_eq!(snap_scale_factor(600), 500);
+        assert_eq!(device_scale_factor(100), 100);
+        assert_eq!(device_scale_factor(125), 100);
+        assert_eq!(device_scale_factor(150), 140);
+        assert_eq!(device_scale_factor(200), 180);
+        // 3840x2160 at 200% == 1920x1080 logical == ~508x286 mm
+        assert_eq!(physical_dims_mm(3840, 2160, 200), (508, 286));
     }
 }

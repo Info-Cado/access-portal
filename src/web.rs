@@ -545,8 +545,10 @@ struct ViewportQuery {
     /// "aac" when the browser can decode AAC sound.
     ad: Option<String>,
     /// 1: open the session at the size in `w` and `h` (the page chose it: the
-    /// window's size, or smaller on a slow link) instead of the fixed size.
+    /// window's native size, or smaller on a slow link) instead of a fixed size.
     sz: Option<u8>,
+    /// Windows desktop scale factor in percent (100..=500, e.g. 125, 150, 200).
+    sc: Option<u32>,
 }
 
 /// WebSocket endpoint behind the built-in RDP client page.
@@ -742,11 +744,19 @@ async fn session_target(
     };
 
     let password = auth::decrypt_at_rest(&state.config.portal_secret, &user.win_password)?;
-    // A fixed size (the default, 1920x1080) is scaled to fit by the browser;
-    // otherwise the session takes the size of the browser window.
-    let (width, height) = match (state.config.session_size, viewport.sz) {
-        (Some((w, h)), None) => rdp::sane_size(u32::from(w), u32::from(h)),
-        _ => rdp::sane_size(viewport.w.unwrap_or(1280), viewport.h.unwrap_or(800)),
+    // Default is native resolution from the viewer (SESSION_SIZE=auto).
+    // An explicit SESSION_SIZE=WxH still applies unless the page overrides it
+    // (Fit to window or Quality).
+    let (width, height, scale) = match (state.config.session_size, viewport.sz) {
+        (Some((w, h)), None) => {
+            let (w, h) = rdp::sane_size(u32::from(w), u32::from(h));
+            (w, h, Some(100))
+        }
+        _ => rdp::sane_size_and_scale(
+            viewport.w.unwrap_or(1920),
+            viewport.h.unwrap_or(1080),
+            viewport.sc,
+        ),
     };
     let target = rdp::Target {
         host: app.hostname.clone(),
@@ -755,6 +765,7 @@ async fn session_target(
         password,
         width,
         height,
+        scale,
         // Only admins are shown why a connection failed; everyone else gets a
         // generic message and the detail goes to the log.
         show_errors: user.is_admin(),

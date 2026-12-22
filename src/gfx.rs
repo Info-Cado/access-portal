@@ -39,8 +39,9 @@ pub enum Op {
     Reset { width: u32, height: u32 },
     CreateSurface { id: u16, width: u16, height: u16 },
     DeleteSurface { id: u16 },
-    /// Show a surface at this position of the output.
-    MapSurface { id: u16, x: u32, y: u32 },
+    /// Show a surface at this position of the output, optionally scaled to
+    /// `(target_w, target_h)` when Windows maps a scaled surface.
+    MapSurface { id: u16, x: u32, y: u32, target_w: Option<u32>, target_h: Option<u32> },
     /// Pixels the portal decoded (RGBA), for a rectangle of a surface.
     Pixels { surface: u16, rect: Rect, rgba: Vec<u8> },
     /// One H.264 picture (Annex B) for the surface's decoder. When `draw` is set,
@@ -207,13 +208,20 @@ impl Channel {
             GfxPdu::ResetGraphics(p) => self.push(Op::Reset { width: p.width, height: p.height }),
             GfxPdu::CreateSurface(p) => self.push(Op::CreateSurface { id: p.surface_id, width: p.width, height: p.height }),
             GfxPdu::DeleteSurface(p) => self.push(Op::DeleteSurface { id: p.surface_id }),
-            GfxPdu::MapSurfaceToOutput(p) => {
-                self.push(Op::MapSurface { id: p.surface_id, x: p.output_origin_x, y: p.output_origin_y })
-            }
-            // Windows maps its desktop surface 1:1 with this message too.
-            GfxPdu::MapSurfaceToScaledOutput(p) => {
-                self.push(Op::MapSurface { id: p.surface_id, x: p.output_origin_x, y: p.output_origin_y })
-            }
+            GfxPdu::MapSurfaceToOutput(p) => self.push(Op::MapSurface {
+                id: p.surface_id,
+                x: p.output_origin_x,
+                y: p.output_origin_y,
+                target_w: None,
+                target_h: None,
+            }),
+            GfxPdu::MapSurfaceToScaledOutput(p) => self.push(Op::MapSurface {
+                id: p.surface_id,
+                x: p.output_origin_x,
+                y: p.output_origin_y,
+                target_w: Some(p.target_width),
+                target_h: Some(p.target_height),
+            }),
             GfxPdu::StartFrame(_) => {}
             GfxPdu::EndFrame(p) => self.push(Op::EndFrame { id: p.frame_id }),
             GfxPdu::WireToSurface1(p) => {
@@ -265,9 +273,14 @@ impl DvcProcessor for Channel {
 
     fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
         self.shared.lock().unwrap().channel_id = Some(channel_id);
-        // H.264 in thin-client mode; Windows answers with full-screen AVC444.
+        // H.264 in thin-client mode, disabling server-side downscaling so
+        // HiDPI/4K outputs always render at 1:1 native pixel resolution.
         let caps = [
-            CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::AVC_THIN_CLIENT },
+            CapabilitySet::V10_7 {
+                flags: CapabilitiesV107Flags::SMALL_CACHE
+                    | CapabilitiesV107Flags::AVC_THIN_CLIENT
+                    | CapabilitiesV107Flags::SCALEDMAP_DISABLE,
+            },
             CapabilitySet::V10_6 { flags: CapabilitiesV104Flags::SMALL_CACHE | CapabilitiesV104Flags::AVC_THIN_CLIENT },
         ];
         Ok(vec![Box::new(GfxPdu::CapabilitiesAdvertise(CapabilitiesAdvertisePdu::from_typed(&caps)))])

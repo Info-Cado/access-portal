@@ -129,8 +129,10 @@ acknowledges each one; the portal never has more than two on the way. On a slow
 link, changes therefore wait as flags instead of queued data, and the newest
 pixels are what gets sent next.
 
-The session is 1920x1080 by default and scaled to fit the browser window. Set
-`SESSION_SIZE=auto` to make the session follow the window size instead.
+By default the session matches the viewer's native display area (CSS size ×
+`devicePixelRatio`) with the matching Windows scale factor, drawn 1:1 with no
+resampling. Set `SESSION_SIZE=1920x1080` (or another `WxH`) for a fixed size
+instead.
 
 ### Motion hybrid (`src/video.rs`)
 
@@ -421,12 +423,15 @@ The buttons at the top right of a session:
 when the browser can decode it, else plain PCM (1.4 Mbit/s), and only while
 something plays. Browsers start audio after the first click or key press.
 
-**Size and quality.** By default the session is 1920×1080 and the browser
-scales it. *Fit to window* (on by default on phones and tablets) makes the
-Windows session exactly the size of the browser window, following it when it
-changes. *Quality*: *Auto* lowers the resolution by a third after 10 seconds
-of a slow link (over 200 ms, or no replies) and restores it after a minute of a
-good one; *Sharp* never lowers it; *Fast* always does.
+**Size and quality.** By default *Fit to window* is on (unless a fixed
+`SESSION_SIZE` is configured): the Windows session matches the real physical
+pixels of the browser window (CSS size × `devicePixelRatio`) with the matching
+Windows DPI scale factor, drawn 1:1 with no resampling, and follows window
+resizes, monitor changes, browser zoom and full screen. Turning *Fit to window*
+off uses a fixed size scaled to fill the window. *Quality*: *Auto* only lowers
+the resolution by a third after sustained congestion (over 350 ms or no replies
+for 10 seconds while the tab is visible and connected) and restores it after a
+minute of a healthy link; *Sharp* never lowers it; *Fast* always does.
 
 **Second screen.** Opens a second window showing the session's second monitor
 (the session gets two monitors side by side). In Chrome and Edge it opens on
