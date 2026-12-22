@@ -604,12 +604,18 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   var VCODEC = "avc1.42E01E";
   var decoders = {}; // block index -> decoder state
   var vgroups = {};  // group_id -> { expected, items: [{b, d, frame}], timer }
-  var pendingVgroup = null, vgroupDrawScheduled = false;
+  var pendingVframes = {}, vgroupDrawScheduled = false;
   function closeVgroupItems(items) {
     if (!items) return;
     for (var i = 0; i < items.length; i++) {
       try { items[i].frame.close(); } catch (e) {}
     }
+  }
+  function clearPendingVframes() {
+    for (var k in pendingVframes) {
+      try { pendingVframes[k].frame.close(); } catch (e) {}
+    }
+    pendingVframes = {};
   }
   function vgroupWaitMs() {
     var base = rtt !== null ? Math.round(rtt * 2.5) : 250;
@@ -622,31 +628,29 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     delete vgroups[gid];
     closeVgroupItems(g.items);
   }
-  function vgroupFlush(gid) {
-    var g = vgroups[gid];
-    if (!g) return;
-    if (g.timer) clearTimeout(g.timer);
-    delete vgroups[gid];
-    // Drop any older incomplete groups so frames never jump backwards.
-    for (var k in vgroups) {
-      if (((gid - (+k)) | 0) > 0) vgroupDiscard(+k);
+  function queueVframes(items) {
+    if (!items || !items.length) return;
+    // Merge per block behind `draw`: keep at most one open VideoFrame per block,
+    // without dropping an unshown frame for a block absent from the newer group.
+    for (var mi = 0; mi < items.length; mi++) {
+      var mit = items[mi];
+      if (pendingVframes[mit.b]) {
+        try { pendingVframes[mit.b].frame.close(); } catch (e) {}
+      }
+      pendingVframes[mit.b] = mit;
     }
-    var items = g.items;
-    if (!items.length) return;
-    // Keep at most one completed group pending behind `draw` (bounding open VideoFrames).
-    if (pendingVgroup) closeVgroupItems(pendingVgroup);
-    pendingVgroup = items;
     if (vgroupDrawScheduled) return;
     vgroupDrawScheduled = true;
     draw = draw.then(function () {
       vgroupDrawScheduled = false;
-      var curItems = pendingVgroup;
-      pendingVgroup = null;
-      if (!curItems || !curItems.length) return;
+      var curMap = pendingVframes;
+      pendingVframes = {};
+      var keys = Object.keys(curMap);
+      if (!keys.length) return;
       var rects = [];
       var surf = tileSurface();
-      for (var i = 0; i < curItems.length; i++) {
-        var it = curItems[i], d = it.d, f = it.frame;
+      for (var i = 0; i < keys.length; i++) {
+        var it = curMap[keys[i]], d = it.d, f = it.frame;
         if (!d.closed && decoders[it.b] === d) {
           try {
             surf.ctx.drawImage(f, d.x, d.y);
@@ -668,18 +672,34 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       }
     });
   }
+  function vgroupFlush(gid) {
+    var g = vgroups[gid];
+    if (!g) return;
+    if (g.timer) clearTimeout(g.timer);
+    delete vgroups[gid];
+    // Drop any older incomplete groups so frames never jump backwards.
+    for (var k in vgroups) {
+      if (((gid - (+k)) | 0) > 0) vgroupDiscard(+k);
+    }
+    queueVframes(g.items);
+  }
   function vstop(b) {
     var d = decoders[b];
     if (d) {
       d.closed = true;
-      if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} d.pendingFrame = null; }
       try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
       delete decoders[b];
-      if (pendingVgroup) { closeVgroupItems(pendingVgroup); pendingVgroup = null; }
+      // Drop only the stopping block's pending frame so other blocks never keep stale pixels.
+      if (pendingVframes[b]) {
+        try { pendingVframes[b].frame.close(); } catch (e) {}
+        delete pendingVframes[b];
+      }
       for (var k in vgroups) {
-        // A stopping block will be repainted crisply by tiles; discard any
-        // incomplete multi-block group instead of presenting a half-group tear.
-        vgroupDiscard(+k);
+        var vg = vgroups[k], hasB = false;
+        for (var vi = 0; vi < vg.items.length; vi++) {
+          if (vg.items[vi].b === +b) { hasB = true; break; }
+        }
+        if (hasB || vg.expected > 1) vgroupDiscard(+k);
       }
     }
   }
@@ -690,7 +710,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
-    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, pendingFrame: null, drawScheduled: false, outMeta: [] };
+    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, outMeta: [] };
     try {
       d.dec = new VideoDecoder({
         output: function (frame) {
@@ -706,34 +726,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
             if (grp.items.length >= grp.expected) vgroupFlush(meta.gid);
             return;
           }
-          // Keep at most one decoded frame waiting on `draw` so slow image decodes
-          // never let video frames pile up in memory while preserving strict order
-          // behind any earlier tile batches (including FMT_COPY).
-          if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} }
-          d.pendingFrame = frame;
-          if (!d.drawScheduled) {
-            d.drawScheduled = true;
-            draw = draw.then(function () {
-              d.drawScheduled = false;
-              var f = d.pendingFrame;
-              d.pendingFrame = null;
-              if (!f) return;
-              if (d.closed || decoders[b] !== d) { f.close(); return; }
-              try {
-                var surf = tileSurface();
-                surf.ctx.drawImage(f, d.x, d.y);
-                if (tilePresented && !tileDamaged) {
-                  // Present only this video block's rectangle so an unfinished
-                  // multi-batch tile sweep elsewhere on tileSurf never tears.
-                  ctx.drawImage(surf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
-                  gstats.frames++;
-                  painted();
-                  if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
-                }
-              } catch (e) {}
-              f.close();
-            });
-          }
+          queueVframes([{ b: b, d: d, frame: frame }]);
         },
         error: function () { vfail(b, d); }
       });
@@ -1055,7 +1048,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (m.t === "size") {
       for (var vb in decoders) vstop(vb);
       for (var vg in vgroups) vgroupDiscard(+vg);
-      if (pendingVgroup) { closeVgroupItems(pendingVgroup); pendingVgroup = null; }
+      clearPendingVframes();
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
         sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
@@ -1105,8 +1098,6 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     return out;
   }
   window.__cells = cellsOf;
-  var r5Trace = { batches: [], lastFirstChunk: 0, lastChunks: 0 };
-  window.__r5_trace = r5Trace;
   function onBinary(buf) {
     bytesIn += buf.byteLength;
     var kind = new DataView(buf).getUint8(0);
@@ -1153,8 +1144,6 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       off += 9 + len;
     }
     var arrived = performance.now(), arrival = ++tileArrival;
-    var firstChunkAt = r5Trace.lastFirstChunk || arrived, chunkCount = r5Trace.lastChunks || 1;
-    r5Trace.lastFirstChunk = 0; r5Trace.lastChunks = 0;
     draw = draw.then(function () {
       return Promise.all(jobs.map(function (j) { return j.bmp ? j.bmp.catch(function () { return null; }) : null; }));
     }).then(function (bitmaps) {
@@ -1235,13 +1224,6 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       }
       if (present && !tileDamaged) {
         tilePresent();
-        var shownAt = performance.now();
-        r5Trace.batches.push({
-          seq: seq, bytes: buf.byteLength, count: count, chunks: chunkCount,
-          firstIn: +firstChunkAt.toFixed(1), lastIn: +arrived.toFixed(1),
-          decoded: +decodedAt.toFixed(1), shown: +shownAt.toFixed(1)
-        });
-        if (r5Trace.batches.length > 24) r5Trace.batches.shift();
         tilePresented = true;
         gstats.frames++;
         painted();
@@ -1278,7 +1260,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     cursorCache = {};
     Object.keys(decoders).forEach(function (b) { vstop(+b); });
     for (var vg in vgroups) vgroupDiscard(+vg);
-    if (pendingVgroup) { closeVgroupItems(pendingVgroup); pendingVgroup = null; }
+    clearPendingVframes();
     setTimeout(function () { if (!closed) startLink(); }, wait);
   }
 
@@ -1357,8 +1339,6 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     dc.onmessage = function (ev) {
       var chunk = new Uint8Array(ev.data);
       if (!chunk.length) return;
-      if (!parts.length && !(chunk[0] & 2)) { r5Trace.lastFirstChunk = performance.now(); r5Trace.lastChunks = 0; }
-      if (!(chunk[0] & 2)) r5Trace.lastChunks++;
       parts.push(chunk.subarray(1));
       if (!(chunk[0] & 1)) return;
       var total = 0, i;

@@ -1357,9 +1357,6 @@ async fn session(
     tracing::debug!("session start: video_ok={video_ok}");
     // Graphics pipeline: frames Windows sent so far, acknowledged as the browser draws them.
     let gfx_lossless = gfx.as_ref().is_some_and(|g| g.lock().unwrap().lossless);
-    let gfx_ack_mode = std::env::var("EGFX_ACK_MODE").unwrap_or_default();
-    let gfx_ack_suspend = gfx_ack_mode.eq_ignore_ascii_case("suspend");
-    let gfx_ack_immediate = gfx_ack_mode.eq_ignore_ascii_case("immediate");
     let mut unacked_gfx_ids: std::collections::VecDeque<(u32, std::time::Instant)> = Default::default();
     let mut last_gfx_refresh: Option<std::time::Instant> = None;
     let mut gfx_frames_drawn: u32 = 0;
@@ -1395,7 +1392,6 @@ async fn session(
     // Timing probes: input sent to host -> host's first redraw -> batch sent.
     let mut input_at: Option<std::time::Instant> = None;
     let mut redraw_at: Option<std::time::Instant> = None;
-    let mut key_trace: Option<(std::time::Instant, f32, f32, f32, f32)> = None;
     let (mut host_ms, mut portal_ms): (Vec<f32>, Vec<f32>) = (Vec::new(), Vec::new());
     let mut last_cursor = String::new();
     let mut cursor_cache = CursorCache::new(32);
@@ -1475,11 +1471,7 @@ async fn session(
                         gfx_frames_drawn = gfx_frames_drawn.wrapping_add(1);
                         gfx_ack_wait_ms += end_at.elapsed().as_secs_f64() * 1000.0;
                         gfx_ack_n += 1;
-                        if gfx_ack_suspend {
-                            msgs.push(crate::gfx::frame_ack_suspend(fid, gfx_frames_drawn));
-                        } else {
-                            msgs.push(crate::gfx::frame_ack(fid, gfx_frames_drawn));
-                        }
+                        msgs.push(crate::gfx::frame_ack(fid, gfx_frames_drawn));
                     }
                     if !msgs.is_empty() {
                         let encoded = ironrdp_dvc::encode_dvc_messages(
@@ -1505,9 +1497,7 @@ async fn session(
                 let frozen = tiles.as_ref().is_some_and(|t| t.is_frozen());
                 let dirty = tiles.as_ref().is_some_and(|t| t.has_dirty());
                 let ack_limit = if lan { 2 } else if slow_wan { 1 } else { 2 };
-                let ready = gfx_ack_suspend
-                    || gfx_ack_immediate
-                    || (in_flight.is_empty() && !dirty && !frozen)
+                let ready = (in_flight.is_empty() && !dirty && !frozen)
                     || (!frozen && !dirty && in_flight.len() < ack_limit);
                 if ready {
                     force_flush_lossless_gfx_acks!();
@@ -1520,7 +1510,7 @@ async fn session(
         () => {{
             let refine = refine_due!();
             let can_send = sendable!();
-            let (vid_events, tile_batch, pack_ms) = {
+            let (vid_events, tile_batch) = {
                 // Borrow the authoritative framebuffer synchronously (never across
                 // `.await`) from the lossless EGFX compositor when active, or from
                 // the legacy `DecodedImage` otherwise. In lossless mode, NEVER fall
@@ -1550,7 +1540,6 @@ async fn session(
                         }
                     }
                     let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
-                    let pack_t0 = std::time::Instant::now();
                     let tile_batch = if can_send || !vid_events.is_empty() && sendable!() {
                         let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
                         tiles.as_mut().and_then(|t| {
@@ -1567,7 +1556,6 @@ async fn session(
                     } else {
                         None
                     };
-                    let pack_ms = pack_t0.elapsed().as_secs_f32() * 1000.0;
                     if tile_batch.is_some() && video_ok {
                         if let Some(t) = tiles.as_mut() {
                             let lossy_rects = t.take_lossy_rects();
@@ -1579,9 +1567,9 @@ async fn session(
                             }
                         }
                     }
-                    (vid_events, tile_batch, pack_ms)
+                    (vid_events, tile_batch)
                 } else {
-                    (Vec::new(), None, 0.0)
+                    (Vec::new(), None)
                 }
             };
             for event in vid_events {
@@ -1613,13 +1601,6 @@ async fn session(
                     portal_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                 }
                 io.send_binary(batch).await?;
-                if let Some((kt0, k_to_win, sf_ms, ef_ms, dec_ms)) = key_trace.take() {
-                    let send_start_ms = send_t0.saturating_duration_since(kt0).as_secs_f32() * 1000.0;
-                    let send_done_ms = kt0.elapsed().as_secs_f32() * 1000.0;
-                    tracing::debug!(
-                        "key_trace: seq={sent_seq} bytes={batch_len} key_to_win={k_to_win:.1}ms start_frame={sf_ms:.1}ms end_frame={ef_ms:.1}ms decode={dec_ms:.1}ms pack={pack_ms:.1}ms send_start={send_start_ms:.1}ms send_done={send_done_ms:.1}ms"
-                    );
-                }
                 sent_batch = true;
             }
             // More to send (budget reached, or tiles to sharpen) and room for it:
@@ -2167,9 +2148,6 @@ async fn session(
                         if matches!(other, ClientMsg::Move { .. }) {
                             moves_in += 1;
                         }
-                        if matches!(other, ClientMsg::Key { d: true, .. }) {
-                            key_trace = Some((std::time::Instant::now(), -1.0, -1.0, -1.0, 0.0));
-                        }
                         if !matches!(other, ClientMsg::Sync { .. } | ClientMsg::ReleaseAll) {
                             last_input = std::time::Instant::now();
                         }
@@ -2184,11 +2162,6 @@ async fn session(
                 let out = stage
                     .process_fastpath_input(&mut image, &events)
                     .map_err(|e| anyhow!("RDP input error: {e:#}"))?;
-                if let Some((kt0, k_to_win, _, _, _)) = key_trace.as_mut() {
-                    if *k_to_win < 0.0 {
-                        *k_to_win = kt0.elapsed().as_secs_f32() * 1000.0;
-                    }
-                }
                 (false, false, false, None, out)
             }
             pdu = framed.read_pdu() => {
@@ -2579,15 +2552,6 @@ async fn session(
                         }
                         tstat.updates += 1;
                         last_update = now;
-                        if let Some((kt0, _, sf_ms, ef_ms, dec_ms)) = key_trace.as_mut() {
-                            if *ef_ms < 0.0 {
-                                *sf_ms = frame
-                                    .start_at
-                                    .map_or(-1.0, |t| t.saturating_duration_since(*kt0).as_secs_f32() * 1000.0);
-                                *ef_ms = frame.end_at.saturating_duration_since(*kt0).as_secs_f32() * 1000.0;
-                                *dec_ms = frame.decode_us as f32 / 1000.0;
-                            }
-                        }
                         if let Some(t) = input_at.take() {
                             host_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                             redraw_at = Some(now);
@@ -2610,9 +2574,6 @@ async fn session(
                             }
                         }
                         unacked_gfx_ids.push_back((frame.id, frame.end_at));
-                    }
-                    if gfx_ack_suspend || gfx_ack_immediate {
-                        flush_lossless_gfx_acks!();
                     }
                     // Each `LosslessFrame` ended at a real Windows `EndFrame`
                     // boundary: send immediately without strip-coalescing timers.

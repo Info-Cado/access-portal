@@ -64,9 +64,17 @@ bit-exact `Planar` updates plus copy, fill and cache commands bracketed by real
   set it, and falls back to classic bitmaps with strip coalescing.
 - **No restart needed:** `ImageQuality = 1` applies to new RDP sessions at once;
   already-running sessions keep their negotiated codec until reconnect.
+- **Host graphics & sign-in defaults:** On start (`tune_remote_desktop` in
+  `src/host.rs`), the app also configures Windows for GPU session rendering,
+  H.264 encoding (used when `EGFX=on`), and 60 frames a second (the frame rate
+  applies after a reboot). It also turns off Windows' "Don't display last
+  signed-in" setting, so after a restart the sign-in screen shows the last
+  account that signed in instead of an empty "Other user" box asking for a name
+  (no automatic sign-in, and no account, password or Remote Desktop change).
 - **Optional GPU H.264 passthrough (`EGFX=on`):** Forwards Windows' AVC444 H.264
   stream directly to WebCodecs instead of using tiles (useful if smooth
   full-screen photo/video motion matters more than exact ClearType text).
+  Browsers that cannot decode H.264 (`?vd=2` is not sent) stay on tiles.
 
 ### Local network mode
 
@@ -117,9 +125,11 @@ disable it.
 The session page tries a direct reliable/ordered WebRTC data channel first
 (`/rtc/<app>`), running WebCodecs checks and ICE gathering in parallel and
 stopping ICE wait once candidates go quiet. If no direct link opens within 8 s,
-it falls back to a WebSocket (`/ws/<app>`). Set `P2P=off` to disable WebRTC, or
-set `ICE_SERVERS`, `ICE_USERNAME` and `ICE_CREDENTIAL` for a TURN relay behind
-strict NATs.
+it falls back to a WebSocket (`/ws/<app>`), carrying the same messages.
+Hovering the Files button shows which one is in use. Set `P2P=off` to disable
+WebRTC, or set `ICE_SERVERS`, `ICE_USERNAME` and `ICE_CREDENTIAL` for a TURN
+relay behind strict NATs; the web page and signalling still need to be reachable
+by the user, while session traffic goes direct.
 
 Channels used on the RDP connection:
 

@@ -70,8 +70,6 @@ pub struct LosslessFrame {
     pub wire_ms: f32,
     /// Microseconds spent decoding Planar/ClearCodec/Uncompressed inside this frame.
     pub decode_us: u64,
-    /// Monotonic timestamp when `StartFrame` arrived.
-    pub start_at: Option<Instant>,
     /// Monotonic timestamp when `EndFrame` completed.
     pub end_at: Instant,
 }
@@ -599,7 +597,6 @@ impl LosslessCompositor {
             copy_hint,
             wire_ms: 0.0,
             decode_us: 0,
-            start_at: None,
             end_at: Instant::now(),
         }
     }
@@ -690,18 +687,8 @@ fn make_channel(lossless: bool) -> (Channel, SharedRef) {
 
 /// The acknowledgement Windows waits for before sending more frames.
 pub fn frame_ack(frame_id: u32, total_frames_decoded: u32) -> DvcMessage {
-    frame_ack_with_depth(frame_id, total_frames_decoded, QueueDepth::Unavailable)
-}
-
-/// Frame acknowledgement with an explicit `queueDepth` (e.g. `QueueDepth::Suspend`
-/// = `0xFFFF_FFFF` to disable Windows' frame-ack wait for throughput diagnostics).
-pub fn frame_ack_suspend(frame_id: u32, total_frames_decoded: u32) -> DvcMessage {
-    frame_ack_with_depth(frame_id, total_frames_decoded, QueueDepth::Suspend)
-}
-
-fn frame_ack_with_depth(frame_id: u32, total_frames_decoded: u32, queue_depth: QueueDepth) -> DvcMessage {
     Box::new(GfxPdu::FrameAcknowledge(FrameAcknowledgePdu {
-        queue_depth,
+        queue_depth: QueueDepth::Unavailable,
         frame_id,
         total_frames_decoded,
     }))
@@ -1012,7 +999,6 @@ impl Channel {
                     let mut frame = sh.compositor.end_frame(p.frame_id);
                     frame.wire_ms = wire_ms;
                     frame.decode_us = decode_us;
-                    frame.start_at = start_at;
                     frame.end_at = now;
                     sh.frames.push(frame);
                 } else {

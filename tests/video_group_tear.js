@@ -168,8 +168,8 @@ function pxAt(canvas, x, y) {
 
     ctx.videoPacket(groupedPkt(0, 1, 0, 1, 2, [10, 20, 30]), true);
     ctx.videoPacket(groupedPkt(1, 1, 0, 1, 2, [10, 20, 30]), true);
-    const firstPending = ctx.pendingVgroup;
-    assert(firstPending && firstPending.length === 2, "first group queued");
+    const firstPending = [ctx.pendingVframes[0], ctx.pendingVframes[1]];
+    assert(firstPending[0] && firstPending[1], "first group queued");
 
     ctx.videoPacket(groupedPkt(0, 1, 1, 2, 2, [40, 50, 60]), true);
     ctx.videoPacket(groupedPkt(1, 1, 1, 2, 2, [40, 50, 60]), true);
@@ -178,7 +178,7 @@ function pxAt(canvas, x, y) {
     releaseDraw();
     await ctx.draw;
     assert.deepStrictEqual(pxAt(screen, 10, 10), [40, 50, 60], "latest group drawn");
-    assert.strictEqual(ctx.pendingVgroup, null, "pending group cleared after draw");
+    assert.strictEqual(Object.keys(ctx.pendingVframes).length, 0, "pending frames cleared after draw");
   }
 
   // Test 3 (S3): Runtime VideoDecoder error stops decoder and notifies server via `vfail`.
@@ -191,5 +191,66 @@ function pxAt(canvas, x, y) {
     assert.strictEqual(ctx.decoders[3], undefined, "failed decoder removed");
   }
 
-  console.log("video_group_tear: 3/3 passed");
+  // Test 4 (C2a): A newer completed group with different blocks must NOT close
+  // or drop an unshown pending frame for blocks absent from the newer group.
+  {
+    const { ctx, screen } = createHarness();
+    const surf = ctx.tileSurface();
+    surf.ctx.fillStyle = "rgb(255,255,255)";
+    surf.ctx.fillRect(0, 0, 1024, 1024);
+    ctx.tilePresent();
+    ctx.tilePresented = true;
+    ctx.vstart(0, 1, 0, 0, 512, 512);
+    ctx.vstart(1, 1, 512, 512, 512, 512);
+
+    let releaseDraw;
+    ctx.draw = new Promise((r) => { releaseDraw = r; });
+
+    ctx.videoPacket(groupedPkt(0, 1, 0, 10, 2, [10, 20, 30]), true);
+    ctx.videoPacket(groupedPkt(1, 1, 0, 10, 2, [10, 20, 30]), true);
+    const frameA = ctx.pendingVframes[0].frame;
+    const frameB1 = ctx.pendingVframes[1].frame;
+
+    // Newer group updates only block 1.
+    ctx.videoPacket(groupedPkt(1, 1, 1, 11, 1, [90, 100, 110]), true);
+    assert.strictEqual(frameA.closed, false, "block 0 frame preserved across disjoint newer group");
+    assert.strictEqual(frameB1.closed, true, "superseded block 1 frame closed immediately");
+
+    releaseDraw();
+    await ctx.draw;
+    assert.deepStrictEqual(pxAt(screen, 10, 10), [10, 20, 30], "block 0 drew its pending frame");
+    assert.deepStrictEqual(pxAt(screen, 600, 600), [90, 100, 110], "block 1 drew its newer frame");
+  }
+
+  // Test 5 (C2b): Stopping one block (`vstop`) must close only that block's
+  // pending frame and keep other blocks' pending frames intact.
+  {
+    const { ctx, screen } = createHarness();
+    const surf = ctx.tileSurface();
+    surf.ctx.fillStyle = "rgb(255,255,255)";
+    surf.ctx.fillRect(0, 0, 1024, 1024);
+    ctx.tilePresent();
+    ctx.tilePresented = true;
+    ctx.vstart(0, 1, 0, 0, 512, 512);
+    ctx.vstart(1, 1, 512, 512, 512, 512);
+
+    let releaseDraw;
+    ctx.draw = new Promise((r) => { releaseDraw = r; });
+
+    ctx.videoPacket(groupedPkt(0, 1, 0, 20, 2, [11, 22, 33]), true);
+    ctx.videoPacket(groupedPkt(1, 1, 0, 20, 2, [44, 55, 66]), true);
+    const frameA = ctx.pendingVframes[0].frame;
+    const frameB = ctx.pendingVframes[1].frame;
+
+    ctx.vstop(0);
+    assert.strictEqual(frameA.closed, true, "stopped block 0 pending frame closed");
+    assert.strictEqual(frameB.closed, false, "sibling block 1 pending frame kept open");
+
+    releaseDraw();
+    await ctx.draw;
+    assert.deepStrictEqual(pxAt(screen, 10, 10), [255, 255, 255], "stopped block 0 not drawn");
+    assert.deepStrictEqual(pxAt(screen, 600, 600), [44, 55, 66], "sibling block 1 still drawn");
+  }
+
+  console.log("video_group_tear: 5/5 passed");
 })();
