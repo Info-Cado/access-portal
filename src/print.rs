@@ -334,6 +334,80 @@ mod tests {
         assert!(!is_whole_pdf(b""));
     }
 
+    /// Send jobs through the printer requests Windows sends: open, write in
+    /// pieces, close. Returns what the browser would be told, in order.
+    fn print(dir: &std::path::Path, jobs: &[&[u8]]) -> Vec<PrintedFile> {
+        use ironrdp_rdpdr::pdu::efs::{DeviceCloseRequest, DeviceWriteRequest, MajorFunction, MinorFunction};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut backend = Backend::new(Box::new(ironrdp_rdpdr::NoopRdpdrBackend), dir.to_path_buf(), tx);
+        let io = |file_id, major_function| DeviceIoRequest {
+            device_id: PRINTER_DEVICE_ID,
+            file_id,
+            completion_id: 0,
+            major_function,
+            minor_function: MinorFunction::from(0),
+        };
+        for data in jobs {
+            // What `PrinterIoRequest::Create` does, without its many unused fields.
+            let id = backend.next_file_id;
+            backend.next_file_id += 1;
+            backend.jobs.insert(id, Job::Open(Vec::new()));
+            for piece in data.chunks(64 * 1024) {
+                let write = DeviceWriteRequest { device_io_request: io(id, MajorFunction::Write), offset: 0, write_data: piece.to_vec() };
+                backend.handle_printer_io_request(PrinterIoRequest::Write(write)).unwrap();
+            }
+            let close = DeviceCloseRequest { device_io_request: io(id, MajorFunction::Close) };
+            backend.handle_printer_io_request(PrinterIoRequest::Close(close)).unwrap();
+        }
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn every_job_is_saved_whole_or_reported() {
+        let dir = std::env::temp_dir().join(format!("portal-print-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let body = vec![b'x'; 3 * 1024 * 1024];
+        let good = [b"%PDF-1.7\n".as_slice(), &body, b"\n%%EOF\n"].concat();
+        let cut = &good[..good.len() / 2];
+        let got = print(&dir, &[&good, cut, b"", &good, &good]);
+        assert_eq!(got.len(), 4, "an empty job says nothing");
+        assert_eq!(got[1].error, Some("Printing was cancelled or cut off"));
+        let saved: Vec<_> = got.iter().filter(|f| f.error.is_none()).collect();
+        assert_eq!(saved.len(), 3);
+        for f in &saved {
+            assert_eq!(std::fs::read(dir.join(&f.name)).unwrap(), good);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_job_past_the_limit_is_reported() {
+        let dir = std::env::temp_dir().join(format!("portal-print-big-{}", std::process::id()));
+        let big = vec![b'x'; MAX_JOB_BYTES + 1];
+        let got = print(&dir, &[&big]);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].error, Some("Print job too large"));
+        assert!(!dir.exists());
+    }
+
+    /// With `PRINT_SAMPLES` set to a folder of PDFs made by the Windows driver,
+    /// run each one through and show what it would be called.
+    #[test]
+    fn real_driver_output() {
+        let Ok(samples) = std::env::var("PRINT_SAMPLES") else { return };
+        let dir = std::env::temp_dir().join(format!("portal-print-real-{}", std::process::id()));
+        for entry in std::fs::read_dir(samples).unwrap() {
+            let path = entry.unwrap().path();
+            let data = std::fs::read(&path).unwrap();
+            let got = print(&dir, &[&data]);
+            assert_eq!(got[0].error, None, "{path:?}");
+            println!("{:?} -> {:?}", path.file_name().unwrap(), got[0].name);
+            assert_eq!(std::fs::read(dir.join(&got[0].name)).unwrap(), data);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn files_are_named_after_the_document() {
         let title = |t: &[u8]| document_name(&[b"%PDF /Title (".as_slice(), t, b") >> %%EOF"].concat());

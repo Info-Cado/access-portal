@@ -197,7 +197,19 @@ function Fix($id) {
       }
     }
     'pdf' {
-      Enable-WindowsOptionalFeature -Online -FeatureName 'Printing-PrintToPDFServices-Features' -NoRestart -ErrorAction Stop | Out-Null
+      Set-Service Spooler -StartupType Automatic
+      Start-Service Spooler
+      $feature = 'Printing-PrintToPDFServices-Features'
+      $driver = 'Microsoft Print To PDF'
+      Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
+      # The feature can be on while the driver is gone (someone removed it).
+      if (-not (Get-PrinterDriver -Name $driver -ErrorAction SilentlyContinue)) {
+        try { Add-PrinterDriver -Name $driver -ErrorAction Stop }
+        catch {
+          Disable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
+          Enable-WindowsOptionalFeature -Online -FeatureName $feature -NoRestart -ErrorAction Stop | Out-Null
+        }
+      }
     }
     'policies' {
       foreach ($w in $wanted) {
@@ -249,8 +261,8 @@ function Checks {
 
   $pdf = [bool](Get-PrinterDriver -Name 'Microsoft Print To PDF' -ErrorAction SilentlyContinue)
   $list += [ordered]@{ id = 'pdf'; label = 'Printing to the browser works'; ok = $pdf
-    detail = $(if ($pdf) { "Windows' PDF printer driver is installed." } else { "Windows' Microsoft Print to PDF feature is turned off." })
-    fix = 'Turn on Microsoft Print to PDF.'; restarts = $false }
+    detail = $(if ($pdf) { "Windows' PDF printer driver is installed." } else { "Windows' Microsoft Print to PDF driver is missing." })
+    fix = 'Install Microsoft Print to PDF.'; restarts = $false }
 
   # Windows Home's licence turns these off for Remote Desktop sessions, in
   # services RDP Wrapper doesn't touch; Pro and Enterprise allow them.

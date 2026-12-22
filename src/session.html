@@ -1907,6 +1907,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
 
   function printed(m) {
     printQueue.push(m.error ? { error: m.error } : { name: m.name, size: m.size, url: "/files/dl/" + encodeURIComponent(m.name) + "?inline=1" });
+    if (printJob && printJob.done) printJob = null;
     nextPrint();
     if (!panel.classList.contains("hidden")) refresh();
   }
@@ -1934,6 +1935,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // The frame is ready when its load event says the whole document is in; the
   // bytes are already here, so nothing is left to wait for.
   function openPrintWindow(job) {
+    job.done = false;
     if (printFrame) { URL.revokeObjectURL(printFrame.src); printFrame.remove(); }
     var f = printFrame = document.createElement("iframe");
     f.style.cssText = "position:fixed;left:-20px;top:-20px;width:10px;height:10px;opacity:0;border:0";
@@ -1959,7 +1961,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (!printDialogAt || performance.now() - printDialogAt < 1000 || printCard.contains(e.target)) return;
     printDialogAt = 0;
     if (document.activeElement === printFrame) canvas.focus();
-    donePrint();
+    if (printQueue.length) { donePrint(); return; }
+    // Keep Print at hand for a moment, in case no window actually opened.
+    var job = printJob;
+    if (job) { job.done = true; setTimeout(function () { if (printJob === job && !printDialogAt) donePrint(); }, 10000); }
   }
   ["pointerdown", "pointermove", "keydown"].forEach(function (t) { window.addEventListener(t, printWindowClosed, true); });
   document.addEventListener("visibilitychange", function () { if (!document.hidden) nextPrint(); });
