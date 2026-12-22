@@ -1151,14 +1151,12 @@ mod imp {
                 matches!(Key::open(win::HKEY_LOCAL_MACHINE, &format!(r"{list}\{class}"), false), Ok(Some(_)))
             })
         };
-        let (mut done, mut refused, mut problems, mut unseen) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let looked = crate::tasks::for_each(&mut unseen, |task| {
+        let started = std::time::Instant::now();
+        let candidates = tasks_the_account_could_write(&files, sid, out);
+        tracing::debug!("looked at the scheduled task files in {} ms", started.elapsed().as_millis());
+        let (mut done, mut refused, mut problems, mut unopened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let looked = crate::tasks::visit(&candidates, &mut unopened, |task| {
             let path = task.path.clone();
-            match win::security_of(&files.join(path.trim_start_matches('\\'))) {
-                Ok(Some((rights, _))) if super::account_could_write(&rights, sid) => {}
-                Ok(_) => return,
-                Err(e) => return problems.push(format!("{e:#}")),
-            }
             match task.xml() {
                 Ok(xml) if !super::sign_in_task(&xml, them, machine) => {}
                 Err(e) => problems.push(format!("Could not read the scheduled task {path}: {e:#}")),
@@ -1175,7 +1173,44 @@ mod imp {
         out.done.append(&mut done);
         out.refused.append(&mut refused);
         out.problems.append(&mut problems);
-        out.problems.append(&mut unseen);
+        out.problems.append(&mut unopened);
+    }
+
+    /// The tasks (`\Folder\Name`) whose file the account may write, also ones
+    /// that keep administrators from reading them. Under `\Microsoft` a
+    /// standard user can make none, so that is not looked at.
+    fn tasks_the_account_could_write(files: &std::path::Path, sid: &str, out: &mut super::Prepared) -> Vec<String> {
+        let _rights = win::BackupRestore::begin();
+        let mut found = Vec::new();
+        let mut folders = vec![files.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            let entries = || -> std::io::Result<Vec<(std::path::PathBuf, bool)>> {
+                std::fs::read_dir(&folder)?.map(|e| e.and_then(|e| Ok((e.path(), e.file_type()?.is_dir())))).collect()
+            };
+            let entries = match entries() {
+                Ok(entries) => entries,
+                Err(e) => {
+                    out.problems.push(format!("Could not look through the scheduled tasks in {}: {e}", folder.display()));
+                    continue;
+                }
+            };
+            for (path, is_folder) in entries {
+                if is_folder {
+                    if path != files.join("Microsoft") {
+                        folders.push(path);
+                    }
+                    continue;
+                }
+                match win::security_of(&path) {
+                    Ok(Some((rights, _))) if super::account_could_write(&rights, sid) => {
+                        found.push(format!(r"\{}", path.strip_prefix(files).unwrap_or(&path).display()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => out.problems.push(format!("{e:#}")),
+                }
+            }
+        }
+        found
     }
 
     /// Restricted by this version or any older one: an account whose move to
