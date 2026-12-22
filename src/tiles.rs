@@ -44,10 +44,18 @@ const FMT_COPY: u8 = 5;
 /// Batch flag: this batch completes all pending dirty tiles for the current frame,
 /// so the browser presents the offscreen backing canvas whole (zero tearing).
 pub const BATCH_FLAG_PRESENT: u8 = 1;
+/// Batch flag: this batch begins a full cache-cleared lossless repaint after a
+/// browser decode or cache failure; the browser resets its damage state on receipt.
+pub const BATCH_FLAG_REPAIR: u8 = 2;
 /// Number of decoded lossless tile slots cached in the browser (exact SHA-256 keyed).
 const TILE_CACHE_SLOTS: usize = 192;
 /// Only cache lossless PNG tiles at least this big; tiny diffs aren't worth a slot.
 const TILE_CACHE_MIN_BYTES: usize = 256;
+/// Skip SHA-256 hashing for tiny sub-tiles that are too small to cache.
+const TILE_CACHE_MIN_PIXELS: usize = 16 * 16;
+/// Maximum time updated tiles may wait offscreen before being presented during
+/// sustained high-rate updates on a constrained link.
+const MAX_UNPRESENTED: std::time::Duration = std::time::Duration::from_millis(100);
 /// Many-colour regions smaller than this are not worth a lossy pass.
 const MIN_LOSSY_PIXELS: usize = 64 * 64;
 const JPEG_QUALITY: u8 = 90;
@@ -96,6 +104,12 @@ impl TileCache {
         self.by_hash.insert(key, slot as u16);
         slot as u16
     }
+
+    fn clear(&mut self) {
+        self.slots.fill(None);
+        self.by_hash.clear();
+        self.next_slot = 0;
+    }
 }
 
 pub struct Tiles {
@@ -111,6 +125,17 @@ pub struct Tiles {
     /// Tiles that must be resent as a whole, losslessly — used when a video block
     /// goes quiet and its area needs a crisp repaint (the shadow there is stale).
     force: Vec<bool>,
+    /// Snapshot of tiles dirty at the start of the current multi-batch sweep;
+    /// once every tile in this mask has been sent, we present even if newer
+    /// changes arrived while sending (prevents present starvation).
+    sweep_mask: Vec<bool>,
+    sweep_active: bool,
+    /// True when at least one tile has been sent offscreen since the last present.
+    unpresented: bool,
+    /// When the browser was last told to present its offscreen surface.
+    last_present: std::time::Instant,
+    /// Set by `reset_cache_and_repaint`; cleared on the first emitted repair batch.
+    repair_pending: bool,
     /// Where the next batch starts, so every tile gets its turn.
     cursor: usize,
     /// Local network: tiles are packed the fastest way (see the module notes).
@@ -136,9 +161,14 @@ struct Job {
     w: usize,
     h: usize,
     rgb: Vec<u8>,
-    hash: [u8; 32],
     lossless_only: bool,
     full_tile: bool,
+}
+
+/// Result of packing one tile on a worker thread.
+enum Packed {
+    CacheHit(u16),
+    Encoded { fmt: u8, data: Vec<u8>, hash: Option<[u8; 32]> },
 }
 
 impl Tiles {
@@ -154,6 +184,11 @@ impl Tiles {
             dirty: vec![false; cols * rows],
             lossy: vec![false; cols * rows],
             force: vec![false; cols * rows],
+            sweep_mask: vec![false; cols * rows],
+            sweep_active: false,
+            unpresented: false,
+            last_present: std::time::Instant::now(),
+            repair_pending: false,
             cursor: 0,
             lan,
             lossless_link: false,
@@ -228,9 +263,31 @@ impl Tiles {
         self.dirty.iter().any(|d| *d)
     }
 
+    /// True when earlier batches sent offscreen pixels without `BATCH_FLAG_PRESENT`
+    /// and no dirty tiles remain, so an empty present batch must be emitted.
+    pub fn needs_present(&self) -> bool {
+        self.unpresented && !self.has_dirty()
+    }
+
+    /// Clear the mirrored tile cache and force a crisp lossless repaint of the
+    /// whole screen. Called when the browser reports a decode or cache failure
+    /// so wrong pixels can never linger or spread through cache hits or copies.
+    pub fn reset_cache_and_repaint(&mut self) {
+        self.cache.clear();
+        self.initialized = false;
+        self.dirty.fill(true);
+        self.force.fill(true);
+        self.lossy.fill(false);
+        self.sweep_mask.fill(false);
+        self.sweep_active = false;
+        self.unpresented = false;
+        self.repair_pending = true;
+        self.cursor = 0;
+    }
+
     #[cfg(test)]
     pub fn has_work(&self) -> bool {
-        self.has_dirty() || self.has_lossy()
+        self.has_dirty() || self.has_lossy() || self.unpresented
     }
 
     /// Encode pending changes into one batch of at most roughly `budget` bytes.
@@ -257,6 +314,13 @@ impl Tiles {
         out.push(0); // flags (filled in once we know whether dirty tiles remain)
         let mut count: u16 = 0;
 
+        // Snapshot the current dirty set when starting a fresh sweep so we always
+        // present once every originally-dirty tile has been sent (no starvation).
+        if !refine && !self.sweep_active && self.has_dirty() {
+            self.sweep_mask.copy_from_slice(&self.dirty);
+            self.sweep_active = true;
+        }
+
         // Exact scroll / window-drag copy detection: when a large area moved
         // verbatim from the previous frame, emit a 17-byte FMT_COPY before tile
         // diffing so moved tiles cost 0 bytes and 0 PNG CPU. Every copied pixel
@@ -269,130 +333,186 @@ impl Tiles {
             }
         }
 
-        // Collect all changed tiles up to `budget` and pack them in parallel
-        // across cores on both local-network and internet links.
-        let mut jobs: Vec<Job> = Vec::new();
-        let mut guess = 0usize;
+        // Collect changed tiles in parallel waves up to `budget` actual bytes so
+        // cache hits (2 bytes each) never split a small UI update across batches
+        // while keeping SHA-256 and PNG/JPEG packing off the session thread.
         self.last_lossy_rects.clear();
+        let allow_lossy = !self.lossless_link;
+        let comp = if self.lan && self.lossless_link {
+            png::Compression::Fast
+        } else if !self.lan && self.slow_link {
+            png::Compression::High
+        } else {
+            png::Compression::Balanced
+        };
 
         let total = self.dirty.len();
-        for step in 0..total {
-            let idx = (self.cursor + step) % total;
-            let is_dirty = self.dirty[idx];
-            if !is_dirty && !(refine && self.lossy[idx]) {
-                continue;
-            }
-            if out.len() + guess > budget || usize::from(count) + jobs.len() >= usize::from(u16::MAX) {
-                self.cursor = idx;
+        let mut visited = 0usize;
+        while visited < total && usize::from(count) < usize::from(u16::MAX) {
+            if (count > 0 && out.len() >= budget) || (!self.has_dirty() && !refine) {
                 break;
             }
-
-            let x0 = (idx % self.cols) * TILE;
-            let y0 = (idx / self.cols) * TILE;
-            let x1 = (x0 + TILE).min(self.width);
-            let y1 = (y0 + TILE).min(self.height);
-
-            // A tile inside a video block is covered by the video stream; drop its
-            // update (video blocks are tile-aligned, so a tile is wholly in or out).
-            if skip.iter().any(|r| {
-                x0 >= usize::from(r.left)
-                    && x0 <= usize::from(r.right)
-                    && y0 >= usize::from(r.top)
-                    && y0 <= usize::from(r.bottom)
-            }) {
-                self.dirty[idx] = false;
-                self.lossy[idx] = false;
-                continue;
-            }
-
-            let (bx0, by0, bx1, by1, lossless_only) = if is_dirty && !self.force[idx] {
-                self.dirty[idx] = false;
-                match self.changed_box(frame, stride, bpp, x0, y0, x1, y1) {
-                    Some((a, b, c, d)) => (a, b, c, d, false),
-                    None => continue,
+            let mut jobs: Vec<Job> = Vec::new();
+            let mut guess = 0usize;
+            while visited < total {
+                let idx = self.cursor;
+                let is_dirty = self.dirty[idx];
+                if !is_dirty && !(refine && self.lossy[idx]) {
+                    self.cursor = (self.cursor + 1) % total;
+                    visited += 1;
+                    continue;
                 }
-            } else {
-                // A forced repaint, or a lossy tile being refined: send the whole
-                // tile losslessly.
-                self.dirty[idx] = false;
-                self.force[idx] = false;
-                (x0, y0, x1, y1, true)
-            };
+                if (count > 0 || !jobs.is_empty()) && out.len() + guess >= budget {
+                    break;
+                }
+                if usize::from(count) + jobs.len() >= usize::from(u16::MAX) {
+                    break;
+                }
+                self.cursor = (self.cursor + 1) % total;
+                visited += 1;
 
-            let (w, h) = (bx1 - bx0, by1 - by0);
-            let mut rgb = Vec::with_capacity(w * h * 3);
-            for y in by0..by1 {
-                let row = y * stride + bx0 * bpp;
-                let src = &frame[row..row + w * bpp];
-                self.shadow[row..row + w * bpp].copy_from_slice(src);
-                for px in src.chunks_exact(bpp) {
-                    rgb.extend_from_slice(&px[..3]);
+                let x0 = (idx % self.cols) * TILE;
+                let y0 = (idx / self.cols) * TILE;
+                let x1 = (x0 + TILE).min(self.width);
+                let y1 = (y0 + TILE).min(self.height);
+
+                // A tile inside a video block is covered by the video stream; drop its
+                // update (video blocks are tile-aligned, so a tile is wholly in or out).
+                if skip.iter().any(|r| {
+                    x0 >= usize::from(r.left)
+                        && x0 <= usize::from(r.right)
+                        && y0 >= usize::from(r.top)
+                        && y0 <= usize::from(r.bottom)
+                }) {
+                    self.dirty[idx] = false;
+                    self.lossy[idx] = false;
+                    self.force[idx] = false;
+                    self.sweep_mask[idx] = false;
+                    continue;
+                }
+
+                let (bx0, by0, bx1, by1, lossless_only) = if is_dirty && !self.force[idx] {
+                    self.dirty[idx] = false;
+                    self.sweep_mask[idx] = false;
+                    match self.changed_box(frame, stride, bpp, x0, y0, x1, y1) {
+                        Some((a, b, c, d)) => (a, b, c, d, false),
+                        None => continue,
+                    }
+                } else {
+                    // A forced repaint, or a lossy tile being refined: send the whole
+                    // tile losslessly.
+                    self.dirty[idx] = false;
+                    self.force[idx] = false;
+                    self.sweep_mask[idx] = false;
+                    (x0, y0, x1, y1, true)
+                };
+
+                let (w, h) = (bx1 - bx0, by1 - by0);
+                let mut rgb = Vec::with_capacity(w * h * 3);
+                for y in by0..by1 {
+                    let row = y * stride + bx0 * bpp;
+                    let src = &frame[row..row + w * bpp];
+                    self.shadow[row..row + w * bpp].copy_from_slice(src);
+                    for px in src.chunks_exact(bpp) {
+                        rgb.extend_from_slice(&px[..3]);
+                    }
+                }
+
+                // Fast solid-color check before hashing or encoding: uniform fills
+                // take 16 bytes on the wire and need no PNG encode or browser decode.
+                let full_tile = bx0 == x0 && by0 == y0 && bx1 == x1 && by1 == y1;
+                if let Some(rgb_solid) = solid_color(&rgb) {
+                    self.note_sent(idx, FMT_SOLID, lossless_only || full_tile);
+                    put_solid(&mut out, bx0, by0, w, h, rgb_solid);
+                    count += 1;
+                    continue;
+                }
+
+                // Estimate packed size so one wave respects `budget`; if tiles turn
+                // out smaller (e.g. cache hits), the outer loop packs another wave.
+                guess += if self.lan { rgb.len() / 2 } else { (rgb.len() / 6).max(2048) };
+                jobs.push(Job { idx, x: bx0, y: by0, w, h, rgb, lossless_only, full_tile });
+            }
+
+            if jobs.is_empty() {
+                break;
+            }
+            for (job, packed) in jobs.iter().zip(pack_all(&jobs, allow_lossy, comp, &self.cache.by_hash)) {
+                match packed {
+                    Some(Packed::CacheHit(slot)) => {
+                        self.note_sent(job.idx, FMT_CACHE_HIT, job.lossless_only || job.full_tile);
+                        put_tile(&mut out, job.x, job.y, FMT_CACHE_HIT, &slot.to_le_bytes());
+                        count += 1;
+                    }
+                    Some(Packed::Encoded { fmt, data, hash }) => {
+                        if fmt == FMT_JPEG {
+                            self.last_lossy_rects.push(InclusiveRectangle {
+                                left: job.x as u16,
+                                top: job.y as u16,
+                                right: (job.x + job.w).saturating_sub(1) as u16,
+                                bottom: (job.y + job.h).saturating_sub(1) as u16,
+                            });
+                        }
+                        self.note_sent(job.idx, fmt, job.lossless_only || job.full_tile);
+                        self.emit_encoded(&mut out, job.x, job.y, fmt, &data, hash);
+                        count += 1;
+                    }
+                    None => {}
                 }
             }
-
-            // Fast solid-color check before hashing or encoding: uniform fills
-            // take 16 bytes on the wire and need no PNG encode or browser decode.
-            let full_tile = bx0 == x0 && by0 == y0 && bx1 == x1 && by1 == y1;
-            if let Some(rgb_solid) = solid_color(&rgb) {
-                self.note_sent(idx, FMT_SOLID, lossless_only || full_tile);
-                put_solid(&mut out, bx0, by0, w, h, rgb_solid);
-                count += 1;
-                continue;
-            }
-
-            // Content-addressed exact cache check: if the browser already holds
-            // this exact (w, h, pixels) lossless bitmap, send a 2-byte reference.
-            let hash = TileCache::key(w, h, &rgb);
-            if let Some(slot) = self.cache.get(&hash) {
-                self.note_sent(idx, FMT_CACHE_HIT, lossless_only || full_tile);
-                put_tile(&mut out, bx0, by0, FMT_CACHE_HIT, &slot.to_le_bytes());
-                count += 1;
-                continue;
-            }
-
-            // Estimate packed size conservatively so batches respect `budget`
-            // while still packing a full UI frame in parallel across cores.
-            guess += if self.lan { rgb.len() / 2 } else { (rgb.len() / 6).max(2048) };
-            jobs.push(Job { idx, x: bx0, y: by0, w, h, rgb, hash, lossless_only, full_tile });
         }
 
-        if !jobs.is_empty() {
-            let allow_lossy = !self.lossless_link;
-            let comp = if self.lan && self.lossless_link {
-                png::Compression::Fast
-            } else if !self.lan && self.slow_link {
-                png::Compression::High
-            } else {
-                png::Compression::Balanced
-            };
-            for (job, packed) in jobs.iter().zip(pack_all(&jobs, allow_lossy, comp)) {
-                let Some((fmt, data)) = packed else { continue };
-                if fmt == FMT_JPEG {
-                    self.last_lossy_rects.push(InclusiveRectangle {
-                        left: job.x as u16,
-                        top: job.y as u16,
-                        right: (job.x + job.w).saturating_sub(1) as u16,
-                        bottom: (job.y + job.h).saturating_sub(1) as u16,
-                    });
-                }
-                self.note_sent(job.idx, fmt, job.lossless_only || job.full_tile);
-                self.emit_encoded(&mut out, job.x, job.y, fmt, &data, job.hash);
-                count += 1;
-            }
-        }
+        let no_dirty = !self.has_dirty();
+        let sweep_finished = self.sweep_active && !self.sweep_mask.iter().any(|m| *m);
+        let present_due = refine || no_dirty || sweep_finished || self.last_present.elapsed() >= MAX_UNPRESENTED;
 
         if count == 0 {
+            if self.unpresented && present_due {
+                self.unpresented = false;
+                self.last_present = std::time::Instant::now();
+                if no_dirty {
+                    self.cursor = 0;
+                }
+                if sweep_finished || no_dirty {
+                    self.sweep_active = false;
+                    self.sweep_mask.fill(false);
+                }
+                let mut flags = BATCH_FLAG_PRESENT;
+                if self.repair_pending {
+                    flags |= BATCH_FLAG_REPAIR;
+                    self.repair_pending = false;
+                }
+                out[5..7].copy_from_slice(&0u16.to_le_bytes());
+                out[7] = flags;
+                return Some(out);
+            }
+            if no_dirty {
+                self.cursor = 0;
+                self.sweep_active = false;
+                self.sweep_mask.fill(false);
+            }
             return None;
         }
         self.initialized = true;
         out[5..7].copy_from_slice(&count.to_le_bytes());
-        // Present once no dirty tiles remain (so a multi-batch screen update
-        // never tears strip-by-strip). Sharpening-only passes always present.
-        let present = refine || !self.has_dirty();
-        if !self.has_dirty() {
+        let mut flags = 0u8;
+        if self.repair_pending {
+            flags |= BATCH_FLAG_REPAIR;
+            self.repair_pending = false;
+        }
+        if present_due {
+            flags |= BATCH_FLAG_PRESENT;
+            self.unpresented = false;
+            self.last_present = std::time::Instant::now();
+            self.sweep_active = false;
+            self.sweep_mask.fill(false);
+        } else {
+            self.unpresented = true;
+        }
+        if no_dirty {
             self.cursor = 0;
         }
-        out[7] = if present { BATCH_FLAG_PRESENT } else { 0 };
+        out[7] = flags;
         Some(out)
     }
 
@@ -855,22 +975,24 @@ impl Tiles {
 
     /// Emit an encoded tile, storing larger lossless PNGs in the browser's tile
     /// cache so repeated content (closing a window, switching tabs) hits in 2 bytes.
-    fn emit_encoded(&mut self, out: &mut Vec<u8>, x: usize, y: usize, fmt: u8, data: &[u8], hash: [u8; 32]) {
-        if fmt == FMT_PNG && data.len() >= TILE_CACHE_MIN_BYTES {
-            // Another job in the same parallel LAN batch may have already inserted
-            // this exact tile into the cache: emit a 2-byte cache hit instead.
-            if let Some(slot) = self.cache.get(&hash) {
-                put_tile(out, x, y, FMT_CACHE_HIT, &slot.to_le_bytes());
+    fn emit_encoded(&mut self, out: &mut Vec<u8>, x: usize, y: usize, fmt: u8, data: &[u8], hash: Option<[u8; 32]>) {
+        if let (FMT_PNG, Some(hash)) = (fmt, hash) {
+            if data.len() >= TILE_CACHE_MIN_BYTES {
+                // Another job in the same parallel batch may have already inserted
+                // this exact tile into the cache: emit a 2-byte cache hit instead.
+                if let Some(slot) = self.cache.get(&hash) {
+                    put_tile(out, x, y, FMT_CACHE_HIT, &slot.to_le_bytes());
+                    return;
+                }
+                let slot = self.cache.insert(hash);
+                let mut payload = Vec::with_capacity(2 + data.len());
+                payload.extend_from_slice(&slot.to_le_bytes());
+                payload.extend_from_slice(data);
+                put_tile(out, x, y, FMT_PNG_STORE, &payload);
                 return;
             }
-            let slot = self.cache.insert(hash);
-            let mut payload = Vec::with_capacity(2 + data.len());
-            payload.extend_from_slice(&slot.to_le_bytes());
-            payload.extend_from_slice(data);
-            put_tile(out, x, y, FMT_PNG_STORE, &payload);
-        } else {
-            put_tile(out, x, y, fmt, data);
         }
+        put_tile(out, x, y, fmt, data);
     }
 
     /// Remember whether the browser now has an exact tile or a JPEG to refine.
@@ -1034,16 +1156,22 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
 }
 
 /// Pack every job, spread over several cores when there is enough to do.
-/// Results are returned in the jobs' order.
-fn pack_all(jobs: &[Job], allow_lossy: bool, comp: png::Compression) -> Vec<Option<(u8, Vec<u8>)>> {
+/// SHA-256 hashing and cache lookups run inside the workers too, keeping the
+/// session loop free of CPU-heavy hashing. Results are returned in jobs' order.
+fn pack_all(
+    jobs: &[Job],
+    allow_lossy: bool,
+    comp: png::Compression,
+    cache: &HashMap<[u8; 32], u16>,
+) -> Vec<Option<Packed>> {
     let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
     // Starting threads costs more than packing a few small areas.
     let threads = if pixels < 128 * 128 { 1 } else { cores.min(jobs.len()) };
     if threads <= 1 {
-        return jobs.iter().map(|j| pack_tile(j, allow_lossy, comp)).collect();
+        return jobs.iter().map(|j| pack_tile(j, allow_lossy, comp, cache)).collect();
     }
-    let mut results: Vec<Option<(u8, Vec<u8>)>> = (0..jobs.len()).map(|_| None).collect();
+    let mut results: Vec<Option<Packed>> = (0..jobs.len()).map(|_| None).collect();
     // Hand out jobs round robin, so big and small areas mix on every core.
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
@@ -1053,7 +1181,7 @@ fn pack_all(jobs: &[Job], allow_lossy: bool, comp: png::Compression) -> Vec<Opti
                         .enumerate()
                         .skip(t)
                         .step_by(threads)
-                        .map(|(i, j)| (i, pack_tile(j, allow_lossy, comp)))
+                        .map(|(i, j)| (i, pack_tile(j, allow_lossy, comp, cache)))
                         .collect::<Vec<_>>()
                 })
             })
@@ -1072,32 +1200,66 @@ fn pack_all(jobs: &[Job], allow_lossy: bool, comp: png::Compression) -> Vec<Opti
 /// Pick the cheapest faithful encoding for one tile at the link's compression tier:
 /// - `<= 256` colours (text/UI): lossless indexed palette PNG (`Fast` + `Adaptive`
 ///   on gigabit, `Balanced` + `NoFilter` on Wi-Fi/internet, `High` + `NoFilter`
-///   on slow internet links).
+///   on slow internet links), with parallel SHA-256 cache lookup for cacheable sizes.
 /// - `> 256` colours (photos/gradients): on non-gigabit links, try JPEG 4:4:4
-///   first (~0.3 ms) and send it directly when clearly photographic, avoiding a
-///   wasteful throwaway RGB PNG encode; otherwise encode lossless RGB PNG.
-fn pack_tile(job: &Job, allow_lossy: bool, comp: png::Compression) -> Option<(u8, Vec<u8>)> {
+///   first (~0.3 ms) and send it directly when clearly photographic (skipping
+///   both SHA-256 and a throwaway RGB PNG encode); otherwise encode lossless RGB PNG.
+fn pack_tile(
+    job: &Job,
+    allow_lossy: bool,
+    comp: png::Compression,
+    cache: &HashMap<[u8; 32], u16>,
+) -> Option<Packed> {
     let (w, h, rgb) = (job.w, job.h, &job.rgb);
+    let cacheable = w * h >= TILE_CACHE_MIN_PIXELS;
     if let Some((palette, indices)) = extract_palette(rgb, w, h) {
+        let hash = if cacheable {
+            let hsh = TileCache::key(w, h, rgb);
+            if let Some(&slot) = cache.get(&hsh) {
+                return Some(Packed::CacheHit(slot));
+            }
+            Some(hsh)
+        } else {
+            None
+        };
         return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), comp)
-            .map(|d| (FMT_PNG, d));
+            .map(|data| Packed::Encoded { fmt: FMT_PNG, data, hash });
     }
     if allow_lossy && !job.lossless_only && w * h >= MIN_LOSSY_PIXELS {
         if let Some(lossy) = jpeg(rgb, w, h) {
-            // Clearly photographic (JPEG is under 1/6 of raw RGB): skip the
-            // slow throwaway RGB PNG encode; sharpening replaces it once still.
+            // Clearly photographic (JPEG is under 1/6 of raw RGB): skip SHA-256
+            // and the slow throwaway RGB PNG encode; sharpening replaces it once still.
             if lossy.len() * 6 < rgb.len() {
-                return Some((FMT_JPEG, lossy));
+                return Some(Packed::Encoded { fmt: FMT_JPEG, data: lossy, hash: None });
             }
+            let hash = if cacheable {
+                let hsh = TileCache::key(w, h, rgb);
+                if let Some(&slot) = cache.get(&hsh) {
+                    return Some(Packed::CacheHit(slot));
+                }
+                Some(hsh)
+            } else {
+                None
+            };
             let exact = png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)?;
             if lossy.len() * 2 < exact.len() {
-                return Some((FMT_JPEG, lossy));
+                return Some(Packed::Encoded { fmt: FMT_JPEG, data: lossy, hash: None });
             }
-            return Some((FMT_PNG, exact));
+            return Some(Packed::Encoded { fmt: FMT_PNG, data: exact, hash });
         }
     }
+    let hash = if cacheable {
+        let hsh = TileCache::key(w, h, rgb);
+        if let Some(&slot) = cache.get(&hsh) {
+            return Some(Packed::CacheHit(slot));
+        }
+        Some(hsh)
+    } else {
+        None
+    };
     let rgb_comp = if matches!(comp, png::Compression::Fast) { png::Compression::Fast } else { png::Compression::Balanced };
-    png_image(w, h, png::ColorType::Rgb, rgb, None, rgb_comp).map(|d| (FMT_PNG, d))
+    png_image(w, h, png::ColorType::Rgb, rgb, None, rgb_comp)
+        .map(|data| Packed::Encoded { fmt: FMT_PNG, data, hash })
 }
 
 /// JPEG without chroma subsampling, so coloured edges (text on photos) stay sharp.
@@ -1619,3 +1781,7 @@ mod tests {
         browser.assert_matches_rgba(&frame4);
     }
 }
+
+#[cfg(test)]
+#[path = "tiles_sim.rs"]
+mod tiles_sim;

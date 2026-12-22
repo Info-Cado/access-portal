@@ -266,9 +266,13 @@ enum ClientMsg {
     /// text the user copied on their own computer
     #[serde(rename = "clip")]
     Clip { s: String },
-    /// the browser has drawn screen batch `n`
+    /// the browser has drawn screen batch `n` (`bad != 0` requests cache reset + full repaint)
     #[serde(rename = "ack")]
-    Ack { n: u32 },
+    Ack {
+        n: u32,
+        #[serde(default)]
+        bad: u8,
+    },
     /// the browser has drawn graphics-pipeline frame `id`
     #[serde(rename = "fa")]
     FrameAck { id: u32 },
@@ -1197,7 +1201,13 @@ async fn session(
     macro_rules! refine_due {
         () => {
             tiles.as_ref().is_some_and(|t| {
-                refine_due(lan, t.has_dirty(), t.has_lossy(), last_update.elapsed(), sent_seq.wrapping_sub(acked_seq))
+                refine_due(
+                    lan,
+                    t.has_dirty() || t.needs_present(),
+                    t.has_lossy(),
+                    last_update.elapsed(),
+                    sent_seq.wrapping_sub(acked_seq),
+                )
             })
         };
     }
@@ -1205,7 +1215,7 @@ async fn session(
     macro_rules! sendable {
         () => {
             sent_seq.wrapping_sub(acked_seq) < MAX_IN_FLIGHT
-                && (tiles.as_ref().is_some_and(|t| t.has_dirty()) || refine_due!())
+                && (tiles.as_ref().is_some_and(|t| t.has_dirty() || t.needs_present()) || refine_due!())
         };
     }
 
@@ -1554,7 +1564,7 @@ async fn session(
                         }
                         continue;
                     }
-                    Some(ClientMsg::Ack { n }) => {
+                    Some(ClientMsg::Ack { n, bad }) => {
                         while let Some(&(seq, at, bytes)) = in_flight.front() {
                             if seq.wrapping_sub(n) as i32 > 0 {
                                 break;
@@ -1599,6 +1609,12 @@ async fn session(
                         }
                         if n <= sent_seq && n > acked_seq {
                             acked_seq = n;
+                        }
+                        if bad != 0 {
+                            tracing::warn!("browser reported tile decode/cache error on batch {n}; resetting cache and repainting");
+                            if let Some(t) = tiles.as_mut() {
+                                t.reset_cache_and_repaint();
+                            }
                         }
                         // Room for another batch: send what has been waiting.
                         if sendable!() {
