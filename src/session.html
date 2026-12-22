@@ -583,7 +583,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // Offscreen backing canvas for the tile + motion-hybrid paths: multi-batch
   // frames are assembled off screen and presented whole, so the visible canvas
   // never tears strip-by-strip.
-  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tilePresented = false;
+  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tilePresented = false, tileArrival = 0;
   function clearTileCache() {
     for (var k in tileCache) { if (tileCache[k] && tileCache[k].close) tileCache[k].close(); }
     tileCache = {};
@@ -601,31 +601,51 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     ctx.drawImage(tileSurf.canvas, 0, 0);
   }
   var VCODEC = "avc1.42E01E";
-  var decoders = {}, vPresentPending = false; // block index -> decoder state
+  var decoders = {}; // block index -> decoder state
   function vstop(b) {
     var d = decoders[b];
-    if (d) { try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {} delete decoders[b]; }
+    if (d) {
+      d.closed = true;
+      if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} d.pendingFrame = null; }
+      try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
+      delete decoders[b];
+    }
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
-    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null };
+    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, pendingFrame: null, drawScheduled: false };
     try {
       d.dec = new VideoDecoder({
         output: function (frame) {
-          try {
-            tileSurface().ctx.drawImage(frame, d.x, d.y);
-            if (!vPresentPending && tilePresented && !tileDamaged) {
-              vPresentPending = true;
-              requestAnimationFrame(function () {
-                vPresentPending = false;
-                if (tilePresented && !tileDamaged) tilePresent();
-                gstats.frames++;
-                painted();
-                if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
-              });
-            }
-          } catch (e) {}
-          frame.close();
+          if (d.closed || decoders[b] !== d) { frame.close(); return; }
+          // Keep at most one decoded frame waiting on `draw` so slow image decodes
+          // never let video frames pile up in memory while preserving strict order
+          // behind any earlier tile batches (including FMT_COPY).
+          if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} }
+          d.pendingFrame = frame;
+          if (!d.drawScheduled) {
+            d.drawScheduled = true;
+            draw = draw.then(function () {
+              d.drawScheduled = false;
+              var f = d.pendingFrame;
+              d.pendingFrame = null;
+              if (!f) return;
+              if (d.closed || decoders[b] !== d) { f.close(); return; }
+              try {
+                var surf = tileSurface();
+                surf.ctx.drawImage(f, d.x, d.y);
+                if (tilePresented && !tileDamaged) {
+                  // Present only this video block's rectangle so an unfinished
+                  // multi-batch tile sweep elsewhere on tileSurf never tears.
+                  ctx.drawImage(surf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
+                  gstats.frames++;
+                  painted();
+                  if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+                }
+              } catch (e) {}
+              f.close();
+            });
+          }
         },
         error: function () { vstop(b); }      // decode failed; the next crisp tile repaints
       });
@@ -656,13 +676,23 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     for (var b in decoders) out.push({ b: +b, next: decoders[b].next, started: decoders[b].started, x: decoders[b].x, y: decoders[b].y });
     return out;
   };
-  // When a crisp tile lands inside a block we are decoding, the server has demoted
-  // that block back to tiles; drop the decoder so the sharp pixels are authoritative.
-  function tilePaintedAt(x, y, w, h) {
+  // When a crisp tile sent AFTER vstart lands inside a block we are decoding,
+  // the server has demoted that block back to tiles; drop the decoder so sharp
+  // pixels are authoritative. Ignore tiles from batches that arrived before vstart.
+  function tilePaintedAt(x, y, w, h, arrival) {
     for (var b in decoders) {
       var d = decoders[b];
+      if (arrival <= d.afterArrival) continue;
       if (x < d.x + d.w && x + w > d.x && y < d.y + d.h && y + h > d.y) vstop(b);
     }
+  }
+  function copyTouchesVideo(x, y, w, h, arrival) {
+    for (var b in decoders) {
+      var d = decoders[b];
+      if (arrival <= d.afterArrival) continue;
+      if (x < d.x + d.w && x + w > d.x && y < d.y + d.h && y + h > d.y) return true;
+    }
+    return false;
   }
 
   // ---- Windows' graphics pipeline: its own H.264 and drawing commands, applied in order ----
@@ -929,6 +959,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       });
     }); return; }
     if (m.t === "size") {
+      for (var vb in decoders) vstop(vb);
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
         sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
@@ -1022,7 +1053,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       }
       off += 9 + len;
     }
-    var arrived = performance.now();
+    var arrived = performance.now(), arrival = ++tileArrival;
     draw = draw.then(function () {
       return Promise.all(jobs.map(function (j) { return j.bmp ? j.bmp.catch(function () { return null; }) : null; }));
     }).then(function (bitmaps) {
@@ -1031,10 +1062,10 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       var surf = tileSurface(), bad = false;
       jobs.forEach(function (j, i) {
         if (j.fmt === 5) {
-          if (tileDamaged) { bad = true; return; }
+          if (tileDamaged || copyTouchesVideo(j.sx, j.sy, j.w, j.h, arrival) || copyTouchesVideo(j.x, j.y, j.w, j.h, arrival)) { bad = true; tileDamaged = true; return; }
           var cs5 = cellsOf(j.x, j.y, j.w, j.h);
           if (!cs5.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
-            tilePaintedAt(j.x, j.y, j.w, j.h);
+            tilePaintedAt(j.x, j.y, j.w, j.h, arrival);
             var overlap = j.x < j.sx + j.w && j.x + j.w > j.sx && j.y < j.sy + j.h && j.y + j.h > j.sy;
             if (overlap) {
               if (!copySurf || copySurf.w < j.w || copySurf.h < j.h) {
@@ -1055,7 +1086,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         if (j.fmt === 2) {
           var cs2 = cellsOf(j.x, j.y, j.w, j.h);
           if (!cs2.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
-            tilePaintedAt(j.x, j.y, j.w, j.h);
+            tilePaintedAt(j.x, j.y, j.w, j.h, arrival);
             surf.ctx.fillStyle = j.rgb;
             surf.ctx.fillRect(j.x, j.y, j.w, j.h);
             cs2.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
@@ -1067,7 +1098,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
           if (!cached) { bad = true; tileDamaged = true; return; }
           var cs4 = cellsOf(j.x, j.y, cached.width, cached.height);
           if (!cs4.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
-            tilePaintedAt(j.x, j.y, cached.width, cached.height);
+            tilePaintedAt(j.x, j.y, cached.width, cached.height, arrival);
             surf.ctx.drawImage(cached, j.x, j.y);
             cs4.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
           }
@@ -1088,7 +1119,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         var cs = cellsOf(j.x, j.y, bmp.width, bmp.height);
         var stale = cs.every(function (c) { return (cellSeq[c] || 0) > seq; });
         if (!stale) {
-          tilePaintedAt(j.x, j.y, bmp.width, bmp.height);
+          tilePaintedAt(j.x, j.y, bmp.width, bmp.height, arrival);
           surf.ctx.drawImage(bmp, j.x, j.y);
           cs.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
         }

@@ -2086,8 +2086,10 @@ async fn session(
                 tracing::debug!("host frame markers active (SurfaceCommands)");
             }
             if fp_begin && !frame_end {
+                if !in_frame {
+                    frame_started_at = std::time::Instant::now();
+                }
                 in_frame = true;
-                frame_started_at = std::time::Instant::now();
             }
             if frame_end {
                 in_frame = false;

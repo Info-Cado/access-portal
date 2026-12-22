@@ -437,27 +437,30 @@ impl Tiles {
             if jobs.is_empty() {
                 break;
             }
-            for (job, packed) in jobs.iter().zip(pack_all(&jobs, allow_lossy, comp, &self.cache.by_hash)) {
-                match packed {
-                    Some(Packed::CacheHit(slot)) => {
-                        self.note_sent(job.idx, FMT_CACHE_HIT, job.lossless_only || job.full_tile);
-                        put_tile(&mut out, job.x, job.y, FMT_CACHE_HIT, &slot.to_le_bytes());
-                        count += 1;
+            let packed = pack_all(&jobs, allow_lossy, comp, &self.cache.by_hash);
+            // Emit all cache hits BEFORE any cache stores in this wave so an
+            // earlier store cannot overwrite a round-robin slot that a later hit
+            // in the same wave still references (tiles in one wave never overlap).
+            for (job, item) in jobs.iter().zip(packed.iter()) {
+                if let Some(Packed::CacheHit(slot)) = item {
+                    self.note_sent(job.idx, FMT_CACHE_HIT, job.lossless_only || job.full_tile);
+                    put_tile(&mut out, job.x, job.y, FMT_CACHE_HIT, &slot.to_le_bytes());
+                    count += 1;
+                }
+            }
+            for (job, item) in jobs.iter().zip(packed.into_iter()) {
+                if let Some(Packed::Encoded { fmt, data, hash }) = item {
+                    if fmt == FMT_JPEG {
+                        self.last_lossy_rects.push(InclusiveRectangle {
+                            left: job.x as u16,
+                            top: job.y as u16,
+                            right: (job.x + job.w).saturating_sub(1) as u16,
+                            bottom: (job.y + job.h).saturating_sub(1) as u16,
+                        });
                     }
-                    Some(Packed::Encoded { fmt, data, hash }) => {
-                        if fmt == FMT_JPEG {
-                            self.last_lossy_rects.push(InclusiveRectangle {
-                                left: job.x as u16,
-                                top: job.y as u16,
-                                right: (job.x + job.w).saturating_sub(1) as u16,
-                                bottom: (job.y + job.h).saturating_sub(1) as u16,
-                            });
-                        }
-                        self.note_sent(job.idx, fmt, job.lossless_only || job.full_tile);
-                        self.emit_encoded(&mut out, job.x, job.y, fmt, &data, hash);
-                        count += 1;
-                    }
-                    None => {}
+                    self.note_sent(job.idx, fmt, job.lossless_only || job.full_tile);
+                    self.emit_encoded(&mut out, job.x, job.y, fmt, &data, hash);
+                    count += 1;
                 }
             }
         }
@@ -639,31 +642,19 @@ impl Tiles {
             return None;
         }
 
-        let mut rx0 = px0;
-        while rx0 > 0 {
-            let step = rx0.min(16);
-            let nx = rx0 - step;
-            if self.rows_match(frame, stride, bpp, nx, best_y0, nx, (best_y0 as i32 - best_dy) as usize, step, best_y1 - best_y0) {
-                rx0 = nx;
-            } else {
-                while rx0 > 0 && self.rows_match(frame, stride, bpp, rx0 - 1, best_y0, rx0 - 1, (best_y0 as i32 - best_dy) as usize, 1, best_y1 - best_y0) {
-                    rx0 -= 1;
-                }
-                break;
-            }
-        }
-        let mut rx1 = px1;
-        while rx1 < self.width {
-            let step = (self.width - rx1).min(16);
-            if self.rows_match(frame, stride, bpp, rx1, best_y0, rx1, (best_y0 as i32 - best_dy) as usize, step, best_y1 - best_y0) {
-                rx1 += step;
-            } else {
-                while rx1 < self.width && self.rows_match(frame, stride, bpp, rx1, best_y0, rx1, (best_y0 as i32 - best_dy) as usize, 1, best_y1 - best_y0) {
-                    rx1 += 1;
-                }
-                break;
-            }
-        }
+        let (rx0, rx1) = self.expand_horizontal(
+            frame,
+            stride,
+            bpp,
+            px0,
+            px1,
+            0,
+            self.width,
+            best_y0,
+            best_y1 - best_y0,
+            0,
+            best_dy,
+        );
 
         let cp = CopyRect {
             dst_x: rx0,
@@ -812,31 +803,19 @@ impl Tiles {
             return None;
         }
         let src_y0 = (ry0 as i32 - dy) as usize;
-        let mut rx0 = seed_x;
-        while rx0 > min_x {
-            let step = (rx0 - min_x).min(16);
-            let nx = rx0 - step;
-            if self.rows_match(frame, stride, bpp, nx, ry0, (nx as i32 - dx) as usize, src_y0, step, h) {
-                rx0 = nx;
-            } else {
-                while rx0 > min_x && self.rows_match(frame, stride, bpp, rx0 - 1, ry0, ((rx0 - 1) as i32 - dx) as usize, src_y0, 1, h) {
-                    rx0 -= 1;
-                }
-                break;
-            }
-        }
-        let mut rx1 = seed_x + ANCHOR_W;
-        while rx1 < max_x {
-            let step = (max_x - rx1).min(16);
-            if self.rows_match(frame, stride, bpp, rx1, ry0, (rx1 as i32 - dx) as usize, src_y0, step, h) {
-                rx1 += step;
-            } else {
-                while rx1 < max_x && self.rows_match(frame, stride, bpp, rx1, ry0, (rx1 as i32 - dx) as usize, src_y0, 1, h) {
-                    rx1 += 1;
-                }
-                break;
-            }
-        }
+        let (rx0, rx1) = self.expand_horizontal(
+            frame,
+            stride,
+            bpp,
+            seed_x,
+            seed_x + ANCHOR_W,
+            min_x,
+            max_x,
+            ry0,
+            h,
+            dx,
+            dy,
+        );
 
         let cp = CopyRect {
             dst_x: rx0,
@@ -847,6 +826,74 @@ impl Tiles {
             h,
         };
         self.validate_copy(frame, stride, bpp, cp, skip)
+    }
+
+    /// Find the widest horizontal span `[rx0, rx1)` containing `[seed_x0, seed_x1)`
+    /// whose pixels match `(x - dx, y - dy)` across every row in `ry0..ry0 + h`,
+    /// in one sequential row-major pass (avoids strided cache misses at 4K).
+    #[allow(clippy::too_many_arguments)]
+    fn expand_horizontal(
+        &self,
+        frame: &[u8],
+        stride: usize,
+        bpp: usize,
+        seed_x0: usize,
+        seed_x1: usize,
+        min_x: usize,
+        max_x: usize,
+        ry0: usize,
+        h: usize,
+        dx: i32,
+        dy: i32,
+    ) -> (usize, usize) {
+        let mut rx0 = min_x;
+        let mut rx1 = max_x;
+        for r in 0..h {
+            let y = ry0 + r;
+            let sy = (y as i32 - dy) as usize;
+            let d_row = y * stride;
+            let s_row = sy * stride;
+            if rx0 < seed_x0 {
+                let sx0 = (rx0 as i32 - dx) as usize;
+                let len = (seed_x0 - rx0) * bpp;
+                if frame[d_row + rx0 * bpp..d_row + rx0 * bpp + len]
+                    != self.shadow[s_row + sx0 * bpp..s_row + sx0 * bpp + len]
+                {
+                    let mut x = seed_x0;
+                    while x > rx0 {
+                        let nx = x - 1;
+                        let nsx = (nx as i32 - dx) as usize;
+                        if frame[d_row + nx * bpp..d_row + x * bpp]
+                            != self.shadow[s_row + nsx * bpp..s_row + (nsx + 1) * bpp]
+                        {
+                            break;
+                        }
+                        x = nx;
+                    }
+                    rx0 = x;
+                }
+            }
+            if rx1 > seed_x1 {
+                let sx1 = (seed_x1 as i32 - dx) as usize;
+                let len = (rx1 - seed_x1) * bpp;
+                if frame[d_row + seed_x1 * bpp..d_row + seed_x1 * bpp + len]
+                    != self.shadow[s_row + sx1 * bpp..s_row + sx1 * bpp + len]
+                {
+                    let mut x = seed_x1;
+                    while x < rx1 {
+                        let nsx = (x as i32 - dx) as usize;
+                        if frame[d_row + x * bpp..d_row + (x + 1) * bpp]
+                            != self.shadow[s_row + nsx * bpp..s_row + (nsx + 1) * bpp]
+                        {
+                            break;
+                        }
+                        x += 1;
+                    }
+                    rx1 = x;
+                }
+            }
+        }
+        (rx0, rx1)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -538,8 +538,52 @@ fn review_copy_after_decode_failure_and_frame_markers() {
 }
 
 #[test]
+fn review_cache_evict_in_wave() {
+    // Deterministic 2-tile reproducer for round-robin cache slot reuse within one wave:
+    // fill all TILE_CACHE_SLOTS (192) slots so next_slot wraps to 0, then in a single
+    // wave emit a brand-new tile (which evicts slot 0) alongside a tile matching slot 0.
+    // Hits must be emitted before stores so the page draws slot 0 before overwriting it.
+    let (w, h) = (512usize, 256usize);
+    let mut frame = vec![255u8; w * h * 4];
+    let mut tiles = Tiles::new(w as u16, h as u16, frame.len(), true);
+    let mut page = Page::new(w, h);
+    let mut seq = 0u32;
+
+    let paint_pattern = |f: &mut [u8], x0: usize, id: u32| {
+        rect_fill(f, w, x0, 0, 256, 256, |c, r| {
+            let v = ((c - x0) as u32 * 7 + r as u32 * 13 + id * 31) % 19;
+            if v < 5 {
+                [(id * 37 % 200) as u8, (id * 71 % 200) as u8, (id * 113 % 200) as u8]
+            } else {
+                [250, 250, 252]
+            }
+        });
+    };
+
+    // Fill all 192 slots: tile 0 gets pattern 0 (stored in slot 0), then 1..191 fill slots 1..191.
+    for id in 0..TILE_CACHE_SLOTS as u32 {
+        paint_pattern(&mut frame, 0, id);
+        tiles.mark(&InclusiveRectangle { left: 0, top: 0, right: 255, bottom: 255 });
+        let b = tiles.next_batch(&frame, w * 4, 4, seq + 1, 16 * 1024 * 1024, false, &[]).unwrap();
+        seq += 1;
+        assert!(!page.apply(&b, &frame));
+    }
+    // Now next_slot == 0. Put a brand-new pattern in tile 0 (left) and pattern 0 (slot 0) in tile 1 (right)
+    // so both pack in the SAME wave.
+    paint_pattern(&mut frame, 0, 999);
+    paint_pattern(&mut frame, 256, 0);
+    tiles.mark(&InclusiveRectangle { left: 0, top: 0, right: 511, bottom: 255 });
+    let b = tiles.next_batch(&frame, w * 4, 4, seq + 1, 16 * 1024 * 1024, false, &[]).unwrap();
+    assert!(count_fmt(&b, FMT_CACHE_HIT) >= 1, "expected a cache hit on slot 0");
+    assert!(!page.apply(&b, &frame));
+    assert_eq!(Page::diff(&page.visible, &frame), 0, "in-wave cache store overwrote slot before hit");
+}
+
+#[test]
 fn review_random_lan_and_internet() {
-    let steps = sim_steps(300);
+    // 1200 steps fills and wraps all 192 cache slots several times so in-wave
+    // cache eviction and long-run copy/video/budget races are always exercised.
+    let steps = sim_steps(1200);
     let trace_path = std::env::var("REVIEW_TRACE").ok();
     let mut all_trace = Vec::new();
     for (lan, seeds, budget, skips) in [
