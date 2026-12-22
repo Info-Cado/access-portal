@@ -628,13 +628,13 @@ async fn watch_sign_in(
         let fast = started.elapsed().as_secs() < 10;
         tokio::time::sleep(std::time::Duration::from_millis(if fast { 200 } else { 1000 })).await;
         let gone = !matches!(over.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty));
-        if gone || !watched || started.elapsed().as_secs() >= 30 || sign_in.settings_loaded() {
+        if gone || !watched || started.elapsed().as_secs() >= 30 || sign_in.settings_loaded().await {
             hold = None;
         }
         if !watched {
             return;
         }
-        let new = sign_in.new_sessions();
+        let new = sign_in.new_sessions().await;
         if new.is_empty() {
             continue;
         }

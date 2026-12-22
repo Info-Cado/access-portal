@@ -149,7 +149,13 @@ impl SignIn {
     pub async fn begin(win_username: &str) -> (SignIn, tokio::sync::OwnedMutexGuard<()>) {
         let hold = lock_account(win_username).await;
         #[cfg(windows)]
-        let (before, since) = (sessions_of(win_username).iter().map(|s| s.0).collect(), crate::win::now_filetime());
+        let (before, since) = {
+            let name = win_username.to_string();
+            let since = crate::win::now_filetime();
+            // Not to be listed: then taken to have one, so none is ever ended.
+            let before = blocking(move || sessions_of(&name)).await.map_or_else(|_| vec![0], |s| s.iter().map(|s| s.0).collect());
+            (before, since)
+        };
         #[cfg(not(windows))]
         let (before, since) = (Vec::new(), 0);
         (SignIn { account: win_username.to_string(), before, since }, hold)
@@ -166,17 +172,23 @@ impl SignIn {
     }
 
     /// The sessions Windows has made for this connection.
-    pub fn new_sessions(&self) -> Vec<u32> {
+    pub async fn new_sessions(&self) -> Vec<u32> {
         #[cfg(windows)]
-        return made_for(&self.before, self.since, &sessions_of(&self.account));
+        {
+            let (name, before, since) = (self.account.clone(), self.before.clone(), self.since);
+            blocking(move || made_for(&before, since, &sessions_of(&name))).await.unwrap_or_default()
+        }
         #[cfg(not(windows))]
         Vec::new()
     }
 
     /// Whether the account's settings are loaded.
-    pub fn settings_loaded(&self) -> bool {
+    pub async fn settings_loaded(&self) -> bool {
         #[cfg(windows)]
-        return imp::settings_loaded(&self.account);
+        {
+            let name = self.account.clone();
+            blocking(move || imp::settings_loaded(&name)).await.unwrap_or(false)
+        }
         #[cfg(not(windows))]
         true
     }
