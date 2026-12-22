@@ -29,9 +29,9 @@
 //!   fmt 4 = draw from browser cache slot: [slot:u16]
 //!   fmt 5 = exact verified surface copy: [src_x:u16][src_y:u16][w:u16][h:u16]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
 
 use ironrdp_pdu::geometry::InclusiveRectangle;
@@ -206,66 +206,57 @@ struct PackBatch {
     keys: [u64; 2],
     cache: Arc<HashMap<TileKey, u16>>,
     next: AtomicUsize,
+    remaining: AtomicUsize,
     results: Mutex<Vec<Option<PackResult>>>,
-}
-
-struct PoolShared {
-    state: Mutex<PoolState>,
-    wake: Condvar,
+    done_lock: Mutex<()>,
     done: Condvar,
 }
 
-struct PoolState {
-    gen: u64,
-    shutdown: bool,
-    active: Option<Arc<PackBatch>>,
-    busy_workers: usize,
+struct GlobalPoolInner {
+    queue: Mutex<VecDeque<Arc<PackBatch>>>,
+    wake: Condvar,
 }
 
-/// Persistent worker pool owned by `Tiles`, avoiding per-batch OS thread creation.
-struct PackPool {
-    shared: Arc<PoolShared>,
-    workers: Vec<std::thread::JoinHandle<()>>,
+/// Shared global worker pool capped at `MAX_THREADS - 1` threads across all
+/// concurrent sessions, preventing multi-user thread oversubscription while
+/// letting concurrent sessions steal work without serializing on one another.
+struct GlobalPackPool {
+    inner: Arc<GlobalPoolInner>,
 }
 
-impl PackPool {
-    fn new(worker_count: usize) -> Self {
-        let shared = Arc::new(PoolShared {
-            state: Mutex::new(PoolState { gen: 0, shutdown: false, active: None, busy_workers: 0 }),
+static PACK_POOL: OnceLock<GlobalPackPool> = OnceLock::new();
+
+fn global_pack_pool(cores: usize) -> &'static GlobalPackPool {
+    PACK_POOL.get_or_init(|| {
+        let worker_count = cores.saturating_sub(1).max(1);
+        let inner = Arc::new(GlobalPoolInner {
+            queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
-            done: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            let s = Arc::clone(&shared);
-            workers.push(std::thread::spawn(move || {
-                let mut seen_gen = 0u64;
-                loop {
-                    let batch = {
-                        let mut st = s.state.lock().unwrap();
-                        while !st.shutdown && st.gen == seen_gen {
-                            st = s.wake.wait(st).unwrap();
+            let s = Arc::clone(&inner);
+            std::thread::spawn(move || loop {
+                let batch = {
+                    let mut q = s.queue.lock().unwrap();
+                    loop {
+                        if let Some(front) = q.front() {
+                            if front.next.load(Ordering::Relaxed) >= front.jobs.len() {
+                                q.pop_front();
+                                continue;
+                            }
+                            break Arc::clone(front);
                         }
-                        if st.shutdown {
-                            return;
-                        }
-                        seen_gen = st.gen;
-                        st.active.clone()
-                    };
-                    if let Some(batch) = batch {
-                        run_pack_worker(&batch);
+                        q = s.wake.wait(q).unwrap();
                     }
-                    let mut st = s.state.lock().unwrap();
-                    st.busy_workers = st.busy_workers.saturating_sub(1);
-                    if st.busy_workers == 0 {
-                        s.done.notify_one();
-                    }
-                }
-            }));
+                };
+                run_pack_worker(&batch);
+            });
         }
-        Self { shared, workers }
-    }
+        GlobalPackPool { inner }
+    })
+}
 
+impl GlobalPackPool {
     fn run(
         &self,
         jobs: Vec<Job>,
@@ -274,8 +265,20 @@ impl PackPool {
         comp: png::Compression,
         keys: [u64; 2],
         cache: Arc<HashMap<TileKey, u16>>,
-    ) -> (Vec<Job>, Vec<Option<PackResult>>) {
+    ) -> (Vec<JobMeta>, Vec<Option<PackResult>>) {
         let n = jobs.len();
+        let metas: Vec<JobMeta> = jobs
+            .iter()
+            .map(|j| JobMeta {
+                idx: j.idx,
+                x: j.x,
+                y: j.y,
+                w: j.w,
+                h: j.h,
+                lossless_only: j.lossless_only,
+                full_tile: j.full_tile,
+            })
+            .collect();
         let batch = Arc::new(PackBatch {
             jobs,
             allow_lossy,
@@ -284,59 +287,62 @@ impl PackPool {
             keys,
             cache,
             next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(n),
             results: Mutex::new((0..n).map(|_| None).collect()),
+            done_lock: Mutex::new(()),
+            done: Condvar::new(),
         });
         {
-            let mut st = self.shared.state.lock().unwrap();
-            st.active = Some(Arc::clone(&batch));
-            st.busy_workers = self.workers.len();
-            st.gen += 1;
-            self.shared.wake.notify_all();
+            let mut q = self.inner.queue.lock().unwrap();
+            q.push_back(Arc::clone(&batch));
+            self.inner.wake.notify_all();
         }
         // Calling thread participates in work-stealing too.
         run_pack_worker(&batch);
         {
-            let mut st = self.shared.state.lock().unwrap();
-            while st.busy_workers > 0 {
-                st = self.shared.done.wait(st).unwrap();
+            let mut guard = batch.done_lock.lock().unwrap();
+            while batch.remaining.load(Ordering::Acquire) > 0 {
+                guard = batch.done.wait(guard).unwrap();
             }
-            st.active = None;
         }
-        let batch = Arc::try_unwrap(batch).ok().expect("all pack workers finished");
-        (batch.jobs, batch.results.into_inner().unwrap())
-    }
-}
-
-impl Drop for PackPool {
-    fn drop(&mut self) {
-        {
-            let mut st = self.shared.state.lock().unwrap();
-            st.shutdown = true;
-            st.active = None;
-            self.shared.wake.notify_all();
-        }
-        for h in self.workers.drain(..) {
-            let _ = h.join();
-        }
+        let results = std::mem::take(&mut *batch.results.lock().unwrap());
+        (metas, results)
     }
 }
 
 fn run_pack_worker(batch: &PackBatch) {
-    let mut local = Vec::new();
     loop {
         let i = batch.next.fetch_add(1, Ordering::Relaxed);
         if i >= batch.jobs.len() {
             break;
         }
-        let res = pack_tile(&batch.jobs[i], batch.allow_lossy, batch.slow_jpeg, batch.comp, batch.keys, &batch.cache);
-        local.push((i, res));
-    }
-    if !local.is_empty() {
-        let mut out = batch.results.lock().unwrap();
-        for (i, res) in local {
+        let res = pack_tile(
+            &batch.jobs[i],
+            batch.allow_lossy,
+            batch.slow_jpeg,
+            batch.comp,
+            batch.keys,
+            &batch.cache,
+        );
+        {
+            let mut out = batch.results.lock().unwrap();
             out[i] = res;
         }
+        if batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _guard = batch.done_lock.lock().unwrap();
+            batch.done.notify_one();
+        }
     }
+}
+
+struct JobMeta {
+    idx: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    lossless_only: bool,
+    full_tile: bool,
 }
 
 pub struct Tiles {
@@ -383,8 +389,6 @@ pub struct Tiles {
     /// motion hybrid knows both which blocks are photographic and how long
     /// their bytes take on the current link.
     last_lossy_rects: Vec<(InclusiveRectangle, usize)>,
-    /// Persistent worker thread pool (lazily created on first multi-tile wave).
-    pool: Option<PackPool>,
     /// Last successful 2D drag offset `(dx, dy)` so consecutive drag frames
     /// match in O(1) instead of rescanning the full 2D search grid.
     last_drag_delta: Option<(i32, i32)>,
@@ -445,7 +449,6 @@ impl Tiles {
             cache: TileCache::new(TILE_CACHE_SLOTS),
             initialized: false,
             last_lossy_rects: Vec::new(),
-            pool: None,
             last_drag_delta: None,
             profile: TileProfile::default(),
         }
@@ -742,22 +745,35 @@ impl Tiles {
                 };
 
                 let (w, h) = (bx1 - bx0, by1 - by0);
-                // Single fused pass: copy into `shadow`, pack RGB24, and check if
-                // every pixel is identical (solid fill avoids PNG encode & decode).
-                let mut rgb = Vec::with_capacity(w * h * 3);
+                // Single fused pass: copy into `shadow`, pack RGB24 into a pre-sized
+                // buffer (no per-pixel Vec bounds/growth), and check if solid.
+                let mut rgb = vec![0u8; w * h * 3];
                 let first_off = by0 * stride + bx0 * bpp;
                 let first_rgb = [src_frame[first_off], src_frame[first_off + 1], src_frame[first_off + 2]];
                 let mut is_solid = true;
-                for y in by0..by1 {
-                    let row = y * stride + bx0 * bpp;
+                for row_i in 0..h {
+                    let row = (by0 + row_i) * stride + bx0 * bpp;
                     let src = &src_frame[row..row + w * bpp];
                     self.shadow[row..row + w * bpp].copy_from_slice(src);
-                    for px in src.chunks_exact(bpp) {
-                        let p = [px[0], px[1], px[2]];
-                        if p != first_rgb {
-                            is_solid = false;
+                    let dst = &mut rgb[row_i * w * 3..(row_i + 1) * w * 3];
+                    if is_solid {
+                        for (d, px) in dst.chunks_exact_mut(3).zip(src.chunks_exact(bpp)) {
+                            let (r, g, b) = (px[0], px[1], px[2]);
+                            d[0] = r;
+                            d[1] = g;
+                            d[2] = b;
+                            if r != first_rgb[0] || g != first_rgb[1] || b != first_rgb[2] {
+                                is_solid = false;
+                            }
                         }
-                        rgb.extend_from_slice(&p);
+                    } else if bpp == 4 {
+                        for (d, px) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
+                            d[0] = px[0];
+                            d[1] = px[1];
+                            d[2] = px[2];
+                        }
+                    } else {
+                        dst.copy_from_slice(src);
                     }
                 }
                 self.profile.diff_us += t_diff.elapsed().as_micros() as u64;
@@ -1443,21 +1459,32 @@ impl Tiles {
         jobs: Vec<Job>,
         allow_lossy: bool,
         comp: png::Compression,
-    ) -> (Vec<Job>, Vec<Option<PackResult>>) {
+    ) -> (Vec<JobMeta>, Vec<Option<PackResult>>) {
         let slow_jpeg = !self.lan && self.slow_link;
         let keys = self.cache.keys;
         let pixels: usize = jobs.iter().map(|j| j.w * j.h).sum();
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_THREADS);
         if jobs.len() <= 1 || pixels < 128 * 128 || cores <= 1 {
+            let metas = jobs
+                .iter()
+                .map(|j| JobMeta {
+                    idx: j.idx,
+                    x: j.x,
+                    y: j.y,
+                    w: j.w,
+                    h: j.h,
+                    lossless_only: j.lossless_only,
+                    full_tile: j.full_tile,
+                })
+                .collect();
             let res = jobs
                 .iter()
                 .map(|j| pack_tile(j, allow_lossy, slow_jpeg, comp, keys, &self.cache.by_hash))
                 .collect();
-            return (jobs, res);
+            return (metas, res);
         }
         let cache = self.cache.snapshot();
-        let pool = self.pool.get_or_insert_with(|| PackPool::new(cores - 1));
-        pool.run(jobs, allow_lossy, slow_jpeg, comp, keys, cache)
+        global_pack_pool(cores).run(jobs, allow_lossy, slow_jpeg, comp, keys, cache)
     }
 
     /// Remember whether the browser now has an exact tile or a JPEG to refine.

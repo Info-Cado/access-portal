@@ -1496,7 +1496,7 @@ async fn session(
             if gfx_lossless && !unacked_gfx_ids.is_empty() {
                 let frozen = tiles.as_ref().is_some_and(|t| t.is_frozen());
                 let dirty = tiles.as_ref().is_some_and(|t| t.has_dirty());
-                let ack_limit = if lan { 2 } else if slow_wan { 1 } else { 2 };
+                let ack_limit = if slow_wan { 1 } else { 3 };
                 let ready = (in_flight.is_empty() && !dirty && !frozen)
                     || (!frozen && !dirty && in_flight.len() < ack_limit);
                 if ready {
