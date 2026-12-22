@@ -331,9 +331,9 @@ version is no longer offered or the computer cannot reach the update service.
 To go back:
 
 1. While the new version still runs, delete the Miracle apps (**Apps**), so that
-   Miracle's backup folders get their earlier permissions back. Before a version
-   without the native launcher, also see *Going back to a version from before
-   the native launcher* above.
+   Miracle's backup folders get their earlier permissions back. If the older
+   version is from before the native launcher, also follow *Going back to a
+   version from before the native launcher* above.
 2. Quit the app (tray icon → Quit).
 3. In the data folder, delete `portal.db-journal`, `portal.db-wal` and
    `portal.db-shm` if they are there. This must be done before the next step, or
