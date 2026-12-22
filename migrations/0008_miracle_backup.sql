@@ -7,6 +7,13 @@ CREATE TABLE backup_folders (
     folder   TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
     original TEXT NOT NULL
 );
+-- What was inside such a folder with permissions of its own that the portal
+-- replaced, so those can be put back too.
+CREATE TABLE backup_children (
+    folder   TEXT NOT NULL COLLATE NOCASE,
+    path     TEXT NOT NULL PRIMARY KEY COLLATE NOCASE,
+    original TEXT NOT NULL
+);
 -- Which account was let into which backup folder (by SID, so the entry can be
 -- removed even after the account is deleted).
 CREATE TABLE backup_grants (

@@ -1,6 +1,6 @@
 //! All SQL lives here. Runtime queries (no compile-time DB needed).
 
-use crate::miracle_backup::{Folder, Grant};
+use crate::miracle_backup::{Child, Folder, Grant};
 use anyhow::Result;
 use sqlx::SqlitePool;
 
@@ -208,10 +208,11 @@ pub async fn create_app(
     program: Option<&str>,
     work_dir: Option<&str>,
     profile: Option<&str>,
+    backup_dir: Option<&str>,
 ) -> Result<i64> {
     let res = sqlx::query(
-        "INSERT INTO apps (key, name, hostname, port, program, work_dir, profile, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO apps (key, name, hostname, port, program, work_dir, profile, backup_dir, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(key)
     .bind(name)
@@ -220,6 +221,7 @@ pub async fn create_app(
     .bind(program)
     .bind(work_dir)
     .bind(profile)
+    .bind(backup_dir)
     .bind(now())
     .execute(pool)
     .await?;
@@ -237,9 +239,10 @@ pub async fn update_app(
     program: Option<&str>,
     work_dir: Option<&str>,
     profile: Option<&str>,
+    backup_dir: Option<&str>,
 ) -> Result<()> {
     sqlx::query(
-        "UPDATE apps SET name = ?, hostname = ?, port = ?, program = ?, work_dir = ?, profile = ? WHERE id = ?",
+        "UPDATE apps SET name = ?, hostname = ?, port = ?, program = ?, work_dir = ?, profile = ?, backup_dir = ? WHERE id = ?",
     )
     .bind(name)
     .bind(hostname)
@@ -247,6 +250,7 @@ pub async fn update_app(
     .bind(program)
     .bind(work_dir)
     .bind(profile)
+    .bind(backup_dir)
     .bind(id)
     .execute(pool)
     .await?;
@@ -268,11 +272,6 @@ pub async fn delete_app(pool: &SqlitePool, id: i64) -> Result<()> {
         .bind(id)
         .execute(pool)
         .await?;
-    Ok(())
-}
-
-pub async fn set_backup_dir(pool: &SqlitePool, id: i64, dir: Option<&str>) -> Result<()> {
-    sqlx::query("UPDATE apps SET backup_dir = ? WHERE id = ?").bind(dir).bind(id).execute(pool).await?;
     Ok(())
 }
 
@@ -303,6 +302,26 @@ pub async fn backup_folders(pool: &SqlitePool) -> Result<Vec<Folder>> {
     Ok(sqlx::query_as::<_, Folder>("SELECT folder, original FROM backup_folders").fetch_all(pool).await?)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn backup_children(pool: &SqlitePool, folder: &str) -> Result<Vec<Child>> {
+    Ok(sqlx::query_as::<_, Child>("SELECT path, original FROM backup_children WHERE folder = ?")
+        .bind(folder)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Keeps what was stored first, like the folder.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub async fn add_backup_child(pool: &SqlitePool, folder: &str, child: &Child) -> Result<()> {
+    sqlx::query("INSERT OR IGNORE INTO backup_children (folder, path, original) VALUES (?, ?, ?)")
+        .bind(folder)
+        .bind(&child.path)
+        .bind(&child.original)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 /// Keeps what was stored first: that is what the folder goes back to.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn add_backup_folder(pool: &SqlitePool, folder: &str, original: &str) -> Result<()> {
@@ -316,6 +335,7 @@ pub async fn add_backup_folder(pool: &SqlitePool, folder: &str, original: &str) 
 
 #[cfg_attr(not(windows), allow(dead_code))]
 pub async fn remove_backup_folder(pool: &SqlitePool, folder: &str) -> Result<()> {
+    sqlx::query("DELETE FROM backup_children WHERE folder = ?").bind(folder).execute(pool).await?;
     sqlx::query("DELETE FROM backup_folders WHERE folder = ?").bind(folder).execute(pool).await?;
     Ok(())
 }

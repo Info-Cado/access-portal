@@ -37,6 +37,9 @@ const WRITE_EA: u32 = 0x10;
 const READ_ATTRIBUTES: u32 = 0x80;
 const WRITE_ATTRIBUTES: u32 = 0x100;
 const DELETE: u32 = 0x1_0000;
+const DELETE_CHILD: u32 = 0x40;
+/// Change who may use it, or take it over.
+const CHANGE_PERMISSIONS: u32 = 0x4_0000 | 0x8_0000;
 const READ_CONTROL: u32 = 0x2_0000;
 const SYNCHRONIZE: u32 = 0x10_0000;
 
@@ -73,13 +76,23 @@ fn within(path: &str, dir: &str) -> bool {
     norm(path).starts_with(&norm(dir))
 }
 
+/// Whether a path is spelled in a way Windows would quietly change (a control
+/// character, or a part ending in a dot or a space, "." and ".." among them).
+fn odd_spelling(path: &str) -> bool {
+    path.chars().any(char::is_control)
+        || path.trim_end_matches('\\').split('\\').any(|part| part.ends_with('.') || part.ends_with(' '))
+}
+
 /// Why a folder may not be used as a backup folder. `system` folders may not be
 /// touched at all; `in_use` ones (the program and company folders) need more
 /// rights than a backup folder gives.
 fn refusal(folder: &str, system: &[String], in_use: &[String]) -> Option<String> {
     let folder = folder.trim_end_matches('\\');
-    if drive_of(folder).is_none() || folder.len() <= 3 || folder.split('\\').any(|p| p == "..") {
+    if drive_of(folder).is_none() || folder.len() <= 3 {
         return Some(format!("Choose a folder on this computer, not a whole drive ({folder})."));
+    }
+    if odd_spelling(folder) {
+        return Some(format!("Type the folder's plain name ({folder})."));
     }
     if system.iter().any(|s| within(folder, s) || within(s, folder)) {
         return Some(format!("A Windows folder can't be the backup folder ({folder})."));
@@ -162,10 +175,52 @@ pub fn check_chosen(dir: &str, program: Option<&str>, work_dir: Option<&str>) ->
         .filter(|p| p.to_lowercase().ends_with(".exe"))
         .and_then(|p| p.rsplit_once('\\').map(|(d, _)| d.to_string()));
     let in_use: Vec<String> = program_dir.into_iter().chain(work_dir.map(|w| w.replace('/', "\\"))).collect();
-    match refusal(&dir.trim().replace('/', "\\"), &system_folders(), &in_use) {
-        Some(why) => Err(why),
-        None => Ok(()),
+    // Spaces around what was typed are dropped when it is saved.
+    usable(&dir.trim().replace('/', "\\"), &system_folders(), &in_use).map(drop)
+}
+
+/// The folder to use for `folder`: where it really is, once it passed every
+/// check. `system` and `in_use` are as for [`refusal`].
+fn usable(folder: &str, system: &[String], in_use: &[String]) -> Result<String, String> {
+    // What was typed first, so that nothing odd is even opened.
+    if let Some(why) = refusal(folder, system, in_use) {
+        return Err(why);
     }
+    #[cfg(windows)]
+    {
+        let real = real_path(folder).map_err(|e| format!("{e:#}"))?;
+        let resolve = |list: &[String]| -> Vec<String> {
+            list.iter().map(|p| real_path(p).unwrap_or_else(|_| p.clone())).collect()
+        };
+        match refusal(&real, &resolve(system), &resolve(in_use)) {
+            Some(why) => Err(why),
+            None => Ok(real),
+        }
+    }
+    #[cfg(not(windows))]
+    Ok(folder.to_string())
+}
+
+/// [`crate::win::final_path`] for a folder that may not exist yet: the part that
+/// does is resolved, the rest added. Its disk must keep permissions.
+#[cfg(windows)]
+fn real_path(folder: &str) -> anyhow::Result<String> {
+    let mut there = std::path::PathBuf::from(folder.trim_end_matches('\\'));
+    if there.as_os_str().len() == 2 {
+        there = format!("{folder}\\").into();
+    }
+    let mut rest = Vec::new();
+    while std::fs::symlink_metadata(&there).is_err() {
+        let Some(name) = there.file_name().map(ToOwned::to_owned) else {
+            anyhow::bail!("There is no drive for {folder} on this computer.");
+        };
+        rest.push(name);
+        there.pop();
+    }
+    let mut real = std::path::PathBuf::from(crate::win::final_path(&there)?);
+    crate::win::needs_permission_disk(&real)?;
+    real.extend(rest.into_iter().rev());
+    Ok(real.to_string_lossy().trim_end_matches('\\').to_string())
 }
 
 /// One entry of a permission list in Windows' text form (SDDL).
@@ -266,35 +321,54 @@ struct Who {
     /// Restricted accounts without a Miracle app: nothing.
     shut_out: Vec<String>,
     admins: Vec<String>,
+    /// Other groups with a writer in them, as named in the list, each with the
+    /// keepers who are members.
+    shared: Vec<(String, Vec<String>)>,
 }
 
+/// Entries the portal makes itself: Administrators, SYSTEM, whoever made a file
+/// (and their main group), and what an owner may do.
+const OWN: [&str; 5] = ["BA", "SY", "CO", "CG", "OW"];
+
 /// The permission list of a backup folder, worked out from the one it had.
+///
+/// An entry for a group a writer is in (the four broad ones, or any other) is
+/// not kept: its rights go to the keepers in that group one by one.
 fn closed(original: &Acl, who: &Who) -> Acl {
-    let named = |sid: &str| {
-        BROAD.contains(&sid)
-            || ["BA", "SY", "CO", "OW"].contains(&sid)
-            || [&who.writers, &who.shut_out, &who.admins].iter().any(|l| l.iter().any(|s| s == sid))
+    let is = |list: &[String], sid: &str| list.iter().any(|s| s == sid);
+    let members = |sid: &str| -> Option<&[String]> {
+        if BROAD.contains(&sid) {
+            return Some(&who.keepers);
+        }
+        who.shared.iter().find(|(group, _)| group == sid).map(|(_, keepers)| keepers.as_slice())
     };
+    let (mut refusals, mut allows) = (Vec::new(), Vec::new());
+    for entry in &original.aces {
+        let sid = entry.sid();
+        let deny = entry.kind.ends_with('D');
+        let list = if deny { &mut refusals } else { &mut allows };
+        if let Some(keepers) = members(sid) {
+            for keeper in keepers {
+                list.push(Ace { rest: entry.rest.replacen(sid, keeper, 1), ..entry.own() });
+            }
+        } else if !OWN.contains(&sid)
+            && !is(&who.admins, sid)
+            && (deny || !(is(&who.writers, sid) || is(&who.shut_out, sid)))
+        {
+            // Nobody may keep a refusal against an administrator (dropped above).
+            list.push(entry.own());
+        }
+    }
     // Refusals come first, as Windows expects.
-    let mut aces: Vec<Ace> = original
-        .aces
-        .iter()
-        .filter(|a| a.kind.ends_with('D') && !["CO", "OW"].contains(&a.sid()))
-        .map(Ace::own)
-        .collect();
+    let mut aces = refusals;
     for sid in ["BA", "SY"].into_iter().chain(who.admins.iter().map(String::as_str)) {
         aces.push(Ace::allow("OICI", "FA", sid));
     }
     // Without this, whoever made a file could give themselves the right to read it.
     aces.push(Ace::allow("OICI", hex(READ_ATTRIBUTES | SYNCHRONIZE), "OW"));
-    aces.extend(original.aces.iter().filter(|a| !a.kind.ends_with('D') && !named(a.sid())).map(Ace::own));
-    let broad = original.aces.iter().filter(|a| !a.kind.ends_with('D') && BROAD.contains(&a.sid()));
-    for entry in broad {
-        for sid in &who.keepers {
-            let ace = Ace { rest: format!(";;{sid}"), ..entry.own() };
-            if !aces.contains(&ace) {
-                aces.push(ace);
-            }
+    for ace in allows {
+        if !aces.contains(&ace) {
+            aces.push(ace);
         }
     }
     if !who.writers.is_empty() {
@@ -305,6 +379,26 @@ fn closed(original: &Acl, who: &Who) -> Acl {
         aces.push(Ace::allow("CI", hex(FOLDER_RIGHTS), sid));
         aces.push(Ace::allow("OIIO", hex(FILE_RIGHTS), sid));
     }
+    Acl { protected: true, aces }
+}
+
+/// The permission list a new file made by `owner` in this folder gets.
+fn new_file(folder: &Acl, owner: &str) -> Acl {
+    let aces = folder
+        .aces
+        .iter()
+        .filter(|a| a.flags.contains("OI"))
+        .map(|a| {
+            let rest = if a.sid() == "CO" { a.rest.replacen("CO", owner, 1) } else { a.rest.clone() };
+            Ace { flags: String::new(), rest, ..a.clone() }
+        })
+        .collect();
+    Acl { protected: true, aces }
+}
+
+/// The permission list of the folder itself: without what only passes down.
+fn itself(folder: &Acl) -> Acl {
+    let aces = folder.aces.iter().filter(|a| !a.flags.contains("IO")).map(|a| Ace { flags: String::new(), ..a.clone() }).collect();
     Acl { protected: true, aces }
 }
 
@@ -325,22 +419,27 @@ fn issuer(sid: &str) -> &str {
 }
 
 /// Delete Miracle's test file from `folder` if it was left there.
-fn remove_stale_probe(folder: &std::path::Path) -> bool {
+fn remove_stale_probe(folder: &std::path::Path) -> std::io::Result<bool> {
     let probe = folder.join(PROBE);
     let stale = std::fs::symlink_metadata(&probe)
         .ok()
         .filter(|m| m.is_file())
         .and_then(|m| m.modified().ok())
         .is_some_and(|t| t.elapsed().is_ok_and(|age| age >= PROBE_STALE));
-    stale && std::fs::remove_file(&probe).is_ok()
+    if stale {
+        std::fs::remove_file(&probe)?;
+    }
+    Ok(stale)
 }
 
 /// Clear left-over test files from every backup folder the portal looks after.
 #[cfg(windows)]
 pub async fn sweep(pool: &sqlx::SqlitePool) -> anyhow::Result<()> {
     for folder in db::backup_folders(pool).await? {
-        if remove_stale_probe(std::path::Path::new(&folder.folder)) {
-            tracing::info!("removed a left-over Miracle test file from {}", folder.folder);
+        match remove_stale_probe(std::path::Path::new(&folder.folder)) {
+            Ok(true) => tracing::info!("removed a left-over Miracle test file from {}", folder.folder),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("a left-over Miracle test file in {} can't be removed, so backups there fail: {e}", folder.folder),
         }
     }
     Ok(())
@@ -364,6 +463,13 @@ pub struct Grant {
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct Folder {
     pub folder: String,
+    pub original: String,
+}
+
+/// A file or folder inside, whose own permissions the portal replaced.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct Child {
+    pub path: String,
     pub original: String,
 }
 
@@ -392,45 +498,8 @@ pub async fn sync(pool: &sqlx::SqlitePool, repair: bool) -> anyhow::Result<()> {
     let restricted = restricted_accounts(&plan.others).await;
     let mut errors = plan.errors.clone();
     for job in plan.jobs {
-        // What the folder had is stored before it is changed, once.
-        let original = match &job.original {
-            Some(original) => original.clone(),
-            None if job.writers.is_empty() => String::new(),
-            None => match prepare(&job.folder) {
-                Ok(original) => {
-                    db::add_backup_folder(pool, &job.folder, &original).await?;
-                    original
-                }
-                Err(e) => {
-                    errors.push(format!("{e:#}"));
-                    continue;
-                }
-            },
-        };
-        let mut who = Who { writers: job.writers.iter().map(|g| g.sid.clone()).collect(), ..Who::default() };
-        who.admins = host::admin_accounts();
-        for (name, sid) in &plan.others {
-            if who.writers.contains(sid) || who.admins.contains(sid) {
-                continue;
-            }
-            match restricted.contains(name) {
-                true => who.shut_out.push(sid.clone()),
-                false => who.keepers.push(sid.clone()),
-            }
-        }
-        let folder = job.folder.clone();
-        let done = tokio::task::spawn_blocking(move || apply(&folder, &original, &who, repair)).await?;
-        if let Err(e) = done {
+        if let Err(e) = run_job(pool, &job, &plan.others, &restricted, repair).await {
             errors.push(format!("{e:#}"));
-            continue;
-        }
-        db::remove_backup_grants(pool, &job.folder).await?;
-        for grant in &job.writers {
-            db::add_backup_grant(pool, grant).await?;
-        }
-        if job.writers.is_empty() {
-            db::remove_backup_folder(pool, &job.folder).await?;
-            tracing::info!("gave the Miracle backup folder {} its permissions back", job.folder);
         }
     }
     match errors.first() {
@@ -441,6 +510,57 @@ pub async fn sync(pool: &sqlx::SqlitePool, repair: bool) -> anyhow::Result<()> {
 
 #[cfg(not(windows))]
 pub async fn sync(_pool: &sqlx::SqlitePool, _repair: bool) -> anyhow::Result<()> {
+    Ok(())
+}
+
+/// Close one folder for its writers, or give it back when it has none.
+#[cfg(windows)]
+async fn run_job(
+    pool: &sqlx::SqlitePool,
+    job: &Job,
+    others: &[(String, String)],
+    restricted: &HashSet<String>,
+    repair: bool,
+) -> anyhow::Result<()> {
+    let folder = job.folder.clone();
+    if job.writers.is_empty() {
+        let original = job.original.clone().unwrap_or_default();
+        let children = db::backup_children(pool, &folder).await?;
+        let path = folder.clone();
+        tokio::task::spawn_blocking(move || give_back(&path, &original, &children)).await??;
+        db::remove_backup_grants(pool, &folder).await?;
+        db::remove_backup_folder(pool, &folder).await?;
+        tracing::info!("gave the Miracle backup folder {folder} its permissions back");
+        return Ok(());
+    }
+    let mut who = Who { writers: job.writers.iter().map(|g| g.sid.clone()).collect(), ..Who::default() };
+    who.admins = host::admin_accounts();
+    for (name, sid) in others {
+        if who.writers.contains(sid) || who.admins.contains(sid) {
+            continue;
+        }
+        match restricted.contains(name) {
+            true => who.shut_out.push(sid.clone()),
+            false => who.keepers.push(sid.clone()),
+        }
+    }
+    // Look first: a folder that can't be closed safely is left as it is.
+    let (path, stored) = (folder.clone(), job.original.clone());
+    let closing = tokio::task::spawn_blocking(move || check(&path, stored, who, repair)).await??;
+    // What the folder had is stored before it is changed, once.
+    if job.original.is_none() {
+        db::add_backup_folder(pool, &folder, &closing.original).await?;
+    }
+    let (path, writers) = (folder.clone(), closing.writers.clone());
+    let open = tokio::task::spawn_blocking(move || write(&path, closing)).await??;
+    for child in &open {
+        db::add_backup_child(pool, &folder, child).await?;
+    }
+    tokio::task::spawn_blocking(move || shut(&open, &writers)).await??;
+    db::remove_backup_grants(pool, &folder).await?;
+    for grant in &job.writers {
+        db::add_backup_grant(pool, grant).await?;
+    }
     Ok(())
 }
 
@@ -504,9 +624,12 @@ fn plan(users: &[(String, Vec<App>)], all_apps: &[App], recorded: &[Grant], stor
                 unsure.insert(sid.clone());
             }
             for folder in found {
-                match refusal(&folder, &system, &in_use) {
-                    Some(why) => plan.errors.push(why),
-                    None => {
+                match usable(&folder, &system, &in_use) {
+                    Err(why) => {
+                        plan.errors.push(why);
+                        unsure.insert(sid.clone());
+                    }
+                    Ok(folder) => {
                         let grant = Grant { account: account.clone(), sid: sid.clone(), folder };
                         wanted.insert((grant.sid.clone(), grant.folder.to_lowercase()), grant);
                     }
@@ -580,45 +703,236 @@ async fn restricted_accounts(accounts: &[(String, String)]) -> HashSet<String> {
     restricted
 }
 
-/// Make the folder if Miracle hasn't yet, and read the permissions it has
-/// before the portal touches them.
 #[cfg(windows)]
-fn prepare(folder: &str) -> anyhow::Result<String> {
-    std::fs::create_dir_all(folder).map_err(|e| anyhow::anyhow!("Could not make the folder {folder}: {e}"))?;
-    let now = read_acl(folder)?;
-    // Closed by an earlier install whose record is gone: nothing to go back to.
-    Ok(if now.locked_by_us() { String::new() } else { now.text() })
+fn read_acl(path: &std::path::Path) -> anyhow::Result<Acl> {
+    Ok(Acl::parse(&crate::win::dacl_sddl(path)?))
 }
 
+/// The groups named in `original` that a writer is in, other than the broad
+/// ones, each with the keepers in it.
 #[cfg(windows)]
-fn read_acl(folder: &str) -> anyhow::Result<Acl> {
+fn shared_groups(original: &Acl, who: &Who) -> Vec<(String, Vec<String>)> {
+    // Who is in these depends on how someone signed in, not on a list of
+    // members: a writer may be, and so may a keeper.
+    const BY_SIGN_IN: [&str; 14] = [
+        "S-1-1-0", "S-1-2-0", "S-1-2-1", "S-1-5-2", "S-1-5-4", "S-1-5-11", "S-1-5-14", "S-1-5-15",
+        "S-1-5-64-10", "S-1-5-64-14", "S-1-5-113", "S-1-5-114", "S-1-5-1000", "S-1-5-32-545",
+    ];
+    let mut shared: Vec<(String, Vec<String>)> = Vec::new();
+    for entry in &original.aces {
+        let sid = entry.sid();
+        if BROAD.contains(&sid) || OWN.contains(&sid) || shared.iter().any(|(g, _)| g == sid) {
+            continue;
+        }
+        let Ok(full) = crate::win::full_sid(sid) else { continue };
+        if BY_SIGN_IN.contains(&full.as_str()) {
+            shared.push((sid.to_string(), who.keepers.clone()));
+            continue;
+        }
+        // Only a group of this computer can hold its accounts.
+        let members = crate::win::name_of_sid(&full).and_then(|name| crate::win::group_members(&name));
+        let Ok(Some(members)) = members else { continue };
+        let inside = |account: &String| members.iter().any(|(m, _)| m == account);
+        let everyone = members.iter().any(|(m, _)| BY_SIGN_IN.contains(&m.as_str()));
+        if everyone || who.writers.iter().any(inside) {
+            let keepers = who.keepers.iter().filter(|k| everyone || inside(k)).cloned().collect();
+            shared.push((sid.to_string(), keepers));
+        }
+    }
+    shared
+}
+
+/// Ask Windows what the finished list would really allow. An error when a
+/// writer could open a backup or change who may, or an administrator would be
+/// shut out.
+#[cfg(windows)]
+fn verify(next: &Acl, who: &Who) -> anyhow::Result<()> {
+    const ALL: u32 = 0x1F_01FF;
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    let rights = |sid: &str, owner: &str, acl: &Acl| crate::win::effective_rights(sid, owner, &acl.text());
+    let folder = itself(next);
+    for writer in &who.writers {
+        let own = rights(writer, writer, &new_file(next, writer))?;
+        let other = rights(writer, ADMINISTRATORS, &new_file(next, ADMINISTRATORS))?;
+        let inside = rights(writer, ADMINISTRATORS, &folder)?;
+        if own & (LIST | CHANGE_PERMISSIONS) != 0
+            || other & (LIST | CHANGE_PERMISSIONS | DELETE) != 0
+            || inside & (DELETE_CHILD | CHANGE_PERMISSIONS) != 0
+        {
+            anyhow::bail!(
+                "An account with a Miracle app would still be able to open the backups through a group it is in, \
+                 so the folder was left as it was."
+            );
+        }
+    }
+    for admin in &who.admins {
+        if rights(admin, ADMINISTRATORS, &folder)? & ALL != ALL
+            || rights(admin, ADMINISTRATORS, &new_file(next, ADMINISTRATORS))? & ALL != ALL
+        {
+            anyhow::bail!("An administrator would lose access through a group, so the folder was left as it was.");
+        }
+    }
+    Ok(())
+}
+
+/// Everything inside `folder` as (path, is a folder), without going through
+/// links. A file with a second name (hard link) is an error: passing rights
+/// down would change it wherever else it is.
+#[cfg(windows)]
+fn inside(folder: &std::path::Path) -> anyhow::Result<Vec<(std::path::PathBuf, bool)>> {
     use std::os::windows::fs::MetadataExt;
     const REPARSE_POINT: u32 = 0x400;
-    // Anyone may make folders on a drive root: never follow a link planted there.
-    if std::fs::symlink_metadata(folder)?.file_attributes() & REPARSE_POINT != 0 {
-        anyhow::bail!("{folder} is a link to another folder, so its permissions were left alone.");
+    let (mut found, mut todo) = (Vec::new(), vec![folder.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|e| anyhow::anyhow!("Could not look into {}: {e}", dir.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            // Miracle's test file comes and goes.
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.file_attributes() & REPARSE_POINT != 0 {
+                tracing::warn!("{} is a link; what it points at is left alone", path.display());
+                continue;
+            }
+            if meta.is_dir() {
+                todo.push(path.clone());
+            } else if crate::win::link_count(&path).unwrap_or(1) > 1 {
+                anyhow::bail!(
+                    "{} has a second name elsewhere (a hard link), so the folder's permissions were left alone. \
+                     Remove that file and save again.",
+                    path.display()
+                );
+            }
+            found.push((path, meta.is_dir()));
+        }
     }
-    Ok(Acl::parse(&crate::win::dacl_sddl(std::path::Path::new(folder))?))
+    Ok(found)
 }
 
-/// Close the folder for the accounts in `who`, or with no writers give it back.
+/// A checked plan for one folder.
 #[cfg(windows)]
-fn apply(folder: &str, original: &str, who: &Who, repair: bool) -> anyhow::Result<()> {
-    let back = who.writers.is_empty();
-    if !std::path::Path::new(folder).exists() {
-        if back {
-            return Ok(()); // nothing left to give back
+struct Closing {
+    original: String,
+    writers: Vec<String>,
+    /// The list to set; `None` when the folder already has it.
+    next: Option<Acl>,
+    /// The folder is held open from here until it is closed.
+    _pin: crate::win::PinnedFolder,
+}
+
+/// Work out what closing `folder` would do, changing nothing (a missing folder
+/// is made).
+#[cfg(windows)]
+fn check(folder: &str, stored: Option<String>, mut who: Who, repair: bool) -> anyhow::Result<Closing> {
+    let path = std::path::Path::new(folder);
+    std::fs::create_dir_all(path).map_err(|e| anyhow::anyhow!("Could not make the folder {folder}: {e}"))?;
+    let pin = crate::win::pin_folder(path)?;
+    crate::win::needs_permission_disk(path)?;
+    let now = read_acl(path)?;
+    let original = match stored {
+        Some(original) => original,
+        None if now.locked_by_us() => {
+            tracing::warn!(
+                "{folder} was closed before and what it had is not on record: people who use this computer \
+                 get no access until the folder is given back"
+            );
+            String::new()
         }
-        std::fs::create_dir_all(folder).map_err(|e| anyhow::anyhow!("Could not make the folder {folder}: {e}"))?;
+        None => now.text(),
+    };
+    let had = if original.is_empty() { Acl::default() } else { Acl::parse(&original) };
+    who.shared = shared_groups(&had, &who);
+    let next = closed(&had, &who);
+    verify(&next, &who)?;
+    let same = !repair && crate::win::sddl_aces(&next.text())? == crate::win::sddl_aces(&now.text())?;
+    if !same {
+        inside(path)?; // refuses a hard link before anything is changed
     }
-    let now = read_acl(folder)?;
-    let original = if original.is_empty() { Acl::default() } else { Acl::parse(original) };
-    let next = if back { restored(&original) } else { closed(&original, who) };
-    if !repair && !back && crate::win::sddl_aces(&next.text())? == crate::win::sddl_aces(&now.text())? {
-        return Ok(());
-    }
-    crate::win::set_dacl(std::path::Path::new(folder), &next.text(), next.protected)?;
+    Ok(Closing { original, writers: who.writers, next: (!same).then_some(next), _pin: pin })
+}
+
+/// Set the folder's list, then find what inside still lets a writer in by
+/// permissions of its own, with what it has now.
+#[cfg(windows)]
+fn write(folder: &str, closing: Closing) -> anyhow::Result<Vec<Child>> {
+    let path = std::path::Path::new(folder);
+    let Some(next) = &closing.next else { return Ok(Vec::new()) };
+    crate::win::set_dacl(path, &next.text(), next.protected)?;
     tracing::info!("set the permissions of the Miracle backup folder {folder}");
+    let mut open = Vec::new();
+    for (child, is_dir) in inside(path)? {
+        let Ok(acl) = read_acl(&child) else {
+            if child.exists() {
+                anyhow::bail!("Could not read the permissions of {}.", child.display());
+            }
+            continue;
+        };
+        let its_own = acl.protected || acl.aces.iter().any(|a| !a.inherited());
+        if its_own && lets_in(&child, is_dir, &acl, &closing.writers)? {
+            open.push(Child { path: child.to_string_lossy().into_owned(), original: acl.text() });
+        }
+    }
+    Ok(open)
+}
+
+/// Whether a writer could read a file, or change who may use a file or folder.
+/// A folder also counts by what it passes on: files made in it later get that.
+#[cfg(windows)]
+fn lets_in(path: &std::path::Path, is_dir: bool, acl: &Acl, writers: &[String]) -> anyhow::Result<bool> {
+    const ADMINISTRATORS: &str = "S-1-5-32-544";
+    let owner = crate::win::owner_sid(path)?;
+    // On a folder the "read" bit only lists names.
+    let bad = CHANGE_PERMISSIONS | if is_dir { DELETE_CHILD } else { LIST };
+    let rights = |sid: &str, owner: &str, acl: &Acl| crate::win::effective_rights(sid, owner, &acl.text());
+    for writer in writers {
+        if rights(writer, &owner, acl)? & bad != 0 {
+            return Ok(true);
+        }
+        if is_dir
+            && (rights(writer, writer, &new_file(acl, writer))? & (LIST | CHANGE_PERMISSIONS) != 0
+                || rights(writer, ADMINISTRATORS, &new_file(acl, ADMINISTRATORS))? & (LIST | CHANGE_PERMISSIONS | DELETE) != 0)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Give what is inside and still open only the folder's permissions.
+#[cfg(windows)]
+fn shut(open: &[Child], writers: &[String]) -> anyhow::Result<()> {
+    // Folders before what is in them: their change passes down.
+    let mut sorted: Vec<&Child> = open.iter().collect();
+    sorted.sort_by_key(|c| c.path.len());
+    for child in sorted {
+        let path = std::path::Path::new(&child.path);
+        crate::win::set_dacl(path, "D:", false)?;
+        if lets_in(path, path.is_dir(), &read_acl(path)?, writers)? {
+            anyhow::bail!("An account with a Miracle app can still open {}.", child.path);
+        }
+        tracing::info!("{} had permissions of its own that let a Miracle account in; replaced", child.path);
+    }
+    Ok(())
+}
+
+/// Put a folder, and what was changed inside it, back as they were.
+#[cfg(windows)]
+fn give_back(folder: &str, original: &str, children: &[Child]) -> anyhow::Result<()> {
+    let path = std::path::Path::new(folder);
+    if !path.exists() {
+        return Ok(()); // nothing left to give back
+    }
+    let _pin = crate::win::pin_folder(path)?;
+    let original = if original.is_empty() { Acl::default() } else { Acl::parse(original) };
+    let back = restored(&original);
+    crate::win::set_dacl(path, &back.text(), back.protected)?;
+    for child in children {
+        let path = std::path::Path::new(&child.path);
+        // Never through a link that took its place.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink()) {
+            let back = restored(&Acl::parse(&child.original));
+            crate::win::set_dacl(path, &back.text(), back.protected)?;
+        }
+    }
     Ok(())
 }
 
@@ -671,6 +985,7 @@ mod tests {
             keepers: vec!["S-1-5-21-1-2-3-1002".into()],
             shut_out: vec!["S-1-5-21-1-2-3-1003".into()],
             admins: vec!["S-1-5-21-1-2-3-500".into()],
+            shared: Vec::new(),
         }
     }
 
@@ -733,6 +1048,88 @@ mod tests {
     }
 
     #[test]
+    fn a_group_with_a_writer_in_it_is_split_into_its_keepers() {
+        let original = Acl::parse("D:(A;OICI;0x1200a9;;;RD)(A;OICI;FA;;;S-1-5-32-547)(A;OICIIO;GA;;;CG)");
+        let mut who = who();
+        who.shared = vec![("RD".into(), vec!["S-1-5-21-1-2-3-1002".into()])];
+        let next = closed(&original, &who);
+        assert!(of(&next, "RD").is_empty() && of(&next, "CG").is_empty());
+        assert_eq!(of(&next, "S-1-5-21-1-2-3-1002"), [&Ace::allow("OICI", "0x1200a9", "S-1-5-21-1-2-3-1002")]);
+        // A group without writers keeps its entry.
+        assert_eq!(of(&next, "S-1-5-32-547").len(), 1);
+    }
+
+    #[test]
+    fn no_refusal_survives_against_an_administrator() {
+        let original = Acl::parse(
+            "D:(D;OICI;FA;;;BA)(D;OICI;FA;;;SY)(D;OICI;FA;;;S-1-5-21-1-2-3-500)(D;OICI;SD;;;WD)(D;OICI;FA;;;S-1-5-21-9)",
+        );
+        let next = closed(&original, &who());
+        let denied: Vec<&str> = next.aces.iter().filter(|a| a.kind == "D").map(Ace::sid).collect();
+        // Against everyone: only the people who use the computer themselves.
+        assert_eq!(denied, ["S-1-5-21-1-2-3-1002", "S-1-5-21-9"]);
+        // Given back, they are all there again.
+        assert_eq!(restored(&original).aces, original.aces);
+    }
+
+    #[test]
+    fn what_a_new_file_and_the_folder_get() {
+        let next = closed(&Acl::parse(INHERITED), &who());
+        let writer = "S-1-5-21-1-2-3-1001";
+        let file = new_file(&next, writer);
+        assert_eq!(
+            of(&file, writer).iter().map(|a| &*a.rights).collect::<Vec<_>>(),
+            ["0x10000", "0x120116"]
+        );
+        assert_eq!(of(&itself(&next), writer).iter().map(|a| &*a.rights).collect::<Vec<_>>(), ["0x100007"]);
+    }
+
+    #[test]
+    fn other_spellings_of_a_path_are_refused() {
+        let system = vec![r"C:\Windows".to_string()];
+        for f in [r"C:\.", r"C:\.\Windows", r"C:\Windows.", r"C:\Windows ", "C:\\Back\nups", r"C:\x\..\Windows", r"C:\. \x"] {
+            assert!(refusal(f, &system, &[]).is_some(), "{f:?}");
+        }
+        assert!(refusal(r"C:\Back.ups\MIR90 BACKUP", &system, &[]).is_none());
+    }
+
+    /// Real Windows: close a temporary folder for one account, ask Windows what
+    /// it may do, and give the folder back.
+    #[cfg(windows)]
+    #[test]
+    fn a_real_folder_closes_and_comes_back() {
+        const WRITER: &str = "S-1-5-19"; // Local Service: an ordinary account
+        let dir = std::env::temp_dir().join(format!("ap-close-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Sun")).unwrap();
+        std::fs::write(dir.join("Sun").join("cmp0001.zip"), "x").unwrap();
+        // A day folder cut off from its parent, open to the account.
+        std::fs::create_dir_all(dir.join("Mon")).unwrap();
+        std::fs::write(dir.join("Mon").join("cmp0002.zip"), "x").unwrap();
+        let cut_off = format!("D:P(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)(A;OICI;0x1301bf;;;{WRITER})");
+        crate::win::set_dacl(&dir.join("Mon"), &cut_off, true).unwrap();
+        let folder = crate::win::final_path(&dir).unwrap();
+        let all = || {
+            ["", "Sun", r"Sun\cmp0001.zip", "Mon", r"Mon\cmp0002.zip"].map(|p| crate::win::dacl_sddl(&dir.join(p)).unwrap())
+        };
+        let before = all();
+        let who = Who { writers: vec![WRITER.into()], admins: host::admin_accounts(), ..Who::default() };
+        let closing = check(&folder, None, who, true).unwrap();
+        let original = closing.original.clone();
+        let open = write(&folder, closing).unwrap();
+        shut(&open, &[WRITER.to_string()]).unwrap();
+        for name in [r"Sun\cmp0001.zip", r"Mon\cmp0002.zip"] {
+            let file = dir.join(name);
+            let owner = crate::win::owner_sid(&file).unwrap();
+            let can = crate::win::effective_rights(WRITER, &owner, &crate::win::dacl_sddl(&file).unwrap()).unwrap();
+            assert_eq!(can & (LIST | CHANGE_PERMISSIONS | DELETE), 0, "{name}: {can:x}");
+            assert_ne!(can & ADD_FILE, 0, "{name}: {can:x}");
+        }
+        give_back(&folder, &original, &open).unwrap();
+        assert_eq!(all(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn giving_back_returns_the_original() {
         let back = restored(&Acl::parse(INHERITED));
         assert_eq!(back, Acl { protected: false, aces: Vec::new() });
@@ -749,10 +1146,10 @@ mod tests {
         let probe = dir.join(PROBE);
         std::fs::write(&probe, "x").unwrap();
         std::fs::write(dir.join("cmp0001.zip"), "x").unwrap();
-        assert!(!remove_stale_probe(&dir), "one being used stays");
+        assert!(!remove_stale_probe(&dir).unwrap(), "one being used stays");
         let old = std::time::SystemTime::now() - PROBE_STALE * 2;
         std::fs::File::options().write(true).open(&probe).unwrap().set_modified(old).unwrap();
-        assert!(remove_stale_probe(&dir));
+        assert!(remove_stale_probe(&dir).unwrap());
         assert!(!probe.exists() && dir.join("cmp0001.zip").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }

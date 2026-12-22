@@ -10,7 +10,7 @@ use std::ptr::{null, null_mut};
 use anyhow::{bail, Context, Result};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_FILE_NOT_FOUND, ERROR_LOGON_TYPE_NOT_GRANTED, ERROR_MEMBER_IN_ALIAS,
-    ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED, ERROR_PASSWORD_EXPIRED, ERROR_PASSWORD_MUST_CHANGE, HANDLE,
+    ERROR_MORE_DATA, ERROR_NOT_ALL_ASSIGNED, ERROR_NO_MORE_ITEMS, ERROR_PASSWORD_EXPIRED, ERROR_PASSWORD_MUST_CHANGE, HANDLE,
     INVALID_HANDLE_VALUE, LUID,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement as net;
@@ -410,12 +410,17 @@ pub fn profile_path(sid: &str) -> Option<PathBuf> {
 pub fn profile_sids() -> Vec<String> {
     let Ok(Some(list)) = Key::open(reg::HKEY_LOCAL_MACHINE, PROFILE_LIST, false) else { return Vec::new() };
     let mut sids = Vec::new();
-    for index in 0.. {
+    // The end of the list is the only thing that stops this; one bad entry is skipped.
+    for index in 0..100_000 {
         let mut name = [0u16; 256];
         let mut len = name.len() as u32;
         let rc = unsafe { reg::RegEnumKeyExW(list.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
-        if rc != 0 {
+        if rc == ERROR_NO_MORE_ITEMS {
             break;
+        }
+        if rc != 0 {
+            tracing::warn!("reading a profile entry: {}", error_text(rc));
+            continue;
         }
         let sid = String::from_utf16_lossy(&name[..len as usize]);
         if (sid.starts_with("S-1-5-21-") || sid.starts_with("S-1-12-1-")) && !sid.ends_with(".bak") {
@@ -978,6 +983,176 @@ pub fn set_dacl(path: &Path, sddl: &str, protected: bool) -> Result<()> {
         bail!("Could not set the permissions of {}: {}", path.display(), error_text(rc));
     }
     Ok(())
+}
+
+/// The full "S-1-..." form of a SID given in any form, SDDL short names included.
+pub fn full_sid(text: &str) -> Result<String> {
+    let sid = OwnedSid::parse(text)?;
+    unsafe { sid_to_string(sid.0) }.context("reading a SID")
+}
+
+fn open_for_query(path: &Path, flags: u32, share_delete: bool) -> Result<OwnedHandle> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let w = wide_path(path);
+    let share = fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | if share_delete { fs::FILE_SHARE_DELETE } else { 0 };
+    let h = unsafe { fs::CreateFileW(w.as_ptr(), fs::FILE_READ_ATTRIBUTES, share, null(), fs::OPEN_EXISTING, flags, null_mut()) };
+    if h == INVALID_HANDLE_VALUE {
+        bail!("opening {}: {}", path.display(), error_text(unsafe { GetLastError() }));
+    }
+    Ok(OwnedHandle(h))
+}
+
+fn handle_info(h: &OwnedHandle, path: &Path) -> Result<windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let mut info: fs::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { fs::GetFileInformationByHandle(h.0, &mut info) } == 0 {
+        bail!("reading {}: {}", path.display(), error_text(unsafe { GetLastError() }));
+    }
+    Ok(info)
+}
+
+/// Where a path really is: links followed, short (8.3) names spelled out,
+/// drive letters made with SUBST resolved. It must exist.
+pub fn final_path(path: &Path) -> Result<String> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let h = open_for_query(path, fs::FILE_FLAG_BACKUP_SEMANTICS, true)?;
+    let mut buf = vec![0u16; 32_768];
+    let len = unsafe { fs::GetFinalPathNameByHandleW(h.0, buf.as_mut_ptr(), buf.len() as u32, 0) } as usize;
+    if len == 0 || len >= buf.len() {
+        bail!("finding where {} is: {}", path.display(), error_text(unsafe { GetLastError() }));
+    }
+    let real = String::from_utf16_lossy(&buf[..len]);
+    match real.strip_prefix(r"\\?\") {
+        Some(local) if !local.starts_with(r"UNC\") => Ok(local.to_string()),
+        _ => bail!("{} is not on this computer.", path.display()),
+    }
+}
+
+/// Fail unless `path` is on a disk of this computer that keeps permissions.
+pub fn needs_permission_disk(path: &Path) -> Result<()> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let w = wide_path(path);
+    let mut root = [0u16; 1024];
+    if unsafe { fs::GetVolumePathNameW(w.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        bail!("finding the drive of {}: {}", path.display(), error_text(unsafe { GetLastError() }));
+    }
+    const DRIVE_FIXED: u32 = 3;
+    const FILE_PERSISTENT_ACLS: u32 = 0x8;
+    let mut flags = 0u32;
+    let fixed = unsafe { fs::GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED;
+    let known = unsafe {
+        fs::GetVolumeInformationW(root.as_ptr(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0)
+    } != 0;
+    if !fixed || !known || flags & FILE_PERSISTENT_ACLS == 0 {
+        bail!("The drive of {} can't keep permissions. Choose a folder on this computer's own disk.", path.display());
+    }
+    Ok(())
+}
+
+/// A folder held open, so that nobody can rename, delete or replace it while
+/// its permissions are changed.
+pub struct PinnedFolder(#[allow(dead_code)] OwnedHandle);
+// A file handle belongs to the process, so any thread may hold and close it.
+unsafe impl Send for PinnedFolder {}
+
+/// Hold `path` open; refused when it is a link to another folder.
+pub fn pin_folder(path: &Path) -> Result<PinnedFolder> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let h = open_for_query(path, fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT, false)?;
+    let attributes = handle_info(&h, path)?.dwFileAttributes;
+    if attributes & fs::FILE_ATTRIBUTE_REPARSE_POINT != 0 || attributes & fs::FILE_ATTRIBUTE_DIRECTORY == 0 {
+        bail!("{} is a link to another folder, so its permissions were left alone.", path.display());
+    }
+    Ok(PinnedFolder(h))
+}
+
+/// How many names a file has (more than one: it has hard links).
+pub fn link_count(path: &Path) -> Result<u32> {
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let h = open_for_query(path, fs::FILE_FLAG_OPEN_REPARSE_POINT, true)?;
+    Ok(handle_info(&h, path)?.nNumberOfLinks)
+}
+
+/// The SID of a file or folder's owner.
+pub fn owner_sid(path: &Path) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    let w = wide_path(path);
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    let mut owner: sec::PSID = null_mut();
+    let rc = unsafe {
+        GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, sec::OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut sd)
+    };
+    if rc != 0 {
+        bail!("reading the owner of {}: {}", path.display(), error_text(rc));
+    }
+    let text = unsafe { sid_to_string(owner) };
+    unsafe { LocalFree(sd) };
+    text.context("reading an owner's SID")
+}
+
+/// What Windows itself would let the account `sid` do to a file or folder with
+/// this owner and permission list (`D:...`), its groups included.
+pub fn effective_rights(sid: &str, owner: &str, dacl: &str) -> Result<u32> {
+    use windows_sys::Win32::Security::Authorization as az;
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let sd = OwnedSd::parse(&format!("O:{owner}G:{owner}{dacl}"))?;
+    // Entries written as "generic read" and so on mean the file rights here.
+    let mapping = sec::GENERIC_MAPPING {
+        GenericRead: 0x12_0089,
+        GenericWrite: 0x12_0116,
+        GenericExecute: 0x12_00A0,
+        GenericAll: 0x1F_01FF,
+    };
+    let (mut present, mut defaulted) = (0, 0);
+    let mut acl: *mut sec::ACL = null_mut();
+    if unsafe { sec::GetSecurityDescriptorDacl(sd.0, &mut present, &mut acl, &mut defaulted) } != 0 && !acl.is_null() {
+        for i in 0..u32::from(unsafe { (*acl).AceCount }) {
+            let mut ace: *mut c_void = null_mut();
+            if unsafe { sec::GetAce(acl, i, &mut ace) } != 0 && !ace.is_null() {
+                // Allow and deny entries both hold their rights right after the header.
+                let mask = unsafe { &mut (*(ace as *mut sec::ACCESS_ALLOWED_ACE)).Mask };
+                unsafe { sec::MapGenericMask(mask, &mapping) };
+            }
+        }
+    }
+    let account = OwnedSid::parse(sid)?;
+    let mut manager: az::AUTHZ_RESOURCE_MANAGER_HANDLE = null_mut();
+    let ok = unsafe {
+        az::AuthzInitializeResourceManager(az::AUTHZ_RM_FLAG_NO_AUDIT, None, None, None, null(), &mut manager)
+    };
+    if ok == 0 {
+        bail!("checking permissions: {}", error_text(unsafe { GetLastError() }));
+    }
+    let mut context: az::AUTHZ_CLIENT_CONTEXT_HANDLE = null_mut();
+    let luid = LUID { LowPart: 0, HighPart: 0 };
+    let ok = unsafe { az::AuthzInitializeContextFromSid(0, account.0, manager, null(), luid, null(), &mut context) };
+    let mut result = Err(anyhow::anyhow!("checking what {sid} may do: {}", error_text(unsafe { GetLastError() })));
+    if ok != 0 {
+        let request = az::AUTHZ_ACCESS_REQUEST {
+            DesiredAccess: MAXIMUM_ALLOWED,
+            PrincipalSelfSid: null_mut(),
+            ObjectTypeList: null_mut(),
+            ObjectTypeListLength: 0,
+            OptionalArguments: null_mut(),
+        };
+        let (mut granted, mut audit, mut error) = (0u32, 0u32, 0u32);
+        let mut reply = az::AUTHZ_ACCESS_REPLY {
+            ResultListLength: 1,
+            GrantedAccessMask: &mut granted,
+            SaclEvaluationResults: &mut audit,
+            Error: &mut error,
+        };
+        let ok = unsafe { az::AuthzAccessCheck(0, context, &request, null_mut(), sd.0, null(), 0, &mut reply, null_mut()) };
+        result = if ok != 0 {
+            // "Access denied" here only means nothing at all is allowed.
+            Ok(if error == 0 { granted } else { 0 })
+        } else {
+            Err(anyhow::anyhow!("checking what {sid} may do: {}", error_text(unsafe { GetLastError() })))
+        };
+        unsafe { az::AuthzFreeContext(context) };
+    }
+    unsafe { az::AuthzFreeResourceManager(manager) };
+    result
 }
 
 /// The major version a program file says it is (9 for Miracle 9.x).

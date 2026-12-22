@@ -1438,10 +1438,9 @@ async fn create_app(
     let profile = check_profile(&input.profile, opt(&input.program), opt(&input.work_dir))?;
     let backup_dir = check_backup_dir(&input.backup_dir, profile, opt(&input.program), opt(&input.work_dir)).await?;
     let id = db::create_app(
-        &state.pool, key, name, hostname, port, opt(&input.program), opt(&input.work_dir), profile,
+        &state.pool, key, name, hostname, port, opt(&input.program), opt(&input.work_dir), profile, backup_dir.as_deref(),
     )
     .await?;
-    db::set_backup_dir(&state.pool, id, backup_dir.as_deref()).await?;
     Ok(Json(json!({ "id": id })))
 }
 
@@ -1489,10 +1488,9 @@ async fn update_app(
     }
     let backup_dir = check_backup_dir(&input.backup_dir, profile, opt(&input.program), opt(&input.work_dir)).await?;
     db::update_app(
-        &state.pool, id, name, hostname, port, opt(&input.program), opt(&input.work_dir), profile,
+        &state.pool, id, name, hostname, port, opt(&input.program), opt(&input.work_dir), profile, backup_dir.as_deref(),
     )
     .await?;
-    db::set_backup_dir(&state.pool, id, backup_dir.as_deref()).await?;
     // Users who have this app get the new program and folder. Different
     // Windows accounts are set up at once; portal users sharing one account
     // one after another, as before (the last one's program wins).
