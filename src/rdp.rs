@@ -138,12 +138,13 @@ const LAN_REFINE_BYTES: usize = 128 * 1024;
 /// Photo areas are made lossless once the screen has been still this long
 /// (sooner would resend areas that are still moving).
 const REFINE_AFTER: Duration = Duration::from_millis(150);
-/// Strip-burst coalescing for hosts that send legacy 64-pixel bitmap strips
-/// without SurfaceCommands frame markers: wait briefly after a tall/band-aligned
-/// strip for sibling strips of the same Windows frame so motion never tears,
-/// while single small updates (typing/caret) flush immediately with 0 ms delay.
-const STRIP_QUIET: Duration = Duration::from_millis(4);
-const STRIP_MAX_HOLD: Duration = Duration::from_millis(9);
+/// Bounded strip-burst coalescing for legacy hosts that send 64-pixel bitmap
+/// strips without FrameMarker: waits up to `STRIP_QUIET` for sibling strips
+/// (capped at `STRIP_MAX_HOLD` from the first strip) and flushes immediately
+/// whenever a scanline wrap (`min_top < prev_top`) signals a new frame or the
+/// bottom of the screen is reached. Small typing rects flush at once (0 ms).
+const STRIP_QUIET: Duration = Duration::from_millis(6);
+const STRIP_MAX_HOLD: Duration = Duration::from_millis(14);
 /// Local network: measured link speeds (bytes a second, including the
 /// browser's unpacking) at which photo areas go lossless straight away, and
 /// below which they go back to JPEG first. Wired gigabit is well above the
@@ -598,29 +599,6 @@ impl NetworkClient for NoNetwork {
     }
 }
 
-/// Lossless EGFX handler for the tile path: negotiates MS-RDPEGFX with H.264
-/// disabled so Windows delivers atomic DWM-composited frames (`StartFrame` ..
-/// `EndFrame`) using lossless codecs (`ClearCodec`, `Planar`, `Uncompressed`,
-/// `SolidFill`, `SurfaceToSurface`), giving 0% tearing at full frame rate while
-/// our tile encoder (`Tiles`) handles compression, `FMT_COPY`, and caching.
-struct TileGfxHandler;
-
-impl ironrdp_egfx::client::GraphicsPipelineHandler for TileGfxHandler {
-    fn capabilities(&self) -> Vec<ironrdp_egfx::pdu::CapabilitySet> {
-        use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitySet};
-        // V8 THIN_CLIENT disables H.264 AND RFX Progressive (MS-RDPEGFX 2.2.3.1),
-        // so Windows sends bit-exact lossless ClearCodec/Planar/Uncompressed +
-        // SolidFill/SurfaceToSurface inside atomic DWM StartFrame..EndFrame bounds.
-        vec![CapabilitySet::V8 {
-            flags: CapabilitiesV8Flags::THIN_CLIENT,
-        }]
-    }
-
-    fn on_capabilities_confirmed(&mut self, caps: &ironrdp_egfx::pdu::CapabilitySet) {
-        tracing::debug!("lossless EGFX active for atomic tile framing: {caps:?}");
-    }
-}
-
 fn config(target: &Target) -> Config {
     let scale = snap_scale_factor(target.scale.unwrap_or(100));
     Config {
@@ -678,9 +656,11 @@ fn config(target: &Target) -> Config {
         enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
-        // Always enable MS-RDPEGFX: passthrough H.264 when `target.egfx` is on,
-        // or lossless atomic-frame EGFX feeding `Tiles` when `target.egfx` is off.
-        support_dyn_vc_gfx_protocol: true,
+        // Enable MS-RDPEGFX only when hardware H.264 passthrough (`target.egfx`) is
+        // requested. Windows 11 sends lossy RemoteFX wavelets whenever EGFX runs
+        // without H.264 (even under V8 THIN_CLIENT), so the lossless tile path uses
+        // bit-exact legacy FastPath bitmaps with scanline-wrap frame coalescing.
+        support_dyn_vc_gfx_protocol: target.egfx,
     }
 }
 
@@ -728,8 +708,6 @@ async fn connect(
         let (gfx, shared) = crate::gfx::channel();
         dvc = dvc.with_dynamic_channel(gfx);
         gfx_shared = Some(shared);
-    } else {
-        dvc = dvc.with_dynamic_channel(ironrdp_egfx::client::GraphicsPipelineClient::new(Box::new(TileGfxHandler), None));
     }
     let mut connector = ClientConnector::new(config(target), client_addr)
         .with_static_channel(dvc)
@@ -1158,6 +1136,51 @@ fn fastpath_frame_markers(payload: &[u8]) -> (bool, bool) {
     (saw_begin, saw_end)
 }
 
+/// Peek the `(min_top, max_top)` of rectangles in a raw Fast-Path `Bitmap` PDU
+/// before `stage.process` writes them into `image`. Windows sends legacy 64px
+/// bands top-to-bottom within one frame; when `min_top < prev_top`, a new frame
+/// sweep just started and we can flush the previous frame before overwriting it.
+fn fastpath_bitmap_tops(payload: &[u8]) -> Option<(u16, u16)> {
+    let mut cursor = ironrdp_core::ReadCursor::new(payload);
+    let header = ironrdp_core::decode_cursor::<FastPathHeader>(&mut cursor).ok()?;
+    if !header.flags.is_empty() {
+        return None;
+    }
+    let mut bounds: Option<(u16, u16)> = None;
+    while !cursor.is_empty() {
+        let Ok(update) = ironrdp_core::decode_cursor::<FastPathUpdatePdu<'_>>(&mut cursor) else {
+            break;
+        };
+        if update.update_code != UpdateCode::Bitmap || update.compression_flags.is_some() {
+            continue;
+        }
+        if update.fragmentation == Fragmentation::Single {
+            if let Ok(FastPathUpdate::Bitmap(data)) =
+                FastPathUpdate::decode_with_code(update.data, UpdateCode::Bitmap)
+            {
+                for r in data.rectangles {
+                    let t = r.rectangle.top;
+                    bounds = Some(match bounds {
+                        Some((lo, hi)) => (lo.min(t), hi.max(t)),
+                        None => (t, t),
+                    });
+                }
+            }
+        } else if update.fragmentation == Fragmentation::First && update.data.len() >= 8 {
+            let utype = u16::from_le_bytes([update.data[0], update.data[1]]);
+            let n = u16::from_le_bytes([update.data[2], update.data[3]]);
+            if utype == 1 && n >= 1 {
+                let t = u16::from_le_bytes([update.data[6], update.data[7]]);
+                bounds = Some(match bounds {
+                    Some((lo, hi)) => (lo.min(t), hi.max(t)),
+                    None => (t, t),
+                });
+            }
+        }
+    }
+    bounds
+}
+
 /// True when a legacy bitmap update looks like one horizontal band of a taller
 /// Windows frame (64-pixel strips), so a brief coalesce window should collect
 /// sibling strips before flushing. Small typing/caret rects return `false` and
@@ -1263,9 +1286,6 @@ async fn session(
     } = result;
 
     let mut image = DecodedImage::new(PixelFormat::RgbA32, desktop_size.width, desktop_size.height);
-    // Atomic RGBA framebuffer populated by lossless MS-RDPEGFX (`GraphicsPipelineClient`)
-    // when active; falls back to `image` if the host sends legacy bitmaps instead.
-    let mut gfx_fb: Option<Vec<u8>> = None;
     let mut fb_w = image.width();
     let mut fb_h = image.height();
     let mut stage = ActiveStageBuilder {
@@ -1312,10 +1332,12 @@ async fn session(
     let mut in_frame = false;
     let mut frame_started_at = std::time::Instant::now();
     // Bounded strip-burst coalescing when the host sends legacy 64px strips
-    // without FrameMarker: holds flush for a few ms until sibling strips arrive.
+    // without FrameMarker: tracks scanline progression (`strip_last_top`) so a
+    // top-to-bottom wrap flushes the finished frame before the next overwrites it.
     let mut strip_deadline: Option<std::time::Instant> = None;
     let mut strip_burst_start: Option<std::time::Instant> = None;
     let mut strip_wait: Option<tokio::sync::oneshot::Receiver<()>> = None;
+    let mut strip_last_top: u16 = 0;
     // Something is waiting to be sent. The host draws one frame as a burst of
     // updates; the loop below takes everything the host has already delivered
     // first and sends the moment nothing more is queued. No timer is involved,
@@ -1372,10 +1394,7 @@ async fn session(
 
     macro_rules! send_pending {
         () => {{
-            let (fb_data, fb_stride, fb_bpp) = match gfx_fb.as_deref() {
-                Some(fb) => (fb, usize::from(fb_w) * 4, 4usize),
-                None => (image.data(), image.stride(), image.bytes_per_pixel()),
-            };
+            let (fb_data, fb_stride, fb_bpp) = (image.data(), image.stride(), image.bytes_per_pixel());
             if let Some(vid) = video.as_mut() {
                 for event in vid.step(fb_data, fb_stride, fb_bpp) {
                     match event {
@@ -1632,7 +1651,7 @@ async fn session(
             }
         }
 
-        let (from_fastpath, fp_begin, fp_end, outputs) = tokio::select! {
+        let (from_fastpath, fp_begin, fp_end, fp_tops, outputs) = tokio::select! {
             biased;
             reason = &mut kicked => {
                 return Ok(reason);
@@ -1960,7 +1979,7 @@ async fn session(
                 let out = stage
                     .process_fastpath_input(&mut image, &events)
                     .map_err(|e| anyhow!("RDP input error: {e:#}"))?;
-                (false, false, false, out)
+                (false, false, false, None, out)
             }
             pdu = framed.read_pdu() => {
                 let (action, payload) = pdu.context("connection to the host was lost")?;
@@ -1970,10 +1989,25 @@ async fn session(
                 tstat.bytes_in += payload.len();
                 let is_fp = matches!(action, Action::FastPath);
                 let (b, e) = if is_fp { fastpath_frame_markers(&payload) } else { (false, false) };
+                let fp_tops = if is_fp && !saw_frame_markers { fastpath_bitmap_tops(&payload) } else { None };
+                // Scanline wrap: Windows started a new top-to-bottom frame sweep
+                // (`min_top < strip_last_top`). Flush the completed previous frame
+                // BEFORE `stage.process` writes the new frame's top band into `image`.
+                if let Some((min_top, _)) = fp_tops {
+                    if strip_burst_start.is_some() && min_top < strip_last_top {
+                        strip_deadline = None;
+                        strip_burst_start = None;
+                        strip_wait = None;
+                        strip_last_top = 0;
+                        if flush_due && !in_frame {
+                            send_pending!();
+                        }
+                    }
+                }
                 let out = stage
                     .process(&mut image, action, &payload, received_at)
                     .map_err(|e| anyhow!("RDP protocol error: {e:#}"))?;
-                (is_fp, b, e, out)
+                (is_fp, b, e, fp_tops, out)
             }
             // Reached only when neither the host nor the browser has anything
             // waiting (the branches above are tried first).
@@ -1997,6 +2031,7 @@ async fn session(
                 }
                 strip_deadline = None;
                 strip_burst_start = None;
+                strip_last_top = 0;
                 if flush_due && !in_frame {
                     send_pending!();
                 }
@@ -2122,7 +2157,10 @@ async fn session(
                     }
                     if !in_frame {
                         flush_due = true;
-                        if !saw_frame_markers && (strip_burst_start.is_some() || is_likely_strip(&rect)) {
+                        let reached_bottom = rect.bottom.saturating_add(1) >= fb_h;
+                        if !saw_frame_markers && !reached_bottom && (strip_burst_start.is_some() || is_likely_strip(&rect)) {
+                            let max_top = fp_tops.map(|(_, hi)| hi).unwrap_or(rect.top);
+                            strip_last_top = strip_last_top.max(max_top);
                             let now = std::time::Instant::now();
                             let start = *strip_burst_start.get_or_insert(now);
                             let dl = (now + STRIP_QUIET).min(start + STRIP_MAX_HOLD);
@@ -2130,6 +2168,11 @@ async fn session(
                             if strip_wait.is_none() {
                                 strip_wait = Some(spawn_strip_timer(dl.saturating_duration_since(now)));
                             }
+                        } else if reached_bottom {
+                            strip_deadline = None;
+                            strip_burst_start = None;
+                            strip_wait = None;
+                            strip_last_top = 0;
                         }
                     }
                     if let Some(t) = input_at.take() {
@@ -2189,7 +2232,6 @@ async fn session(
                                 );
                                 send_json(io, json!({"t": "size", "w": image.width(), "h": image.height()})).await?;
                                 // New framebuffer, blank on both sides: start over lazily.
-                                gfx_fb = None;
                                 fb_w = image.width();
                                 fb_h = image.height();
                                 tiles = None;
@@ -2198,6 +2240,7 @@ async fn session(
                                 strip_deadline = None;
                                 strip_burst_start = None;
                                 strip_wait = None;
+                                strip_last_top = 0;
                                 (sent_seq, acked_seq) = (0, 0);
                                 // Numbering starts over: batches still on their way are forgotten.
                                 in_flight.clear();
@@ -2216,94 +2259,6 @@ async fn session(
         }
         if frame_end && sendable!() {
             flush_due = true;
-        }
-
-        // Lossless atomic-frame EGFX -> Tiles bridge: drain completed DWM frames
-        // committed on `EndFrame`, blit into `gfx_fb`, and mark `tiles` so every
-        // browser present is a whole Windows frame (0% tearing, 0 ms extra delay).
-        if gfx.is_none() {
-            let (egfx_reset, egfx_updates) = stage
-                .get_svc_processor_mut::<DrdynvcClient>()
-                .and_then(|dvc| dvc.get_dvc_mut::<ironrdp_egfx::client::GraphicsPipelineClient>())
-                .map(|mut ch| {
-                    let gpc = ch.processor_mut();
-                    (gpc.take_output_reset(), gpc.drain_output())
-                })
-                .unwrap_or((None, Vec::new()));
-
-            if let Some((rw, rh)) = egfx_reset {
-                if rw > 0 && rh > 0 {
-                    let changed = (rw, rh) != (fb_w, fb_h) || gfx_fb.is_some();
-                    fb_w = rw;
-                    fb_h = rh;
-                    gfx_fb = Some(vec![0u8; usize::from(rw) * usize::from(rh) * 4]);
-                    if changed {
-                        send_json(io, json!({"t": "size", "w": fb_w, "h": fb_h})).await?;
-                        tiles = None;
-                        video = None;
-                        strip_deadline = None;
-                        strip_burst_start = None;
-                        strip_wait = None;
-                        (sent_seq, acked_seq) = (0, 0);
-                        in_flight.clear();
-                    }
-                }
-            }
-
-            if !egfx_updates.is_empty() {
-                let fb = gfx_fb.get_or_insert_with(|| vec![0u8; usize::from(fb_w) * usize::from(fb_h) * 4]);
-                let stride = usize::from(fb_w) * 4;
-                let t = tiles.get_or_insert_with(|| {
-                    let mut t = Tiles::new(fb_w, fb_h, fb.len(), lan);
-                    t.set_lossless_link(link.lossless);
-                    t.set_slow_link(slow_wan);
-                    t
-                });
-                let mut any = false;
-                for upd in egfx_updates {
-                    let x0 = usize::from(upd.region.left);
-                    let y0 = usize::from(upd.region.top);
-                    let x1 = usize::from(upd.region.right).min(usize::from(fb_w));
-                    let y1 = usize::from(upd.region.bottom).min(usize::from(fb_h));
-                    let src_w = usize::from(upd.region.right.saturating_sub(upd.region.left));
-                    if x1 <= x0 || y1 <= y0 || src_w == 0 {
-                        continue;
-                    }
-                    let copy_bytes = (x1 - x0) * 4;
-                    let src_stride = src_w * 4;
-                    for row in 0..(y1 - y0) {
-                        let s0 = row * src_stride;
-                        let s1 = s0 + copy_bytes;
-                        if s1 > upd.data.len() {
-                            break;
-                        }
-                        let d0 = (y0 + row) * stride + x0 * 4;
-                        fb[d0..d0 + copy_bytes].copy_from_slice(&upd.data[s0..s1]);
-                    }
-                    let rect = ironrdp_pdu::geometry::InclusiveRectangle {
-                        left: x0 as u16,
-                        top: y0 as u16,
-                        right: (x1 - 1) as u16,
-                        bottom: (y1 - 1) as u16,
-                    };
-                    t.mark(&rect);
-                    if let Some(v) = video.as_mut() {
-                        if !v.active_rects().is_empty() {
-                            v.mark(&rect);
-                        }
-                    }
-                    tstat.updates += 1;
-                    any = true;
-                }
-                if any {
-                    last_update = std::time::Instant::now();
-                    flush_due = true;
-                    if let Some(ts) = input_at.take() {
-                        host_ms.push(ts.elapsed().as_secs_f32() * 1000.0);
-                        redraw_at = Some(std::time::Instant::now());
-                    }
-                }
-            }
         }
 
         // Flush any resize that arrived before DisplayControl capabilities were received.
