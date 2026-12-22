@@ -1559,7 +1559,7 @@ fn run_setup_script(action: &str, fix: &[String], open: char) -> anyhow::Result<
             .creation_flags(0x0800_0000);
         // A repair may restart Remote Desktop a few times on a slow computer.
         let repairs = matches!(action, "fix" | "auto");
-        let minutes = if repairs { 15 } else if action == "recover" { 5 } else { 3 };
+        let minutes = if repairs { 15 } else if action == "recover" { 8 } else { 3 };
         let out = output_within(command, std::time::Duration::from_secs(minutes * 60));
         let _ = std::fs::remove_file(&path);
         let out = out.context("starting PowerShell")?;

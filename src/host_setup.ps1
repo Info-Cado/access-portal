@@ -351,15 +351,19 @@ function Fetch-Settings($urls, $version, $base, $auto) {
 # ---------------------------------------------------------------- undoing a repair
 # Everything a repair changes is saved in $undoDir first. It is there only while
 # a repair runs, so finding it later means that one was cut off half way.
-function Hash($file) { if (Test-Path $file) { (Get-FileHash $file -Algorithm SHA256).Hash } else { '' } }
+function Hash($file) { if (Test-Path $file) { (Get-FileHash $file -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash } else { '' } }
 
 # Never leaves a half-written file: a new one is written in full, then swapped in.
 # A file that something still holds open (a service that shares its process with
 # others keeps it after a stop) is written in place; $undoDir has the old one.
+function Remove-New { Remove-Item "$wrapDir\rdpwrap.dll.new", "$wrapDir\rdpwrap.ini.new" -Force -ErrorAction SilentlyContinue }
+function Check-Space($problem) {
+  if ($problem.Exception.GetBaseException().HResult -in 0x80070070, 0x80070027) { throw 'There is not enough free space on drive C: for this repair.' }
+}
 function Write-Whole($file, [byte[]]$bytes) {
   $new = "$file.new"
   $write = { param($to) $stream = New-Object IO.FileStream $to, 'Create', 'Write', 'Read'; try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } finally { $stream.Close() } }
-  & $write $new
+  try { & $write $new } catch { Remove-Item $new -Force -ErrorAction SilentlyContinue; throw }
   if (-not (Test-Path $file)) { [IO.File]::Move($new, $file); return }
   try { [IO.File]::Replace($new, $file, [NullString]::Value) } catch { try { & $write $file } finally { Remove-Item $new -Force } }
 }
@@ -405,10 +409,12 @@ function Save-State($installer) {
   $script:helpers = $state.helpers
   # Only the installer touches more than the settings file.
   foreach ($name in $(if ($installer) { 'rdpwrap.dll', 'rdpwrap.ini' } else { 'rdpwrap.ini' })) {
-    $state.files[$name] = Hash "$wrapDir\$name"
-    if ($state.files[$name]) {
-      Write-Whole "$undoDir\$name" ([IO.File]::ReadAllBytes("$wrapDir\$name"))
-      if ((Hash "$undoDir\$name") -ne $state.files[$name]) { throw "Could not make a copy of $name, so nothing was changed." }
+    $state.files[$name] = ''
+    if (Test-Path "$wrapDir\$name") {
+      try { Write-Whole "$undoDir\$name" ([IO.File]::ReadAllBytes("$wrapDir\$name")) } catch { Check-Space $_ }
+      # A file that cannot be read has no hash. It must not be saved as missing.
+      $state.files[$name] = Hash "$wrapDir\$name"
+      if (-not $state.files[$name] -or (Hash "$undoDir\$name") -ne $state.files[$name]) { throw "Could not make a copy of RDP Wrapper's files, so nothing was changed. Restart the computer and try again." }
     }
   }
   if ($installer) {
@@ -419,35 +425,53 @@ function Save-State($installer) {
       ForEach-Object { [ordered]@{ path = $_[0]; name = $_[1]; value = PolicyValue $_[0] $_[1] } })
     $state.firewall = FirewallRules
   }
-  Write-Whole "$undoDir\state.json" (Utf8 (ConvertTo-Json -InputObject $state -Depth 5))
+  try { Write-Whole "$undoDir\state.json" (Utf8 (ConvertTo-Json -InputObject $state -Depth 5)) } catch { Check-Space $_; throw }
 }
 
 # Puts everything back as Save-State found it, and checks that it is. Returns
-# what could not be put back ('' when all of it was).
-function Read-State { $s = ConvertFrom-Json ([IO.File]::ReadAllText("$undoDir\state.json")); $script:helpers = @($s.helpers); $s }
-function Undo-State {
+# what could not be put back ('' when all of it was). After a $click it does not
+# insist on a firewall that is off.
+function Read-State {
+  $s = ConvertFrom-Json ([IO.File]::ReadAllText("$undoDir\state.json"))
+  if (-not $s.files) { throw 'empty' }
+  $script:helpers = @($s.helpers); $s
+}
+$unreadable = 'the saved copy cannot be read'
+$dllGone = "RDP Wrapper's program file"
+function Undo-State($click) {
   $wrong = @()
-  try { $s = Read-State } catch { return 'the saved copy cannot be read' }
+  try { $s = Read-State } catch { return $unreadable }
   try { Stop-RemoteDesktop } catch { $wrong += 'the service does not stop' }
   foreach ($f in $s.files.PSObject.Properties) {
     $file = "$wrapDir\$($f.Name)"
     try {
       if (-not $f.Value) { if (Test-Path $file) { Remove-Item $file -Force -ErrorAction Stop } }
-      elseif ((Hash $file) -ne $f.Value) { Write-Whole $file ([IO.File]::ReadAllBytes("$undoDir\$($f.Name)")) }
+      elseif ((Hash $file) -ne $f.Value) {
+        Write-Whole $file ([IO.File]::ReadAllBytes("$undoDir\$($f.Name)"))
+        if ($f.Name -eq 'rdpwrap.dll') { Start-Sleep -Seconds 2 } # an antivirus removes it a moment later
+      }
     } catch {}
-    if ((Hash $file) -ne $f.Value) { $wrong += $f.Name }
+    if ((Hash $file) -ne $f.Value) { $wrong += if ($f.Name -eq 'rdpwrap.dll' -and $f.Value) { $dllGone } else { "RDP Wrapper's settings" } }
   }
+  Remove-New
   # Only after an installer: somebody may have uninstalled RDP Wrapper since.
-  if ($s.service_dll) {
-    if ((ServiceDll) -ne $s.service_dll) { Set-ItemProperty $termService ServiceDll $s.service_dll -Type ExpandString -ErrorAction SilentlyContinue }
-    if ((ServiceDll) -ne $s.service_dll) { $wrong += 'the registration' }
+  $dll = $s.service_dll
+  if ($dll) {
+    # Without RDP Wrapper's file the service could not even load: Windows' own then,
+    # until a click finishes this.
+    if ($wrong -contains $dllGone) { $dll = $windowsDll; New-Item -ItemType File "$undoDir\dll-gone" -Force -ErrorAction SilentlyContinue | Out-Null }
+    if ((ServiceDll) -ne $dll) { Set-ItemProperty $termService ServiceDll $dll -Type ExpandString -ErrorAction SilentlyContinue }
+    if ((ServiceDll) -ne $dll) { $wrong += 'a Remote Desktop setting' }
   }
   foreach ($v in $s.values) {
     if ($null -eq $v.value) { Remove-ItemProperty $v.path $v.name -ErrorAction SilentlyContinue }
     elseif ((PolicyValue $v.path $v.name) -ne $v.value) { Set-ItemProperty $v.path $v.name $v.value -Type DWord -ErrorAction SilentlyContinue }
-    if ((PolicyValue $v.path $v.name) -ne $v.value) { $wrong += $v.name }
+    if ((PolicyValue $v.path $v.name) -ne $v.value) { $wrong += 'a Remote Desktop setting' }
   }
-  if ($s.firewall) { Restore-Firewall $s.firewall; if ((FirewallRules) -cne $s.firewall) { $wrong += 'the firewall rule' } }
+  if ($s.firewall -and -not ($click -and $null -eq (FirewallRules))) {
+    Restore-Firewall $s.firewall
+    if ((FirewallRules) -cne $s.firewall) { $wrong += 'the firewall rule' }
+  }
   if ($s.running -and (WhyOff) -ne 'service') {
     try { Start-RemoteDesktop } catch { $wrong += 'the service does not start' }
   }
@@ -457,23 +481,39 @@ function Undo-State {
     Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue
     if ($s.running -and $s.worked -and -not (WhyOff) -and -not (Wait-Works 60)) { $wrong += 'Remote Desktop does not answer' }
   }
-  $wrong -join ', '
+  @($wrong | Select-Object -Unique) -join ', '
 }
 function CutOff { Test-Path "$undoDir\state.json" }
 function PutBackText($wrong) {
-  if ($wrong) { "Not everything could be put back ($wrong). Restart the computer; Access Portal then tries again." } else { 'Everything was put back as it was.' }
+  if (-not $wrong) { return 'Everything was put back as it was.' }
+  $next = if ($wrong -eq $unreadable) { 'Click Fix in Settings > This computer.' }
+    elseif ($wrong.Contains($dllGone)) { "Windows' own Remote Desktop is used until then, which lets in one person at a time. Allow RDP Wrapper in the antivirus and click Repair in Settings > This computer." }
+    else { 'Restart the computer; Access Portal then tries again.' }
+  "Not everything could be put back ($wrong). $next"
 }
 
 # After a repair that was cut off (a power cut, say): tidy up if it had in fact
-# finished, else undo it.
-function Recover-Repair {
-  if (-not (CutOff)) { return }
+# finished, else undo it. What cannot be undone stops a repair, but does not block
+# a $click for ever.
+function Recover-Repair($click) {
+  # Without a note nothing was changed yet; at most copies are left.
+  if (-not (CutOff)) { Remove-New; Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue; return }
   if ((PolicyValue $termService 'ServiceDll') -like '*rdpwrap.dll' -and (Test-Path "$wrapDir\rdpwrap.dll") -and (ServiceStatus) -ne 'Stopped' -and (Wait-Works 10)) {
     try { $null = Read-State } catch {}
     Start-Helpers
     Close-Repair; return
   }
-  $wrong = Undo-State
+  $wrong = Undo-State $click
+  # The installer, which comes next, brings that file itself.
+  if ($click -and $wrong -eq $dllGone) { return }
+  if ($click -and $wrong -eq $unreadable) {
+    Remove-Item "$wrapDir\undo-unreadable" -Recurse -Force -ErrorAction SilentlyContinue
+    Move-Item $undoDir "$wrapDir\undo-unreadable" -Force -ErrorAction Stop
+    # As it was left, except that the service can run.
+    if ((ServiceDll) -like '*rdpwrap.dll' -and -not (Test-Path "$wrapDir\rdpwrap.dll")) { Set-ItemProperty $termService ServiceDll $windowsDll -Type ExpandString }
+    if ((ServiceStatus) -eq 'Stopped' -and (WhyOff) -ne 'service') { try { Start-RemoteDesktop } catch {} }
+    return
+  }
   if ($wrong -and (CutOff)) { throw "An earlier repair was cut off. $(PutBackText $wrong)" }
 }
 
@@ -486,6 +526,7 @@ function Close-Repair {
     try { Move-Item "$undoDir\rdpwrap.ini" ("$wrapDir\rdpwrap.ini.bak-" + (Get-Date -Format 'yyyyMMdd-HHmmss')) -Force -ErrorAction Stop } catch {}
   }
   Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue
+  Remove-New
   Get-ChildItem $wrapDir -File | Where-Object { $_.Name -match '^rdpwrap\.ini\.bak-\d{8}-\d{6}$' } | Sort-Object Name -Descending | Select-Object -Skip 3 |
     Remove-Item -Force -ErrorAction SilentlyContinue
 }
@@ -544,18 +585,19 @@ function Install-Wrapper($force, $auto) {
       New-Item -ItemType Directory $tmp -Force | Out-Null
       try { Invoke-WebRequest $wrapZip -OutFile "$tmp\rdpwrap.zip" -UseBasicParsing -TimeoutSec 120 }
       catch {
+        Check-Space $_
         if ("$_" -match 'virus|unwanted software|malware') { throw "The RDP Wrapper download was blocked. $hint" }
         throw "Could not download RDP Wrapper from GitHub: $_"
       }
       if (-not (Test-Path "$tmp\rdpwrap.zip")) { throw "The RDP Wrapper download disappeared. $hint" }
       if ((Get-FileHash "$tmp\rdpwrap.zip" -Algorithm SHA256).Hash -ne $wrapZipSha256) { throw 'The RDP Wrapper download did not match the expected file.' }
-      Expand-Archive "$tmp\rdpwrap.zip" "$tmp\x" -Force
+      try { Expand-Archive "$tmp\rdpwrap.zip" "$tmp\x" -Force -ErrorAction Stop } catch { Check-Space $_ }
       $setup = "$tmp\x\RDPWInst.exe"
       if (-not (Test-Path $setup)) { throw "RDP Wrapper's installer disappeared after unpacking. $hint" }
     }
     # Somebody may have repaired it, or signed in, during the download.
     if ($auto -and ((Listening) -or (RemoteSessions) -ne 0)) { return $false }
-    Save-State $installer
+    try { Save-State $installer } catch { Remove-Item $undoDir -Recurse -Force -ErrorAction SilentlyContinue; throw }
     try {
       if ($installer) {
         # Its installer does nothing while Remote Desktop is still registered to
@@ -589,8 +631,8 @@ function Install-Wrapper($force, $auto) {
       }
       if (-not $works) { throw "Remote Desktop does not answer with the settings for this Windows build ($version). $(if ($auto) { $clickFix } else { 'Try again in a few days.' })" }
     } catch {
-      $what = "$_"
-      throw "$what $(PutBackText (Undo-State))"
+      $what = try { Check-Space $_; "$_" } catch { "$_" }
+      throw "$what $(PutBackText (Undo-State (-not $auto)))"
     }
     Close-Repair
     $true
@@ -620,7 +662,11 @@ function Auto-Repair {
   if ($age -lt $settle -and -not (CutOff)) { Start-Sleep -Seconds ($settle - $age) }
   if (-not (Enter-Repair)) { return Say 'waiting' 'A repair is already running.' }
   try {
+    # First, because Windows may list no sessions while the service still starts.
+    $null = Wait-Until 60 { (ServiceStatus) -ne 'StartPending' }
     if ((Listening) -and -not (CutOff)) { return Say 'nothing' 'Remote Desktop listens.' }
+    # Windows' own Remote Desktop works meanwhile, so it is not stopped to try again.
+    if ((Listening) -and (Test-Path "$undoDir\dll-gone")) { return Say 'failed' "An earlier repair was cut off. $(PutBackText $dllGone)" }
     # Nobody is connected to a stopped service, whatever Windows says about it.
     if ((ServiceStatus) -ne 'Stopped' -and (RemoteSessions) -ne 0) { return Say 'waiting' 'Somebody is connected over Remote Desktop.' }
     $cut = CutOff
@@ -633,11 +679,10 @@ function Auto-Repair {
     if (-not (Test-Path "$wrapDir\rdpwrap.dll")) { return Say 'nothing' "RDP Wrapper's files are gone." }
     $off = WhyOff
     if ($off) { return Say 'nothing' $offText[$off] }
-    $null = Wait-Until 60 { (ServiceStatus) -ne 'StartPending' }
     if ((ServiceStatus) -ne 'Running') { return Say 'nothing' 'The Remote Desktop service is stopped.' }
     if (Install-Wrapper $false $true) { Say 'repaired' 'Remote Desktop accepted no connections. Access Portal repaired its settings, and it answers again.' }
     else { Say 'nothing' 'Remote Desktop listens, or somebody is connected.' }
-  } catch { Say 'failed' "Remote Desktop accepts no connections, and Access Portal could not repair it. $_" }
+  } catch { Say 'failed' "$(if (Listening) { 'Access Portal could not finish a repair of Remote Desktop.' } else { 'Remote Desktop accepts no connections, and Access Portal could not repair it.' }) $_" }
   finally { Exit-Repair }
 }
 
@@ -659,8 +704,8 @@ function Fix-Now($id) {
       # With RDP Wrapper, its own fix restarts the service.
       if (-not (Wait-Works 10) -and (PolicyValue $termService 'ServiceDll') -notlike '*rdpwrap.dll') { Restart-RemoteDesktop | Out-Null }
     }
-    'wrapper' { Recover-Repair; Install-Wrapper $false $false | Out-Null }
-    'wrapper-repair' { Recover-Repair; Install-Wrapper $true $false | Out-Null }
+    'wrapper' { Recover-Repair $true; Install-Wrapper $false $false | Out-Null }
+    'wrapper-repair' { Recover-Repair $true; Install-Wrapper $true $false | Out-Null }
     'group' {
       if (-not (GroupSid)) { New-LocalGroup -Name $portalGroup -Description 'Access Portal Remote Desktop users' -ErrorAction Stop | Out-Null }
       $sid = GroupSid

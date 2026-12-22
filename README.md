@@ -245,7 +245,9 @@ restarts Remote Desktop. It never uses the public sources, never downloads or
 installs RDP Wrapper, never touches the antivirus or the firewall, and does
 nothing when Remote Desktop is turned off (here, by a group policy, or by
 disabling or stopping its service). If a repair was cut off half way, a power cut
-say, it is undone first: that puts back everything that repair had changed. What
+say, it is undone first: that puts back everything that repair had changed. If an
+antivirus keeps removing RDP Wrapper's file, Windows' own Remote Desktop (one
+person at a time) is used until **Repair** works. What
 it did, or why it could not, is under Activity. Until then the banner and the
 list say what is wrong, and **Fix** does it at once, with the public sources too
 (when the portal's own have nothing for the build, Activity says so).

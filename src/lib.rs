@@ -242,7 +242,7 @@ async fn repair_remote_desktop(pool: sqlx::SqlitePool) {
         }
         let done = match tokio::task::spawn_blocking(host::auto_repair_blocking).await {
             Ok(Ok(done)) => done,
-            Ok(Err(e)) => host::AutoRepair { result: "failed".into(), detail: format!("Could not repair Remote Desktop. {e:#}") },
+            Ok(Err(e)) => host::AutoRepair { result: "failed".into(), detail: format!("The repair of Remote Desktop did not finish. {e:#}") },
             Err(e) => {
                 tracing::warn!("the repair of Remote Desktop: {e}");
                 continue;

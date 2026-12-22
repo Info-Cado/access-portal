@@ -6,7 +6,8 @@ param([string]$Group = 'all')
 $env:AP_ACTION = 'load'
 # Loads host_setup.ps1 too.
 . "$PSScriptRoot\..\scripts\rdp-settings.ps1"
-$ErrorActionPreference = 'Stop'
+# As in the portal: an error of a command does not stop the script by itself.
+$ErrorActionPreference = 'Continue'
 
 $id = [guid]::NewGuid().ToString('N')
 $dir = Join-Path $env:TEMP "ap-setup-test-$id"
@@ -125,6 +126,11 @@ function Settings-Tests {
   New-Item -ItemType Directory $wrapDir -Force | Out-Null
   $f = "$wrapDir\x"; Write-Whole $f (Utf8 'one'); Write-Whole $f (Utf8 'two')
   Expect 'write: whole' "$([IO.File]::ReadAllText($f)) $(@(Get-ChildItem $wrapDir).Count)" 'two 1'
+  $gone = try { Write-Whole "$dir\no such folder\x" (Utf8 'one'); 'no error' } catch { 'error' }
+  Expect 'write: a failure is an error' $gone 'error'
+  $full = New-Object IO.IOException 'There is not enough space on the disk.', 0x80070070
+  Expect 'disk full: plain words' $(try { try { throw $full } catch { Check-Space $_ } } catch { "$_" }) 'There is not enough free space on drive C: for this repair.'
+  Expect 'disk full: other errors pass' $(try { try { throw 'x' } catch { Check-Space $_; 'passed' } } catch { "$_" }) 'passed'
   1..5 | ForEach-Object { [IO.File]::WriteAllText("$wrapDir\rdpwrap.ini.bak-2020010$_-000000", '') }
   [IO.File]::WriteAllText("$wrapDir\rdpwrap.ini.bak-mine", '')
   New-Item -ItemType Directory $undoDir | Out-Null; [IO.File]::WriteAllText("$undoDir\rdpwrap.ini", 'old')
@@ -208,7 +214,7 @@ function Stand-Ins {
   function script:Test-Admin { $script:admin }
   function script:Listening { $script:up }
   function script:Works { $script:up }
-  function script:RemoteSessions { $script:people }
+  function script:RemoteSessions { if ($script:status -eq 'StartPending') { -1 } else { $script:people } }
   function script:ServiceAge { $script:age }
   function script:Seconds { $script:now }
   function script:Start-Sleep($Seconds, $Milliseconds) {
@@ -218,7 +224,7 @@ function Stand-Ins {
   }
   # Remote Desktop, and the helper service that stops with it (as UmRdpService does).
   function script:Get-Service($Name) {
-    if ($Name -eq 'mpssvc') { return [pscustomobject]@{ Status = 'Running' } }
+    if ($Name -eq 'mpssvc') { return [pscustomobject]@{ Status = $script:firewall } }
     if ($Name -eq 'Helper') { return ([pscustomobject]@{} | Add-Member ScriptMethod Start { if ($script:status -ne 'Running' -or $script:helper -eq 'Running') { throw 'no' }; $script:helper = 'Running' } -PassThru) }
     $s = [pscustomobject]@{ Status = $script:status; DependentServices = @([pscustomobject]@{ Name = 'Helper'; Status = $script:helper }, [pscustomobject]@{ Name = 'Unused'; Status = 'Stopped' }) }
     $s | Add-Member ScriptMethod Start {
@@ -280,7 +286,7 @@ function Computer($ini, $pages) {
   Reset-Keys
   $script:rules = @(Rule 'mine'); $script:web = $pages; $script:ownSources = @('own'); $script:publicSources = @('a', 'b')
   $script:status = 'Running'; $script:pro = $false; $script:admin = $true; $script:people = 0; $script:age = 9999
-  $script:helper = 'Running'; $script:helpers = @(); $script:slowStart = 0; $script:now = 0
+  $script:firewall = 'Running'; $script:helper = 'Running'; $script:helpers = @(); $script:slowStart = 0; $script:now = 0
   $script:offline = $false; $script:installFails = $false; $script:cannotStart = $false; $script:onStart = $null; $script:onDownload = $null; $script:onSleep = $null
   Load; $script:did = @(); $script:starts = 0; $script:slept = 0
 }
@@ -352,6 +358,20 @@ function Repair-Tests {
   Expect 'no backup possible: still repaired' "$(Click) $script:up $(Test-Path $undoDir)" 'done True False'
   Remove-Item function:Move-Item
 
+  # --- the disk is full before anything was changed
+  Computer $older @{ a = $good }; $was = State; $swap = ${function:Write-Whole}
+  function script:Write-Whole { throw (New-Object IO.IOException 'full', 0x80070070) }
+  Expect 'disk full: said' (Click) 'There is not enough free space on drive C: for this repair.'
+  Expect 'disk full: untouched' "$(State) $script:starts" "$was 0"
+  ${function:script:Write-Whole} = $swap
+
+  # --- a file that cannot be read is not saved as missing (undoing would delete it)
+  Computer $older @{ a = $good }; $script:installFails = $true; $was = State
+  $held = [IO.File]::Open("$wrapDir\rdpwrap.dll", 'Open', 'Read', 'None')
+  Like 'locked file: said' (Click 'wrapper-repair') "Could not make a copy of RDP Wrapper's files, so nothing was changed.*"
+  $held.Close()
+  Expect 'locked file: untouched' "$(State) $($script:did -like 'installer*')" "$was "
+
   # --- a slow computer: the service is "starting" for 40 s after each start
   Computer $older @{ a = $good }; $script:slowStart = 40
   Expect 'slow computer: repaired' "$(Click) $script:up $script:helper" 'done True Running'
@@ -403,6 +423,57 @@ function Repair-Tests {
   Expect 'reinstall fails: the installer did run' ($script:did -contains 'installer -u') 'True'
   $script:installFails = $false
   Expect 'reinstall works' "$(Click 'wrapper-repair') $script:up $(PolicyValue $ts 'fDenyTSConnections')" 'done True 0'
+
+  # --- an antivirus removes the DLL again while a failed reinstall is undone
+  function Lose-Dll($pro) {
+    Computer (Merge-Settings $older (Take-Sections (CrLf $good) $version @($patchCodes.Keys)) $version) @{}
+    $script:pro = $pro; $script:installFails = $true
+    $script:onSleep = { if (CutOff) { Remove-Item "$wrapDir\rdpwrap.dll" -ErrorAction SilentlyContinue } }
+    $script:lost = Click 'wrapper-repair'
+  }
+  Lose-Dll $true
+  Like 'DLL lost: said' $lost "*Not everything could be put back (RDP Wrapper's program file). Windows' own Remote Desktop is used until then*click Repair*"
+  Expect "DLL lost: Windows' own is used, and it works" "$(ServiceDll) up=$script:up $script:helper note=$(CutOff)" "$windowsDll up=True Running note=True"
+  $was = State; $script:starts = 0
+  foreach ($n in 1, 2) { Like "DLL lost: automatic check $n says it" (Auto-Repair).detail "An earlier repair was cut off. *click Repair*" }
+  Expect 'DLL lost: and leaves the working one alone' "$(State) $script:starts" "$was 0"
+  Like 'DLL lost, still blocked: the next click fails too' (Click) '*Everything was put back as it was.'
+  Expect "DLL lost, still blocked: no worse" "$(ServiceDll) up=$script:up $script:helper note=$(CutOff)" "$windowsDll up=True Running note=False"
+  Lose-Dll $true; $script:onSleep = $null; $script:installFails = $false
+  Expect 'DLL lost, then allowed: the next click finishes' "$(Click 'wrapper-repair') up=$script:up $(PolicyValue $ts 'fDenyTSConnections') note=$(CutOff) $(ServiceDll)" "done up=True 0 note=False $wrapDir\rdpwrap.dll"
+  Lose-Dll $true; Remove-Item "$undoDir\rdpwrap.dll"; $script:onSleep = $null; $script:installFails = $false
+  Expect 'DLL lost, its copy too: a click still works' "$(Click) up=$script:up note=$(CutOff)" 'done up=True note=False'
+  # Windows Home listens to nobody without RDP Wrapper, so there the automatic check does try.
+  Lose-Dll $false
+  Like 'DLL lost, Home: automatic check' (Auto-Repair).detail '*could not repair it. An earlier repair was cut off.*click Repair*'
+  Expect 'DLL lost, Home: never a missing file' "$(ServiceDll) $(CutOff)" "$windowsDll True"
+  $script:onSleep = $null
+  Expect 'DLL lost, Home, then allowed: put back' "$((Auto-Repair).result) up=$script:up $(ServiceDll) note=$(CutOff)" "repaired up=True $wrapDir\rdpwrap.dll note=False"
+
+  # --- a note that cannot be read: a click goes on, the automatic check does not
+  foreach ($text in '{"worked":tr', "`0`0`0", '', '{}') {
+    Computer $older @{ a = $good }; Save-State $false; Stop-RemoteDesktop; $script:helpers = @(); [IO.File]::WriteAllText("$undoDir\state.json", $text); $was = State
+    Like "unreadable note '$text': automatic check" (Auto-Repair).detail '*(the saved copy cannot be read). Click Fix in Settings > This computer.'
+    Expect "unreadable note '$text': left alone" (State) $was
+    Expect "unreadable note '$text': a click repairs" "$(Click) up=$script:up note=$(CutOff) aside=$(Test-Path "$wrapDir\undo-unreadable\state.json")" 'done up=True note=False aside=True'
+  }
+
+  # --- Windows Firewall was stopped after the note was written
+  Computer $older @{ a = $good }; Save-State $true; Start-Process x '-u' | Out-Null; $script:firewall = 'Stopped'
+  Like 'firewall off: automatic check keeps the note' (Auto-Repair).detail '*(the firewall rule)*'
+  Expect 'firewall off: a click repairs' "$(CutOff) $(Click) up=$script:up note=$(CutOff)" 'True done up=True note=False'
+
+  # --- plain words, and nothing left behind
+  Computer $older @{ a = $good }; Save-State $true; Start-Process x '-i' | Out-Null
+  function script:Remove-ItemProperty { }
+  $said = Click; Remove-Item function:Remove-ItemProperty
+  Like 'setting not put back: plain words' $said '*(a Remote Desktop setting)*'
+  Computer $older @{ a = $good }; foreach ($n in 'dll', 'ini') { [IO.File]::WriteAllText("$wrapDir\rdpwrap.$n.new", 'half') }
+  Expect 'leftovers: gone after a repair' "$(Click) $(Test-Path "$wrapDir\*.new")" 'done False'
+  Computer $older @{ own = $good }; Save-State $false; [IO.File]::WriteAllText("$wrapDir\rdpwrap.ini.new", 'half'); $script:web = @{}
+  $null = Auto-Repair; Expect 'leftovers: gone after an undo' "$(CutOff) $(Test-Path "$wrapDir\*.new")" 'False False'
+  Computer $older @{}
+
   # A first install that cannot work leaves Remote Desktop off and the port closed, as it was.
   Computer $older @{ a = $bad }; Let-Go; Remove-Item "$wrapDir\*"; $script:pro = $true; $script:rules = @()
   Set-ItemProperty $termService ServiceDll '%SystemRoot%\System32\termsrv.dll' -Type ExpandString; Set-ItemProperty $ts fDenyTSConnections 1 -Type DWord; $script:up = $false; $was = State

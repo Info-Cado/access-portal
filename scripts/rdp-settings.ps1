@@ -19,7 +19,6 @@ param(
 $only = $env:AP_ACTION -eq "load" # just the functions, for the tests
 $env:AP_ACTION = "load"
 try { . (Join-Path $PSScriptRoot "..\src\host_setup.ps1") } finally { $env:AP_ACTION = if ($only) { "load" } else { $null } }
-$ErrorActionPreference = "Stop"
 
 # $live with the builds of $from that it lacks after it. What is in $live already
 # is never changed.
@@ -48,6 +47,7 @@ function Test-Settings($text, $builds) {
 }
 
 if ($only) { return }
+$ErrorActionPreference = "Stop"
 if (-not $From) { throw "Give -From with a settings file that was seen to work." }
 
 $utf8 = New-Object Text.UTF8Encoding $false
