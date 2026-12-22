@@ -540,6 +540,14 @@ impl Key {
         }
     }
 
+    /// A REG_BINARY value.
+    pub fn get_binary(&self, name: &str) -> Option<Vec<u8>> {
+        match self.query(name)? {
+            (reg::REG_BINARY, data) => Some(data),
+            _ => None,
+        }
+    }
+
     /// A REG_SZ or REG_EXPAND_SZ value, as stored (not expanded).
     pub fn get_string(&self, name: &str) -> Option<String> {
         match self.query(name)? {
