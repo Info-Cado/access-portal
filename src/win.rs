@@ -520,6 +520,23 @@ impl Key {
         }
     }
 
+    /// The names of the key's values.
+    pub fn value_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for index in 0.. {
+            let mut name = [0u16; 512];
+            let mut len = name.len() as u32;
+            let rc = unsafe {
+                reg::RegEnumValueW(self.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+            };
+            if rc != 0 {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        names
+    }
+
     /// A REG_BINARY value.
     pub fn get_binary(&self, name: &str) -> Option<Vec<u8>> {
         match self.query(name)? {

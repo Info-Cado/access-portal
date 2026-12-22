@@ -6,6 +6,8 @@
 //! drawn page. Windows passes those bytes through untouched, so they are laid
 //! out here: a fixed-width font on A4, 80 or 132 columns, shrunk to fit.
 
+/// The most memory a conversion holds, as a multiple of the job.
+pub const TEXT_MEMORY: usize = 8;
 /// A4 in points, and the margin kept clear.
 const PAGE_W: f32 = 595.28;
 const PAGE_H: f32 = 841.89;
@@ -21,14 +23,26 @@ const SHRINK_UP_TO: f32 = FIT_H * 1.15;
 const LINE: f32 = 1.0 / 6.0;
 /// More pages than this is not a document.
 const MAX_PAGES: usize = 3000;
+/// 3000 pages of 132 columns are about this much text; more is not text.
+pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// Characters kept for one page, overprinting included.
+const MAX_MARKS: usize = 60_000;
+/// The widest carriage, in inches: a line that goes on wraps.
+const CARRIAGE: f32 = 14.0;
+/// Lines of this many inches fit one A4 page at full size.
+const PER_PAGE: f32 = (FIT_H / LINE) as u32 as f32 * LINE;
 
 #[derive(Debug, PartialEq)]
 pub enum Converted {
     Pdf(Vec<u8>),
     /// Only printer set-up codes: nothing to print.
     Empty,
-    /// Not text: binary data, or graphics only.
+    /// Not text: binary data, another printer language, or graphics only.
     Unreadable,
+    /// Text in letters the built-in fonts can't draw (Gujarati, Hindi…).
+    Script,
+    /// More text than a document holds.
+    TooLarge,
 }
 
 /// One character, or one box-drawing piece, placed in inches from the top left.
@@ -74,22 +88,130 @@ impl Style {
     }
 }
 
+#[derive(Default)]
 struct Sheet {
-    pages: Vec<Vec<Mark>>,
     marks: Vec<Mark>,
     x: f32,
     y: f32,
+    pdf: Pdf,
+    /// The form has proved longer than a page: cut it every `PER_PAGE`.
+    long: bool,
+    /// The page length the job set (ESC C), in inches.
+    length: Option<f32>,
+    /// The last page ended because it was full, not on a form feed.
+    full: bool,
 }
 
 impl Sheet {
     fn page_break(&mut self) {
-        self.pages.push(std::mem::take(&mut self.marks));
-        (self.x, self.y) = (0.0, 0.0);
+        // A form feed right after a full page is the same page break.
+        if !(self.full && self.marks.is_empty() && self.y == 0.0) {
+            let marks = std::mem::take(&mut self.marks);
+            self.pdf.add(&marks);
+        }
+        (self.x, self.y, self.long, self.full) = (0.0, 0.0, false, false);
+    }
+
+    /// After the paper has moved: end pages that are full.
+    fn advanced(&mut self) {
+        if let Some(length) = self.length {
+            if self.y >= length - 0.001 {
+                self.page_break();
+                self.full = true;
+            }
+            return;
+        }
+        while self.y + LINE > (if self.long { PER_PAGE } else { SHRINK_UP_TO }) + 0.001 && self.pdf.pages <= MAX_PAGES {
+            let (page, mut rest): (Vec<Mark>, Vec<Mark>) =
+                std::mem::take(&mut self.marks).into_iter().partition(|m| m.y + 0.001 < PER_PAGE);
+            for mark in &mut rest {
+                mark.y -= PER_PAGE;
+            }
+            self.pdf.add(&page);
+            self.marks = rest;
+            self.y -= PER_PAGE;
+            self.long = true;
+        }
     }
 }
 
+/// Code page 437, 0x80..=0xFF.
+const CP437: &str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■\u{a0}";
+
+/// Text that came as UTF-8 or UTF-16, turned into the printer's character set.
+/// `Ok(None)`: it did not; it is the DOS character set already.
+fn decode(data: &[u8]) -> Result<Option<Vec<u8>>, Converted> {
+    let utf16 = |big: bool, data: &[u8]| {
+        let units = data.chunks_exact(2).map(|c| {
+            let pair = [c[0], c[1]];
+            if big { u16::from_be_bytes(pair) } else { u16::from_le_bytes(pair) }
+        });
+        char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect::<String>()
+    };
+    // Without a mark, UTF-16 shows itself by every other byte being zero.
+    let start = &data[..data.len().min(4096)];
+    let zeros = start.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let text: std::borrow::Cow<str> = if let Some(rest) = data.strip_prefix(b"\xff\xfe") {
+        utf16(false, rest).into()
+    } else if let Some(rest) = data.strip_prefix(b"\xfe\xff") {
+        utf16(true, rest).into()
+    } else if start.len() >= 8 && zeros * 10 > start.len() / 2 * 6 {
+        utf16(false, data).into()
+    } else if let Some(rest) = data.strip_prefix(b"\xef\xbb\xbf") {
+        String::from_utf8_lossy(rest)
+    } else {
+        match std::str::from_utf8(data) {
+            Ok(text) if !text.is_ascii() => text.into(),
+            _ => return Ok(None),
+        }
+    };
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            c if c.is_ascii() => out.push(c as u8),
+            '₹' => out.extend_from_slice(b"Rs."),
+            '€' => out.extend_from_slice(b"EUR"),
+            '‘' | '’' => out.push(b'\''),
+            '“' | '”' => out.push(b'"'),
+            '–' | '—' => out.push(b'-'),
+            '…' => out.extend_from_slice(b"..."),
+            '•' => out.push(b'*'),
+            // Joiners and marks with nothing to draw.
+            '\u{200b}'..='\u{200f}' | '\u{feff}' => {}
+            c => match CP437.chars().position(|d| d == c) {
+                Some(i) => out.push(0x80 + i as u8),
+                None => return Err(Converted::Script),
+            },
+        }
+    }
+    Ok(Some(out))
+}
+
 pub fn to_pdf(data: &[u8]) -> Converted {
-    let mut sheet = Sheet { pages: Vec::new(), marks: Vec::new(), x: 0.0, y: 0.0 };
+    if data.len() > MAX_TEXT_BYTES {
+        return Converted::TooLarge;
+    }
+    // Laser printer languages (PCL, PJL) are not text.
+    let other = [b"\x1b%-12345X".as_slice(), b"@PJL", b"\x1bE\x1b&", b"\x1bE\x1b*", b"\x1bE\x1b(", b"\x1b&l"];
+    if other.iter().any(|start| data.starts_with(start)) {
+        return Converted::Unreadable;
+    }
+    let decoded = match decode(data) {
+        Ok(decoded) => decoded,
+        Err(why) => return why,
+    };
+    let data = match &decoded {
+        Some(decoded) => decoded,
+        None => {
+            // DOS text is mostly plain letters and line drawing.
+            let high = data.iter().filter(|&&b| b >= 0x80 && !(0xb0..=0xdf).contains(&b)).count();
+            if high > 3 + data.len() * 3 / 10 {
+                return Converted::Unreadable;
+            }
+            data
+        }
+    };
+    let mut sheet = Sheet::default();
     let mut style = Style::start();
     let mut spacing = LINE;
     let (mut unknown, mut graphics) = (0usize, false);
@@ -97,7 +219,10 @@ pub fn to_pdf(data: &[u8]) -> Converted {
     // The next byte of a command, or 0 past the end.
     let at = |i: usize| data.get(i).copied().unwrap_or(0);
     while i < data.len() {
-        if sheet.pages.len() >= MAX_PAGES {
+        if sheet.pdf.pages > MAX_PAGES {
+            return Converted::TooLarge;
+        }
+        if sheet.marks.len() > MAX_MARKS {
             return Converted::Unreadable;
         }
         let b = data[i];
@@ -108,6 +233,12 @@ pub fn to_pdf(data: &[u8]) -> Converted {
                 sheet.x = 0.0;
                 sheet.y += spacing;
                 style.wide_line = false;
+                sheet.advanced();
+            }
+            // Vertical tab: a line down, as without tab stops set.
+            0x0b => {
+                sheet.y += spacing;
+                sheet.advanced();
             }
             0x0c => {
                 sheet.page_break();
@@ -182,6 +313,7 @@ pub fn to_pdf(data: &[u8]) -> Converted {
                     }
                     b'J' => {
                         sheet.y += f32::from(n) / 180.0;
+                        sheet.advanced();
                         1
                     }
                     b'W' => {
@@ -210,9 +342,13 @@ pub fn to_pdf(data: &[u8]) -> Converted {
                         2
                     }
                     // Page length: in lines, or (after a zero) in inches.
-                    b'C' => 1 + usize::from(n == 0),
+                    b'C' => {
+                        let length = if n == 0 { f32::from(at(i + 1)) } else { f32::from(n) * spacing };
+                        sheet.length = (length >= 1.0 && length <= 22.0).then_some(length);
+                        1 + usize::from(n == 0)
+                    }
                     b'N' | b'Q' | b'R' | b'S' | b'U' | b'a' | b'i' | b'k' | b'l' | b'p' | b'r' | b's' | b't' | b'x' | b'j' | b' '
-                    | b'%' | b'/' => 1,
+                    | b'%' | b'/' | b'w' => 1,
                     b'?' => 2,
                     b'D' | b'B' => data[i.min(data.len())..].iter().position(|&c| c == 0).map_or(data.len(), |p| p + 1),
                     b'K' | b'L' | b'Y' | b'Z' => {
@@ -229,7 +365,7 @@ pub fn to_pdf(data: &[u8]) -> Converted {
                         }
                     }
                     b'(' => 3 + (usize::from(at(i + 1)) | usize::from(at(i + 2)) << 8),
-                    b'4' | b'5' | b'6' | b'7' | b'8' | b'9' | b'<' | b'=' | b'>' | b'O' | b'T' => 0,
+                    b'1' | b'4' | b'5' | b'6' | b'7' | b'8' | b'9' | b'<' | b'=' | b'>' | b'O' | b'T' | b'e' | b'f' => 0,
                     _ => {
                         unknown += 1;
                         0
@@ -239,7 +375,13 @@ pub fn to_pdf(data: &[u8]) -> Converted {
             1..=31 => unknown += 1,
             _ => {
                 let width = style.advance();
+                if sheet.x + width > CARRIAGE + 0.001 {
+                    sheet.x = 0.0;
+                    sheet.y += spacing;
+                    sheet.advanced();
+                }
                 if b != b' ' || style.underline {
+                    sheet.full = false;
                     sheet.marks.push(Mark {
                         x: sheet.x,
                         y: sheet.y,
@@ -260,14 +402,13 @@ pub fn to_pdf(data: &[u8]) -> Converted {
         return Converted::Unreadable;
     }
     sheet.page_break();
-    // A form feed at the end is not an extra blank page.
-    while sheet.pages.last().is_some_and(Vec::is_empty) {
-        sheet.pages.pop();
+    if sheet.pdf.pages > MAX_PAGES {
+        return Converted::TooLarge;
     }
-    if sheet.pages.is_empty() {
+    if sheet.pdf.printed == 0 {
         return if graphics { Converted::Unreadable } else { Converted::Empty };
     }
-    Converted::Pdf(write_pdf(sheet.pages))
+    Converted::Pdf(sheet.pdf.finish())
 }
 
 /// DOS (code page 437) line-drawing characters.
@@ -290,6 +431,7 @@ fn win_ansi(b: u8) -> u8 {
         0x80..=0xa8 => ACCENTED[usize::from(b - 0x80)],
         0xb0..=0xb2 => b':',
         0xdb..=0xdf => b'#',
+        0xe1 => 0xdf,
         0xe6 => 0xb5,
         0xf1 => 0xb1,
         0xf8 => 0xb0,
@@ -300,73 +442,82 @@ fn win_ansi(b: u8) -> u8 {
     }
 }
 
-fn write_pdf(forms: Vec<Vec<Mark>>) -> Vec<u8> {
-    // Cut forms too long to shrink onto one page.
-    let mut pages: Vec<Vec<Mark>> = Vec::new();
-    for form in forms {
-        let height = form.iter().map(|m| m.y + LINE).fold(0.0, f32::max);
-        if height <= SHRINK_UP_TO {
-            pages.push(form);
-            continue;
-        }
-        let per_page = (FIT_H / LINE).floor() * LINE;
-        let mut cut: Vec<Vec<Mark>> = Vec::new();
-        for mut mark in form {
-            let n = ((mark.y + 0.001) / per_page) as usize;
-            mark.y -= n as f32 * per_page;
-            if cut.len() <= n {
-                cut.resize_with(n + 1, Vec::new);
-            }
-            cut[n].push(mark);
-        }
-        pages.extend(cut);
-    }
-    pages.truncate(MAX_PAGES);
-    let all = || pages.iter().flatten();
-    let width = all().map(|m| m.x + m.width).fold(MIN_W, f32::max);
-    let height = all().map(|m| m.y + LINE).fold(0.0, f32::max);
-    let scale = (FIT_W / width).min(FIT_H / height).min(1.0);
+/// The document, built a page at a time so that only one page's characters are
+/// held at once.
+#[derive(Default)]
+struct Pdf {
+    /// The page objects and their contents, from object 5 on.
+    body: Vec<u8>,
+    offsets: Vec<usize>,
+    pages: usize,
+    /// Pages up to the last one with something on it.
+    printed: usize,
+    /// Where the body ended and how many objects there were at that page.
+    end: (usize, usize),
+}
 
-    let mut objects: Vec<Vec<u8>> = vec![
-        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-        Vec::new(), // the page list, filled in below
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_vec(),
-        b"<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>".to_vec(),
-    ];
-    let mut kids = String::new();
-    for page in &pages {
-        let content = draw(page, scale);
-        let n = objects.len() + 1;
-        kids.push_str(&format!("{n} 0 R "));
-        objects.push(
+impl Pdf {
+    fn object(&mut self, body: &[u8]) {
+        self.offsets.push(self.body.len());
+        self.body.extend_from_slice(format!("{} 0 obj\n", self.offsets.len() + 4).as_bytes());
+        self.body.extend_from_slice(body);
+        self.body.extend_from_slice(b"\nendobj\n");
+    }
+
+    fn add(&mut self, page: &[Mark]) {
+        self.pages += 1;
+        if self.pages > MAX_PAGES {
+            return;
+        }
+        let width = page.iter().map(|m| m.x + m.width).fold(MIN_W, f32::max);
+        let height = page.iter().map(|m| m.y + LINE).fold(0.0, f32::max);
+        let content = draw(page, (FIT_W / width).min(FIT_H / height).min(1.0));
+        let n = self.offsets.len() + 5;
+        self.object(
             format!(
                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W} {PAGE_H}] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {} 0 R >>",
                 n + 1
             )
-            .into_bytes(),
+            .as_bytes(),
         );
         let mut stream = format!("<< /Length {} >>\nstream\n", content.len()).into_bytes();
         stream.extend_from_slice(&content);
         stream.extend_from_slice(b"\nendstream");
-        objects.push(stream);
+        self.object(&stream);
+        if !page.is_empty() {
+            (self.printed, self.end) = (self.pages, (self.body.len(), self.offsets.len()));
+        }
     }
-    objects[1] = format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", pages.len()).into_bytes();
 
-    let mut out = b"%PDF-1.4\n".to_vec();
-    let mut offsets = Vec::with_capacity(objects.len());
-    for (i, body) in objects.iter().enumerate() {
-        offsets.push(out.len());
-        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-        out.extend_from_slice(body);
-        out.extend_from_slice(b"\nendobj\n");
+    /// Blank pages at the end (a closing form feed) are left out.
+    fn finish(mut self) -> Vec<u8> {
+        self.body.truncate(self.end.0);
+        self.offsets.truncate(self.end.1);
+        let kids: String = (0..self.printed).map(|i| format!("{} 0 R ", 5 + 2 * i)).collect();
+        let head = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", self.printed),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /WinAnsiEncoding >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Courier-Bold /Encoding /WinAnsiEncoding >>".to_string(),
+        ];
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(self.offsets.len() + 4);
+        for (i, body) in head.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let base = out.len();
+        offsets.extend(self.offsets.iter().map(|o| base + o));
+        out.reserve(self.body.len() + 24 * offsets.len() + 200);
+        out.append(&mut self.body);
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes());
+        for o in &offsets {
+            out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", offsets.len() + 1).as_bytes());
+        out
     }
-    let xref = out.len();
-    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
-    for o in offsets {
-        out.extend_from_slice(format!("{o:010} 00000 n \n").as_bytes());
-    }
-    out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
-    out
 }
 
 fn draw(page: &[Mark], scale: f32) -> Vec<u8> {
@@ -501,4 +652,84 @@ mod tests {
         let binary: Vec<u8> = (0..4000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         assert_eq!(to_pdf(&binary), Converted::Unreadable);
     }
+
+    #[test]
+    fn other_encodings_are_read_and_other_scripts_are_refused() {
+        let utf8 = "Total ₹ 1,234.00 – café\r\n┌──┐\r\n";
+        let utf16: Vec<u8> = utf8.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for data in [utf8.as_bytes().to_vec(), [b"\xef\xbb\xbf", utf8.as_bytes()].concat(), [b"\xff\xfe".as_slice(), &utf16].concat(), utf16.clone()] {
+            let out = pdf(&data);
+            assert!(out.contains("Total Rs. 1,234.00 - caf") && out.contains(" l S\n"), "{out}");
+        }
+        // DOS box drawing is not mistaken for UTF-8.
+        assert!(pdf(b"\xda\xc4\xc4\xbf\r\nBill\r\n").contains("(Bill) Tj"));
+        for text in ["કુલ 100", "कुल 100", "中文"] {
+            assert_eq!(to_pdf(text.as_bytes()), Converted::Script, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_long_line_shrinks_only_its_page_and_the_set_page_length_is_used() {
+        let out = pdf(&[b"short\x0c".as_slice(), &[b'x'; 180], b"\r\n"].concat());
+        let size = |out: &str| -> Vec<String> {
+            out.lines().filter(|l| l.starts_with("BT ")).map(|l| l.split_whitespace().nth(2).unwrap().to_owned()).collect()
+        };
+        let (mixed, plain) = (size(&out), size(&pdf(b"short")));
+        assert_eq!(mixed[0], plain[0], "the short page keeps its size");
+        assert!(mixed[1].parse::<f32>().unwrap() < plain[0].parse().unwrap(), "{mixed:?}");
+        // ESC C 72: forms of 72 lines with no form feed between them.
+        let forms = format!("\x1bC\x48{}", "x\r\n".repeat(216));
+        assert_eq!(pages(forms.as_bytes()), 3);
+        let fed = format!("\x1bC\x02{}", "a\r\nb\r\n\x0c".repeat(3));
+        assert_eq!(pages(fed.as_bytes()), 3, "a form feed on a full page adds no blank one");
+    }
+
+    #[test]
+    fn too_much_is_an_error_and_takes_little_memory() {
+        assert_eq!(to_pdf(&b"x\x0c".repeat(MAX_PAGES + 1)), Converted::TooLarge);
+        assert_eq!(to_pdf(&b"x\r\n".repeat(67 * MAX_PAGES + 100)), Converted::TooLarge);
+        assert_eq!(to_pdf(&vec![b' '; MAX_TEXT_BYTES + 1]), Converted::TooLarge);
+        let pcl = [b"\x1bE\x1b&l26A".as_slice(), &vec![0xa5; 8 << 20]].concat();
+        let binary = vec![0xf3u8; 8 << 20];
+        let report = "Sample report line 0123456789 0123456789 0123456789\r\n".repeat(150_000).into_bytes();
+        for (data, limit) in [(&pcl, 1 << 20), (&binary, 1 << 20), (&report, TEXT_MEMORY * report.len())] {
+            let (result, peak) = peak(|| to_pdf(data));
+            println!("{} bytes in: peak {peak} bytes", data.len());
+            assert!(peak <= limit, "{peak} for {}", data.len());
+            drop(result);
+        }
+    }
+
+    /// The most memory `f` had allocated at once, on this thread.
+    fn peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        NOW.set(0);
+        PEAK.set(0);
+        let result = f();
+        (result, PEAK.get() as usize)
+    }
+
+    thread_local! {
+        static NOW: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+        static PEAK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts what each thread holds, for the test above.
+    struct Counting;
+
+    unsafe impl std::alloc::GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            let _ = NOW.try_with(|now| {
+                now.set(now.get() + layout.size() as isize);
+                PEAK.set(PEAK.get().max(now.get()));
+            });
+            std::alloc::System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            let _ = NOW.try_with(|now| now.set(now.get() - layout.size() as isize));
+            std::alloc::System.dealloc(ptr, layout)
+        }
+    }
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
 }
