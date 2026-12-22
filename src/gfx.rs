@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use ironrdp_core::{decode_cursor, impl_as_any, Decode as _, ReadCursor};
 use ironrdp_dvc::{DvcClientProcessor, DvcMessage, DvcProcessor};
@@ -66,12 +65,6 @@ pub struct LosslessFrame {
     pub resized: Option<(u16, u16)>,
     pub dirty: Vec<InclusiveRectangle>,
     pub copy_hint: Option<(i32, i32)>,
-    /// Elapsed ms from `StartFrame` to `EndFrame` (wire + decode time).
-    pub wire_ms: f32,
-    /// Microseconds spent decoding Planar/ClearCodec/Uncompressed inside this frame.
-    pub decode_us: u64,
-    /// Monotonic timestamp when `EndFrame` completed.
-    pub end_at: Instant,
 }
 
 /// Byte counters per EGFX codec stream, logged once a second for measurement.
@@ -616,9 +609,6 @@ impl LosslessCompositor {
             resized,
             dirty,
             copy_hint,
-            wire_ms: 0.0,
-            decode_us: 0,
-            end_at: Instant::now(),
         }
     }
 
@@ -669,8 +659,6 @@ pub struct Channel {
     progressive: ProgressiveDecoder,
     rfx: ironrdp_session::rfx::DecodingContext,
     surfaces: HashMap<u16, (u16, u16)>,
-    frame_started: Option<Instant>,
-    frame_decode_us: u64,
 }
 
 impl_as_any!(Channel);
@@ -700,8 +688,6 @@ fn make_channel(lossless: bool) -> (Channel, SharedRef) {
         progressive: ProgressiveDecoder::new(),
         rfx: ironrdp_session::rfx::DecodingContext::new(),
         surfaces: HashMap::new(),
-        frame_started: None,
-        frame_decode_us: 0,
     };
     (channel, shared)
 }
@@ -825,7 +811,6 @@ impl Channel {
             }
             Codec1Type::Planar => {
                 if self.lossless {
-                    let t0 = Instant::now();
                     self.rgb_scratch.clear();
                     self.planar
                         .decode_bitmap_stream_to_rgb24(
@@ -838,7 +823,6 @@ impl Channel {
                     let mut sh = self.shared.lock().unwrap();
                     sh.stats.planar_bytes += wire_len;
                     sh.compositor.apply_rgb24(surface, dest, &self.rgb_scratch);
-                    self.frame_decode_us += t0.elapsed().as_micros() as u64;
                 } else {
                     let mut rgb = Vec::new();
                     self.planar
@@ -1006,23 +990,14 @@ impl Channel {
             }
             GfxPdu::StartFrame(_) => {
                 if self.lossless {
-                    self.frame_started = Some(Instant::now());
-                    self.frame_decode_us = 0;
                     self.progressive.begin_frame();
                 }
             }
             GfxPdu::EndFrame(p) => {
                 if self.lossless {
                     self.progressive.end_frame();
-                    let now = Instant::now();
-                    let start_at = self.frame_started.take();
-                    let wire_ms = start_at.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32() * 1000.0);
-                    let decode_us = std::mem::replace(&mut self.frame_decode_us, 0);
                     let mut sh = self.shared.lock().unwrap();
-                    let mut frame = sh.compositor.end_frame(p.frame_id);
-                    frame.wire_ms = wire_ms;
-                    frame.decode_us = decode_us;
-                    frame.end_at = now;
+                    let frame = sh.compositor.end_frame(p.frame_id);
                     sh.frames.push(frame);
                 } else {
                     self.push(Op::EndFrame { id: p.frame_id });
