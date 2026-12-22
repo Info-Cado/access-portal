@@ -446,10 +446,9 @@ fn prepare(data: &[u8]) -> Result<Option<(String, Option<Vec<u8>>)>, &'static st
     if data.starts_with(b"%!") || data.starts_with(b"PK\x03\x04") {
         return Err("This print job can't be shown");
     }
-    // Turning text into pages takes a few times its size (measured in
-    // textprint's tests).
+    // Turning text into pages takes more than its size.
     let mut work = Share::default();
-    if data.len() <= textprint::MAX_TEXT_BYTES && !work.grow(data.len() * textprint::TEXT_MEMORY) {
+    if data.len() <= textprint::MAX_TEXT_BYTES && !work.grow(textprint::memory(data.len())) {
         return Err(BUSY);
     }
     match textprint::to_pdf(data) {

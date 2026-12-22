@@ -6,8 +6,15 @@
 //! drawn page. Windows passes those bytes through untouched, so they are laid
 //! out here: a fixed-width font on A4, 80 or 132 columns, shrunk to fit.
 
-/// The most memory a conversion holds, as a multiple of the job.
-pub const TEXT_MEMORY: usize = 8;
+/// The largest PDF a text job may become.
+const MAX_PDF_BYTES: usize = 64 * 1024 * 1024;
+
+/// The most memory converting `len` bytes holds (measured in the tests): the
+/// job's own copies, and a PDF that outgrows it up to the limit, twice over.
+pub fn memory(len: usize) -> usize {
+    (8 << 20) + 6 * len + (60 * len).min(2 * MAX_PDF_BYTES)
+}
+
 /// A4 in points, and the margin kept clear.
 const PAGE_W: f32 = 595.28;
 const PAGE_H: f32 = 841.89;
@@ -121,7 +128,7 @@ impl Sheet {
             }
             return;
         }
-        while self.y + LINE > (if self.long { PER_PAGE } else { SHRINK_UP_TO }) + 0.001 && self.pdf.pages <= MAX_PAGES {
+        while self.y + LINE > (if self.long { PER_PAGE } else { SHRINK_UP_TO }) + 0.001 && !self.pdf.full() {
             let (page, mut rest): (Vec<Mark>, Vec<Mark>) =
                 std::mem::take(&mut self.marks).into_iter().partition(|m| m.y + 0.001 < PER_PAGE);
             for mark in &mut rest {
@@ -155,7 +162,7 @@ fn decode(data: &[u8]) -> Result<Option<Vec<u8>>, Converted> {
         utf16(false, rest).into()
     } else if let Some(rest) = data.strip_prefix(b"\xfe\xff") {
         utf16(true, rest).into()
-    } else if start.len() >= 8 && zeros * 10 > start.len() / 2 * 6 {
+    } else if start.len() >= 8 && zeros * 10 > start.len() / 2 * 6 && reads_as_utf16(data) {
         utf16(false, data).into()
     } else if let Some(rest) = data.strip_prefix(b"\xef\xbb\xbf") {
         String::from_utf8_lossy(rest)
@@ -187,12 +194,58 @@ fn decode(data: &[u8]) -> Result<Option<Vec<u8>>, Converted> {
     Ok(Some(out))
 }
 
+/// Zeros alone prove nothing: a logo's picture bytes are mostly zero too. So no
+/// printer codes anywhere, and the other half of the bytes plain text.
+fn reads_as_utf16(data: &[u8]) -> bool {
+    let start = &data[..data.len().min(4096)];
+    let plain = start.iter().step_by(2).filter(|&&b| matches!(b, 0x20..=0x7e | b'\r' | b'\n' | b'\t' | 0x0c)).count();
+    !data.contains(&0x1b) && plain * 10 > start.len().div_ceil(2) * 8
+}
+
+/// How many bytes follow an ESC command which carries a picture.
+fn picture_len(data: &[u8], command: usize) -> Option<usize> {
+    let at = |i: usize| usize::from(data.get(i).copied().unwrap_or(0));
+    let pair = |i: usize| at(i) | at(i + 1) << 8;
+    Some(match *data.get(command)? {
+        b'K' | b'L' | b'Y' | b'Z' => 2 + pair(command + 1),
+        // Density, then columns of 1, 3 or 6 bytes.
+        b'*' => {
+            3 + pair(command + 2)
+                * match at(command + 1) {
+                    32..=40 => 3,
+                    71..=73 => 6,
+                    _ => 1,
+                }
+        }
+        b'(' => 3 + pair(command + 2),
+        _ => return None,
+    })
+}
+
+/// DOS text is mostly plain letters and line drawing. Pictures don't count.
+fn mostly_high(data: &[u8]) -> bool {
+    let (mut high, mut all, mut i) = (0usize, 0usize, 0usize);
+    while i < data.len() {
+        let b = data[i];
+        i += 1;
+        if b == 0x1b {
+            if let Some(len) = picture_len(data, i) {
+                i += 1 + len;
+                continue;
+            }
+        }
+        all += 1;
+        high += usize::from(b >= 0x80 && !(0xb0..=0xdf).contains(&b));
+    }
+    high > 3 + all * 3 / 10
+}
+
 pub fn to_pdf(data: &[u8]) -> Converted {
     if data.len() > MAX_TEXT_BYTES {
         return Converted::TooLarge;
     }
     // Laser printer languages (PCL, PJL) are not text.
-    let other = [b"\x1b%-12345X".as_slice(), b"@PJL", b"\x1bE\x1b&", b"\x1bE\x1b*", b"\x1bE\x1b(", b"\x1b&l"];
+    let other = [b"\x1b%-12345X".as_slice(), b"@PJL", b"\x1bE\x1b&", b"\x1bE\x1b*", b"\x1bE\x1b(", b"\x1b&l", b"\x1bE\x1b%-12345X"];
     if other.iter().any(|start| data.starts_with(start)) {
         return Converted::Unreadable;
     }
@@ -202,14 +255,8 @@ pub fn to_pdf(data: &[u8]) -> Converted {
     };
     let data = match &decoded {
         Some(decoded) => decoded,
-        None => {
-            // DOS text is mostly plain letters and line drawing.
-            let high = data.iter().filter(|&&b| b >= 0x80 && !(0xb0..=0xdf).contains(&b)).count();
-            if high > 3 + data.len() * 3 / 10 {
-                return Converted::Unreadable;
-            }
-            data
-        }
+        None if mostly_high(data) => return Converted::Unreadable,
+        None => data,
     };
     let mut sheet = Sheet::default();
     let mut style = Style::start();
@@ -219,7 +266,7 @@ pub fn to_pdf(data: &[u8]) -> Converted {
     // The next byte of a command, or 0 past the end.
     let at = |i: usize| data.get(i).copied().unwrap_or(0);
     while i < data.len() {
-        if sheet.pdf.pages > MAX_PAGES {
+        if sheet.pdf.full() {
             return Converted::TooLarge;
         }
         if sheet.marks.len() > MAX_MARKS {
@@ -351,20 +398,11 @@ pub fn to_pdf(data: &[u8]) -> Converted {
                     | b'%' | b'/' | b'w' => 1,
                     b'?' => 2,
                     b'D' | b'B' => data[i.min(data.len())..].iter().position(|&c| c == 0).map_or(data.len(), |p| p + 1),
-                    b'K' | b'L' | b'Y' | b'Z' => {
+                    b'K' | b'L' | b'Y' | b'Z' | b'*' => {
                         graphics = true;
-                        2 + pair
+                        picture_len(data, i - 1).unwrap_or(0)
                     }
-                    b'*' => {
-                        graphics = true;
-                        let count = usize::from(at(i + 1)) | usize::from(at(i + 2)) << 8;
-                        3 + count * match n {
-                            32..=40 => 3,
-                            71..=73 => 6,
-                            _ => 1,
-                        }
-                    }
-                    b'(' => 3 + (usize::from(at(i + 1)) | usize::from(at(i + 2)) << 8),
+                    b'(' => picture_len(data, i - 1).unwrap_or(0),
                     b'1' | b'4' | b'5' | b'6' | b'7' | b'8' | b'9' | b'<' | b'=' | b'>' | b'O' | b'T' | b'e' | b'f' => 0,
                     _ => {
                         unknown += 1;
@@ -402,7 +440,7 @@ pub fn to_pdf(data: &[u8]) -> Converted {
         return Converted::Unreadable;
     }
     sheet.page_break();
-    if sheet.pdf.pages > MAX_PAGES {
+    if sheet.pdf.full() {
         return Converted::TooLarge;
     }
     if sheet.pdf.printed == 0 {
@@ -457,6 +495,10 @@ struct Pdf {
 }
 
 impl Pdf {
+    fn full(&self) -> bool {
+        self.pages > MAX_PAGES || self.body.len() > MAX_PDF_BYTES
+    }
+
     fn object(&mut self, body: &[u8]) {
         self.offsets.push(self.body.len());
         self.body.extend_from_slice(format!("{} 0 obj\n", self.offsets.len() + 4).as_bytes());
@@ -527,6 +569,7 @@ fn draw(page: &[Mark], scale: f32) -> Vec<u8> {
     let line_h = LINE * 72.0 * scale;
     let size = 12.0 * scale;
     let mut out = Vec::new();
+    let mut lines = Lines::default();
     let mut i = 0;
     while i < page.len() {
         let first = &page[i];
@@ -535,13 +578,11 @@ fn draw(page: &[Mark], scale: f32) -> Vec<u8> {
             What::Box(arms) => {
                 let (left, w) = (px(first.x), first.width * 72.0 * scale);
                 let (cx, cy) = (left + w / 2.0, py(first.y) - line_h / 2.0);
-                let ends = [(cx, py(first.y)), (cx, py(first.y) - line_h), (left, cy), (left + w, cy)];
-                for (arm, (x, y)) in arms.into_iter().zip(ends) {
-                    if arm > 0 {
-                        let thick = if arm == 2 { 1.6 } else { 0.6 } * scale;
-                        out.extend_from_slice(format!("{thick:.2} w {cx:.2} {cy:.2} m {x:.2} {y:.2} l S\n").as_bytes());
-                    }
-                }
+                let [up, down, west, east] = arms;
+                lines.add(false, up, cx, cy, py(first.y));
+                lines.add(false, down, cx, py(first.y) - line_h, cy);
+                lines.add(true, west, cy, left, cx);
+                lines.add(true, east, cy, cx, left + w);
                 i += 1;
             }
             What::Text(_) => {
@@ -580,7 +621,47 @@ fn draw(page: &[Mark], scale: f32) -> Vec<u8> {
             }
         }
     }
+    lines.draw(scale, &mut out);
     out
+}
+
+/// A page's ruled lines, so that a run of box pieces is one stroke and not one
+/// for each arm of each character.
+#[derive(Default)]
+struct Lines(std::collections::BTreeMap<(bool, u8, i32), Vec<(f32, f32)>>);
+
+impl Lines {
+    /// `at` is the line's height if it is flat, else its distance from the left.
+    fn add(&mut self, flat: bool, weight: u8, at: f32, from: f32, to: f32) {
+        if weight > 0 {
+            self.0.entry((flat, weight, (at * 100.0).round() as i32)).or_default().push((from, to));
+        }
+    }
+
+    fn draw(mut self, scale: f32, out: &mut Vec<u8>) {
+        for (&(flat, weight, at), parts) in &mut self.0 {
+            let (at, thick) = (at as f32 / 100.0, if weight == 2 { 1.6 } else { 0.6 } * scale);
+            parts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut stroke = |(from, to): (f32, f32)| {
+                let line = if flat {
+                    format!("{thick:.2} w {from:.2} {at:.2} m {to:.2} {at:.2} l S\n")
+                } else {
+                    format!("{thick:.2} w {at:.2} {from:.2} m {at:.2} {to:.2} l S\n")
+                };
+                out.extend_from_slice(line.as_bytes());
+            };
+            let mut joined = parts[0];
+            for &(from, to) in &parts[1..] {
+                if from <= joined.1 + 0.05 {
+                    joined.1 = joined.1.max(to);
+                } else {
+                    stroke(joined);
+                    joined = (from, to);
+                }
+            }
+            stroke(joined);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -692,12 +773,94 @@ mod tests {
         let pcl = [b"\x1bE\x1b&l26A".as_slice(), &vec![0xa5; 8 << 20]].concat();
         let binary = vec![0xf3u8; 8 << 20];
         let report = "Sample report line 0123456789 0123456789 0123456789\r\n".repeat(150_000).into_bytes();
-        for (data, limit) in [(&pcl, 1 << 20), (&binary, 1 << 20), (&report, TEXT_MEMORY * report.len())] {
+        for (data, limit) in [(&pcl, 1 << 20), (&binary, 1 << 20), (&report, memory(report.len()))] {
             let (result, peak) = peak(|| to_pdf(data));
             println!("{} bytes in: peak {peak} bytes", data.len());
             assert!(peak <= limit, "{peak} for {}", data.len());
             drop(result);
         }
+    }
+
+    /// Text made to cost as much as it can, at several sizes.
+    #[test]
+    fn the_memory_asked_for_covers_the_worst_text() {
+        let line = |piece: &[u8]| [piece.repeat(132 / piece.len()), b"\r\n".to_vec()].concat();
+        let kinds = [
+            ("crosses", line(b"\xc5")),
+            ("broken rules", line(b"\xc4 ")),
+            ("a quarter high bytes", line(b"abc\x82")),
+            ("bold letter by letter", line(b"\x1bEa\x1bFb")),
+            ("one-letter pages", b"x\x0c".to_vec()),
+            ("overprint", b"a\rb\r".to_vec()),
+        ];
+        for (kind, unit) in kinds {
+            for size in [64 << 10, 2 << 20, 8 << 20, 20 << 20] {
+                let data = unit.repeat(size / unit.len());
+                let (result, peak) = peak(|| to_pdf(&data));
+                let got = match result {
+                    Converted::Pdf(pdf) => {
+                        assert!(pdf.len() <= MAX_PDF_BYTES + (8 << 20), "{kind}: {}", pdf.len());
+                        format!("{} byte PDF", pdf.len())
+                    }
+                    other => format!("{other:?}"),
+                };
+                println!("{kind}, {size} bytes in: {got}, peak {peak}");
+                assert!(peak <= memory(data.len()), "{kind}, {size}: {peak} over {}", memory(data.len()));
+            }
+        }
+    }
+
+    /// A ruled ledger, as accounting programs draw them.
+    #[test]
+    fn a_long_ruled_ledger_prints_and_stays_small() {
+        let rule = |left: u8, mid: u8, right: u8| {
+            let cell = |w: usize| vec![0xc4; w];
+            [vec![left], cell(10), vec![mid], cell(40), vec![mid], cell(14), vec![mid], cell(14), vec![right], b"\r\n".to_vec()].concat()
+        };
+        let row = b"\xb3 22/12/26 \xb3 Sample party name                      \xb3     1,250.00 \xb3     9,999.00 \xb3\r\n";
+        let mut page = [rule(0xda, 0xc2, 0xbf), row.to_vec(), rule(0xc3, 0xc5, 0xb4)].concat();
+        page.extend(row.repeat(56));
+        page.extend(rule(0xc0, 0xc1, 0xd9));
+        page.push(0x0c);
+        let data = page.repeat(400);
+        let Converted::Pdf(pdf) = to_pdf(&data) else { panic!("refused") };
+        println!("400-page ledger: {} bytes in, {} byte PDF", data.len(), pdf.len());
+        assert!(pdf.len() < 8 << 20);
+        let text = String::from_utf8_lossy(&pdf);
+        assert_eq!(text.matches("/Type /Page ").count(), 400);
+        // The five columns and four rules of a page, not thousands of pieces.
+        assert!(text.matches(" l S\n").count() < 400 * 20);
+    }
+
+    /// Invoices that start with a logo: 8-pin and 24-pin pictures, lightly to
+    /// half inked. The text must print.
+    #[test]
+    fn a_logo_at_the_top_does_not_stop_an_invoice() {
+        let mut seed = 7u32;
+        let mut random = move || {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            seed >> 16
+        };
+        for ink in [10, 20, 30, 40, 50] {
+            for (start, bytes) in [(&b"\x1bK"[..], 1), (b"\x1b*\x04", 1), (b"\x1b*\x21", 3)] {
+                let mut data = b"\x1b@".to_vec();
+                for _stripe in 0..8 {
+                    data.extend_from_slice(start);
+                    data.extend_from_slice(&360u16.to_le_bytes());
+                    for _ in 0..360 * bytes {
+                        data.push((0..8).fold(0u8, |b, bit| b | u8::from(random() % 100 < ink) << bit));
+                    }
+                    data.extend_from_slice(b"\r\n");
+                }
+                data.extend("INVOICE 101  Sample Traders\r\n".bytes().chain(b"Total 1,250.00\r\n".repeat(30)));
+                let out = pdf(&data);
+                assert!(out.contains("(INVOICE 101  Sample Traders) Tj") && out.contains("Total 1,250.00"), "{ink}% {start:?}");
+            }
+        }
+        // Real UTF-16 is still read; printer codes mean it is not UTF-16.
+        let wide: Vec<u8> = "Total 100\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert!(pdf(&wide).contains("(Total 100) Tj"));
+        assert_eq!(to_pdf(b"\x1bE\x1b%-12345X@PJL JOB\r\n"), Converted::Unreadable);
     }
 
     /// The most memory `f` had allocated at once, on this thread.
