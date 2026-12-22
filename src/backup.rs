@@ -11,10 +11,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection};
 
 /// Files copied besides the database.
 const EXTRA_FILES: [&str; 3] = ["portal.env", "tunnel.json", "install-id"];
 const RESTORE_MARKER: &str = "restore-pending";
+/// What SQLite may keep beside a database, named after it.
+const SIDE_FILES: [&str; 3] = ["-journal", "-wal", "-shm"];
 /// What marks the copy taken before an update changed the database; the number
 /// of the database's last change follows it.
 const BEFORE_UPDATE: &str = "-before-update-";
@@ -93,6 +96,15 @@ pub async fn copy_before_update(pool: &sqlx::SqlitePool, data_dir: &Path, migrat
         .await
         .context("the update was not applied, because no copy of the data could be made first. Free some disk space and start again, or install the previous version: the data has not been changed")?;
     tracing::info!("copied the data to backups\\{name} before updating the database");
+    // Another start may have updated the database while this one waited for a name.
+    let copy = dir(data_dir).join(&name);
+    let mut made = SqliteConnectOptions::new().filename(copy.join("portal.db")).read_only(true).connect().await?;
+    let at: Option<i64> = sqlx::query_scalar("SELECT max(version) FROM _sqlx_migrations").fetch_one(&mut made).await?;
+    made.close().await?;
+    if at != Some(last) {
+        std::fs::remove_dir_all(copy)?;
+        return Ok(());
+    }
     // Per state of the database, the first copy (from the update) and the newest stay: repeated starts must not fill the disk.
     let same: Vec<Backup> = list(data_dir).into_iter().filter(|b| b.name.ends_with(&kind)).collect();
     for older in same.iter().take(same.len().saturating_sub(1)).skip(1) {
@@ -224,6 +236,12 @@ pub fn request_restore(data_dir: &Path, name: &str) -> Result<()> {
     if !valid_name(name) || !dir(data_dir).join(name).join("portal.db").exists() {
         bail!("That backup doesn't exist.");
     }
+    // What an earlier restore kept makes way: from here on, a kept file is
+    // this request's, and is not written over if the restore runs twice.
+    let db = SIDE_FILES.iter().chain([&""]).map(|suffix| format!("portal.db.before-restore{suffix}"));
+    for old in db.chain(EXTRA_FILES.map(|file| format!("{file}.before-restore"))) {
+        remove_if_there(&data_dir.join(old))?;
+    }
     std::fs::write(data_dir.join(RESTORE_MARKER), name)?;
     Ok(())
 }
@@ -234,6 +252,14 @@ pub fn restore_if_requested(data_dir: &Path) -> Result<()> {
     let marker = data_dir.join(RESTORE_MARKER);
     let Ok(name) = std::fs::read_to_string(&marker) else { return Ok(()) };
     let result = restore(data_dir, name.trim());
+    let (live, kept) = (data_dir.join("portal.db"), data_dir.join("portal.db.before-restore"));
+    if result.is_err() && !live.exists() && kept.exists() {
+        // The old database goes back, its journal first.
+        for suffix in SIDE_FILES {
+            let _ = std::fs::rename(data_dir.join(format!("portal.db.before-restore{suffix}")), data_dir.join(format!("portal.db{suffix}")));
+        }
+        std::fs::rename(kept, live).context("putting the database back")?;
+    }
     // Removed only now: a restore cut off half-way is done again at the next
     // start, and one that failed is not tried for ever.
     let _ = std::fs::remove_file(&marker);
@@ -251,21 +277,27 @@ fn restore(data_dir: &Path, name: &str) -> Result<()> {
             continue;
         }
         let live = data_dir.join(file);
-        if live.exists() {
-            std::fs::copy(&live, data_dir.join(format!("{file}.before-restore")))?;
+        let kept = data_dir.join(format!("{file}.before-restore"));
+        let new = data_dir.join(format!("{file}.restoring"));
+        let keep = live.exists() && !kept.exists();
+        if keep && file != "portal.db" {
+            std::fs::copy(&live, &new)?;
+            std::fs::rename(&new, &kept)?;
         }
         // Copied beside it first, then put in its place in one step.
-        let new = data_dir.join(format!("{file}.restoring"));
         std::fs::copy(&source, &new).with_context(|| format!("restoring {file}"))?;
         if file == "portal.db" {
-            // The old database's journal (or write-ahead files) would be played
-            // into the restored one: they go before it is in place.
-            for suffix in ["-journal", "-wal", "-shm"] {
-                match std::fs::remove_file(data_dir.join(format!("portal.db{suffix}"))) {
-                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                        return Err(e).with_context(|| format!("removing portal.db{suffix}"));
-                    }
-                    _ => {}
+            // Moved aside, not deleted: a database that is held fails here with
+            // nothing changed. Its journal (or write-ahead files) goes with it,
+            // or it would be played into the restored one.
+            if keep {
+                std::fs::rename(&live, &kept).context("moving portal.db aside")?;
+            }
+            for suffix in SIDE_FILES {
+                let side = data_dir.join(format!("portal.db{suffix}"));
+                if side.exists() {
+                    std::fs::rename(side, data_dir.join(format!("portal.db.before-restore{suffix}")))
+                        .with_context(|| format!("moving portal.db{suffix} aside"))?;
                 }
             }
         }
@@ -273,6 +305,13 @@ fn restore(data_dir: &Path, name: &str) -> Result<()> {
     }
     tracing::warn!("restored backup {name}");
     Ok(())
+}
+
+fn remove_if_there(file: &Path) -> Result<()> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e).with_context(|| format!("removing {}", file.display())),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -432,6 +471,89 @@ mod tests {
         assert_eq!(check, "ok");
         let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM t WHERE a LIKE 'x%'").fetch_one(&pool).await.unwrap();
         assert_eq!(kept, 200);
+        pool.close().await;
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    /// A data folder with stand-in files and one backup to restore.
+    fn restorable(name: &str) -> (PathBuf, &'static str) {
+        let data = scratch(name);
+        let backup = "2026-11-14-031500";
+        std::fs::create_dir_all(dir(&data).join(backup)).unwrap();
+        for file in ["portal.db", "portal.env"] {
+            std::fs::write(dir(&data).join(backup).join(file), "backup").unwrap();
+            std::fs::write(data.join(file), "current").unwrap();
+        }
+        (data, backup)
+    }
+
+    fn read(data: &Path, file: &str) -> String {
+        std::fs::read_to_string(data.join(file)).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_failed_restore_leaves_the_database_and_its_journal() {
+        let (data, backup) = restorable("restore-fails");
+        std::fs::write(data.join("portal.db-journal"), "journal").unwrap();
+        std::fs::write(data.join("portal.db-wal"), "wal").unwrap();
+        request_restore(&data, backup).unwrap();
+        // The second side file cannot be moved (a folder is in the way).
+        std::fs::create_dir_all(data.join("portal.db.before-restore-wal").join("x")).unwrap();
+        assert!(restore_if_requested(&data).is_err());
+        assert_eq!(read(&data, "portal.db"), "current");
+        assert_eq!(read(&data, "portal.db-journal"), "journal");
+        assert!(!data.join(RESTORE_MARKER).exists());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[test]
+    fn a_repeated_restore_keeps_what_was_there_before() {
+        let (data, backup) = restorable("restore-twice");
+        std::fs::write(data.join("portal.db-journal"), "journal").unwrap();
+        request_restore(&data, backup).unwrap();
+        // Cut off just after the database was moved aside.
+        std::fs::rename(data.join("portal.db"), data.join("portal.db.before-restore")).unwrap();
+        // Then again, cut off with all files in place but the request still there.
+        for _ in 0..2 {
+            std::fs::write(data.join(RESTORE_MARKER), backup).unwrap();
+            restore_if_requested(&data).unwrap();
+            assert_eq!(read(&data, "portal.db"), "backup");
+            assert_eq!(read(&data, "portal.db.before-restore"), "current");
+            assert_eq!(read(&data, "portal.db.before-restore-journal"), "journal");
+            assert_eq!(read(&data, "portal.env.before-restore"), "current");
+        }
+        // A new request keeps what is there now.
+        std::fs::write(data.join("portal.db"), "later").unwrap();
+        request_restore(&data, backup).unwrap();
+        restore_if_requested(&data).unwrap();
+        assert_eq!(read(&data, "portal.db.before-restore"), "later");
+        assert_eq!(read(&data, "portal.env.before-restore"), "backup");
+        assert!(!data.join("portal.db.before-restore-journal").exists());
+        std::fs::remove_dir_all(data).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_copy_of_an_already_updated_database_is_dropped() {
+        let data = scratch("updated-meanwhile");
+        let pool = open(&data.join("portal.db")).await;
+        migrator(1).run(&pool).await.unwrap();
+        // The name of this second is taken, so the copy has to wait for one,
+        // and another start updates the database meanwhile.
+        let second = crate::clock::now().second;
+        while crate::clock::now().second == second {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let t = crate::clock::now();
+        let taken = format!("{:04}-{:02}-{:02}-{:02}{:02}{:02}{BEFORE_UPDATE}1", t.year, t.month, t.day, t.hour, t.minute, t.second);
+        std::fs::create_dir_all(dir(&data).join(taken)).unwrap();
+        let newer = migrator(2);
+        let (copy, update) = tokio::join!(copy_before_update(&pool, &data, &newer), async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            migrator(2).run(&pool).await
+        });
+        copy.unwrap();
+        update.unwrap();
+        assert!(list(&data).is_empty());
         pool.close().await;
         std::fs::remove_dir_all(data).unwrap();
     }
