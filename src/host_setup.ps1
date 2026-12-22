@@ -113,6 +113,7 @@ function PolicyValue($path, $name) { (Get-ItemProperty $path -ErrorAction Silent
 $wanted = @(
   @($policies, 'AVCHardwareEncodePreferred', 1),
   @($policies, 'bEnumerateHWBeforeSW', 1),
+  @($policies, 'ImageQuality', 1),
   @("$ts\WinStations", 'DWMFRAMEINTERVAL', 15),
   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'DisablePrivacyExperience', 1),
   @($policies, 'fDisableAudioCapture', 0),

@@ -1100,6 +1100,10 @@ pub fn tune_remote_desktop() {
         let settings = [
             (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "AVCHardwareEncodePreferred", 1u32),
             (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "bEnumerateHWBeforeSW", 1),
+            // Lossless RemoteFX Adaptive Graphics (1 = Lossless on Windows 11):
+            // lets the graphics pipeline deliver exact Planar pixels with real
+            // StartFrame/EndFrame boundaries instead of lossy wavelets or strips.
+            (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "ImageQuality", 1),
             (r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations", "DWMFRAMEINTERVAL", 15),
             // New accounts would otherwise start with Windows' privacy-settings screen.
             (r"SOFTWARE\Policies\Microsoft\Windows\OOBE", "DisablePrivacyExperience", 1),
@@ -1117,6 +1121,29 @@ pub fn tune_remote_desktop() {
                 tracing::info!("remote desktop tuned: {name} = {value}");
             }
         }
+    }
+}
+
+/// True when the local Windows host has the RemoteFX Adaptive Graphics
+/// `ImageQuality` policy set to Lossless (`1`), so MS-RDPEGFX with H.264
+/// disabled sends exact Planar frames with real StartFrame/EndFrame borders.
+pub fn egfx_lossless_policy_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        use crate::win::{Key, HKEY_LOCAL_MACHINE};
+        Key::open(
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services",
+            false,
+        )
+        .ok()
+        .flatten()
+        .and_then(|k| k.get_dword("ImageQuality"))
+            == Some(1)
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
