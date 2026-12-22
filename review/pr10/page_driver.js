@@ -14,6 +14,8 @@ const crypto = require("crypto");
 const html = fs.readFileSync(process.argv[2], "utf8");
 const WATCH = process.env.WATCH ? process.env.WATCH.split(",").map(Number) : null;
 const WATCH2 = false;
+// extra image decode time (ms), to keep the page's draw chain busy
+const DECODE_MS = +(process.env.DECODE_MS || 0);
 const failEvery = +(process.argv[3] || 0);
 let seed = +(process.argv[4] || 1) >>> 0 || 1;
 function rnd() { seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; }
@@ -78,7 +80,7 @@ const env = {
     return new Promise((res, rej) => setTimeout(() => {
       if (fail) { stats.failed++; return rej(new Error("decode failed")); }
       res(rawImage(blob.bytes));
-    }, Math.floor(rnd() * 4)));
+    }, Math.floor(rnd() * 4) + DECODE_MS));
   },
   VideoDecoder: function (o) {
     this.state = "configured";

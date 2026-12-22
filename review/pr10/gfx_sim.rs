@@ -18,6 +18,8 @@ struct RefSurf {
     h: usize,
     px: Vec<[u8; 3]>,
     mapped: Option<(usize, usize)>,
+    /// scaled map target (w, h), nearest sampling as MapSurfaceToScaledOutput
+    target: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -39,6 +41,16 @@ impl Reference {
     fn compose(&mut self) {
         for s in self.surfs.values() {
             let Some((ox, oy)) = s.mapped else { continue };
+            if let Some((tw, th)) = s.target {
+                for dy in 0..th.min(self.oh.saturating_sub(oy)) {
+                    let sy = dy * s.h / th.max(1);
+                    for dx in 0..tw.min(self.ow.saturating_sub(ox)) {
+                        let sx = dx * s.w / tw.max(1);
+                        self.out[(oy + dy) * self.ow + ox + dx] = s.px[sy * s.w + sx];
+                    }
+                }
+                continue;
+            }
             for y in 0..s.h {
                 for x in 0..s.w {
                     if ox + x < self.ow && oy + y < self.oh {
@@ -83,6 +95,8 @@ struct GfxOut {
     undirty_frames: usize,
     undirty_px: usize,
     none_slices: usize,
+    /// commands after which frame_slice differed from the last EndFrame
+    midframe_leaks: usize,
 }
 
 fn run(seed: u64, steps: usize, allow_delete_mid_frame: bool) -> GfxOut {
@@ -90,6 +104,14 @@ fn run(seed: u64, steps: usize, allow_delete_mid_frame: bool) -> GfxOut {
 }
 
 fn run2(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: bool, no_offscreen_delete: bool) -> GfxOut {
+    run3(seed, steps, allow_delete_mid_frame, recreate_always, no_offscreen_delete, 0)
+}
+
+/// `remaps`: 1 = also map offscreen surfaces onto the output once (plain or
+/// scaled) and delete them again: switches between one and several surfaces
+/// without a ResetGraphics. 2 = as 1, and a mapped surface may be mapped again
+/// at another place.
+fn run3(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: bool, no_offscreen_delete: bool, remaps: u8) -> GfxOut {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut c = LosslessCompositor::default();
     let mut r = Reference::default();
@@ -100,7 +122,7 @@ fn run2(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: 
     let mut monitors: Vec<(u16, usize, usize, usize, usize)> = vec![(1, 0, 0, ow, oh)];
     c.create_surface(1, ow as u16, oh as u16);
     c.map_surface(1, 0, 0, None);
-    r.surfs.insert(1, RefSurf { w: ow, h: oh, px: vec![[0, 0, 0]; ow * oh], mapped: Some((0, 0)) });
+    r.surfs.insert(1, RefSurf { w: ow, h: oh, px: vec![[0, 0, 0]; ow * oh], mapped: Some((0, 0)), target: None });
     let mut prev: Option<Vec<[u8; 3]>> = None;
     let mut frame_id = 0u32;
     for _ in 0..steps {
@@ -114,8 +136,12 @@ fn run2(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: 
                     // offscreen surface (never mapped), used for copies and caching
                     let id = rng.gen_range(10..13u16);
                     let (w, h) = (rng.gen_range(16..300usize), rng.gen_range(16..200usize));
+                    if remaps > 0 && r.surfs.get(&id).is_some_and(|s| s.mapped.is_some()) {
+                        // Windows never creates a surface over an id in use
+                        continue;
+                    }
                     c.create_surface(id, w as u16, h as u16);
-                    r.surfs.insert(id, RefSurf { w, h, px: vec![[0, 0, 0]; w * h], mapped: None });
+                    r.surfs.insert(id, RefSurf { w, h, px: vec![[0, 0, 0]; w * h], mapped: None, target: None });
                 }
                 4..=6 if allow_delete_mid_frame => {
                     // a monitor surface is deleted and created again within one frame
@@ -125,13 +151,34 @@ fn run2(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: 
                     r.surfs.remove(&id);
                     if recreate_always || rng.gen_bool(0.9) {
                         c.create_surface(id, w as u16, h as u16);
-                        r.surfs.insert(id, RefSurf { w, h, px: vec![[0, 0, 0]; w * h], mapped: None });
+                        r.surfs.insert(id, RefSurf { w, h, px: vec![[0, 0, 0]; w * h], mapped: None, target: None });
                         c.map_surface(id, x as u32, y as u32, None);
                         r.surfs.get_mut(&id).unwrap().mapped = Some((x, y));
                     }
                 }
                 7 if allow_delete_mid_frame && !no_offscreen_delete => {
                     let off: Vec<u16> = ids.iter().copied().filter(|i| *i >= 10).collect();
+                    if !off.is_empty() {
+                        let id = off[rng.gen_range(0..off.len())];
+                        c.delete_surface(id);
+                        r.surfs.remove(&id);
+                    }
+                }
+                9..=11 if remaps > 0 => {
+                    let off: Vec<u16> = ids.iter().copied().filter(|i| *i >= 10 && (remaps == 2 || r.surfs[i].mapped.is_none())).collect();
+                    if !off.is_empty() {
+                        let id = off[rng.gen_range(0..off.len())];
+                        let (x, y) = (rng.gen_range(0..ow), rng.gen_range(0..oh));
+                        let target = if rng.gen_bool(0.4) { Some((rng.gen_range(8..200usize), rng.gen_range(8..160usize))) } else { None };
+                        c.map_surface(id, x as u32, y as u32, target.map(|(a, b)| (a as u32, b as u32)));
+                        let rs = r.surfs.get_mut(&id).unwrap();
+                        rs.mapped = Some((x, y));
+                        rs.target = target;
+                    }
+                }
+                12 if remaps > 0 => {
+                    // a mapped offscreen surface goes away: back to one surface
+                    let off: Vec<u16> = ids.iter().copied().filter(|i| *i >= 10 && r.surfs[i].mapped.is_some()).collect();
                     if !off.is_empty() {
                         let id = off[rng.gen_range(0..off.len())];
                         c.delete_surface(id);
@@ -154,7 +201,7 @@ fn run2(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: 
                         }
                         for &(id, x, y, w, h) in &monitors {
                             c.create_surface(id, w as u16, h as u16);
-                            r.surfs.insert(id, RefSurf { w, h, px: vec![[0, 0, 0]; w * h], mapped: Some((x, y)) });
+                            r.surfs.insert(id, RefSurf { w, h, px: vec![[0, 0, 0]; w * h], mapped: Some((x, y)), target: None });
                             c.map_surface(id, x as u32, y as u32, None);
                         }
                         prev = None;
@@ -246,6 +293,17 @@ fn run2(seed: u64, steps: usize, allow_delete_mid_frame: bool, recreate_always: 
                     r.cache.remove(&slot);
                 }
             }
+            if let (Some(pv), Some((data, stride, w, h))) = (&prev, c.frame_slice()) {
+                if (usize::from(w), usize::from(h)) == (r.ow, r.oh) {
+                    let leak = (0..r.oh).any(|y| (0..r.ow).any(|x| {
+                        let p = y * stride + x * 4;
+                        [data[p], data[p + 1], data[p + 2]] != pv[y * r.ow + x]
+                    }));
+                    if leak {
+                        o.midframe_leaks += 1;
+                    }
+                }
+            }
         }
         frame_id += 1;
         let f = c.end_frame(frame_id);
@@ -306,8 +364,9 @@ fn review_gfx_random_without_delete() {
         eprintln!("gfx seed {seed} (no delete): {o:?}");
         tot.wrong_frames += o.wrong_frames;
         tot.undirty_frames += o.undirty_frames;
+        tot.midframe_leaks += o.midframe_leaks;
     }
-    assert_eq!((tot.wrong_frames, tot.undirty_frames), (0, 0));
+    assert_eq!((tot.wrong_frames, tot.undirty_frames, tot.midframe_leaks), (0, 0, 0));
 }
 
 #[test]
@@ -319,13 +378,14 @@ fn review_gfx_random_with_delete() {
         eprintln!("gfx seed {seed} (with delete): {o:?}");
         tot.wrong_frames += o.wrong_frames;
         tot.undirty_frames += o.undirty_frames;
+        tot.midframe_leaks += o.midframe_leaks;
     }
-    assert_eq!((tot.wrong_frames, tot.undirty_frames), (0, 0));
+    assert_eq!((tot.wrong_frames, tot.undirty_frames, tot.midframe_leaks), (0, 0, 0));
 }
 
 /// Tiles read the compositor between two Windows frames: what they see while
-/// the next frame is only half applied (the session loop does not wait for
-/// EndFrame before a send; see the report).
+/// the next frame is only half applied. Was the live surface on e4506dd (M1);
+/// must be the last complete frame since bee2302.
 #[test]
 fn review_gfx_half_frame_is_readable() {
     let mut c = LosslessCompositor::default();
@@ -338,8 +398,8 @@ fn review_gfx_half_frame_is_readable() {
     c.apply_fill(1, [0, 0, 200], &[(100, 0, 200, 128)]);
     let (data, stride, _, _) = c.frame_slice().expect("slice");
     let p = 64 * stride + 150 * 4;
-    eprintln!("between StartFrame and EndFrame Tiles read {:?} (half of frame 2)", &data[p..p + 3]);
-    assert_eq!(&data[p..p + 3], &[0, 0, 200], "the live surface is what Tiles read");
+    eprintln!("between StartFrame and EndFrame Tiles read {:?}", &data[p..p + 3]);
+    assert_eq!(&data[p..p + 3], &[255, 255, 255], "Tiles must read the last complete frame");
 }
 
 #[test]
@@ -357,4 +417,53 @@ fn review_gfx_delete_split() {
             assert_eq!((w, u), (0, 0), "{name}");
         }
     }
+}
+
+/// One surface and several, switched without ResetGraphics: offscreen surfaces
+/// mapped (plain and scaled), moved and deleted; every command checked for a
+/// half frame leaking into what Tiles read.
+#[test]
+fn review_gfx_remaps_and_midframe() {
+    let mut tot = GfxOut::default();
+    for seed in 300..308 {
+        let o = run3(seed, 3000, true, true, false, 1);
+        eprintln!("gfx seed {seed} (maps, deletes): {o:?}");
+        tot.wrong_frames += o.wrong_frames;
+        tot.undirty_frames += o.undirty_frames;
+        tot.midframe_leaks += o.midframe_leaks;
+    }
+    assert_eq!((tot.wrong_frames, tot.undirty_frames, tot.midframe_leaks), (0, 0, 0), "{tot:?}");
+}
+
+/// A surface already on the output is mapped again at another place: its old
+/// place changes (the surfaces under it show again) but is not reported dirty.
+#[test]
+fn review_gfx_remap_moves() {
+    let mut tot = GfxOut::default();
+    for seed in 300..308 {
+        let o = run3(seed, 3000, true, true, false, 2);
+        tot.undirty_frames += o.undirty_frames;
+        tot.undirty_px += o.undirty_px;
+        tot.wrong_frames += o.wrong_frames;
+    }
+    eprintln!("gfx remap moves: {tot:?} (24000 frames)");
+    // directed case
+    let mut c = LosslessCompositor::default();
+    c.reset(64, 64);
+    c.create_surface(1, 64, 64);
+    c.map_surface(1, 0, 0, None);
+    c.apply_fill(1, [255, 255, 255], &[(0, 0, 64, 64)]);
+    let _ = c.end_frame(1);
+    c.create_surface(10, 16, 16);
+    c.apply_fill(10, [200, 0, 0], &[(0, 0, 16, 16)]);
+    c.map_surface(10, 0, 0, None);
+    let _ = c.end_frame(2);
+    c.map_surface(10, 32, 32, None);
+    let f = c.end_frame(3);
+    let (data, stride, _, _) = c.frame_slice().unwrap();
+    let p = 4 * stride + 4 * 4;
+    let in_dirty = f.dirty.iter().any(|d| d.left <= 4 && d.right >= 4 && d.top <= 4 && d.bottom >= 4);
+    eprintln!("after the move, (4,4) is {:?}, reported dirty: {in_dirty}", &data[p..p + 3]);
+    assert_eq!(&data[p..p + 3], &[255, 255, 255]);
+    assert!(!in_dirty, "fixed: the old place is now reported dirty");
 }

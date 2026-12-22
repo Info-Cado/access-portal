@@ -512,7 +512,7 @@ fn review_hash_cost() {
     let t = std::time::Instant::now();
     let mut n = 0;
     for chunk in rgb.chunks(256 * 256 * 3) {
-        n += TileCache::key_rgb(256, 256, chunk)[0] as usize;
+        n += TileCache::key_rgb([1, 2], 256, 256, chunk)[0] as usize;
     }
     eprintln!("sha256 of a 4K screen in 256x256 tiles: {:.1} ms ({n})", t.elapsed().as_secs_f64() * 1000.0);
     let frame = vec![0x5au8; 3840 * 2160 * 4];

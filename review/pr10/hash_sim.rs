@@ -5,7 +5,8 @@
 // prefixes whose states agree in that 64-bit value differ by (d, rotl(d, 17)),
 // which the next block can cancel exactly. A Pollard-rho search finds such a
 // pair in about 2^32 steps (tens of seconds), giving two different 16x16 tiles
-// with the same key.
+// with the same key. bee2302 replaced it by a keyed hash; the test now checks
+// that the pair no longer collides.
 // Include into src/tiles.rs (scratch copy only):
 //   #[cfg(test)] #[path = "/abs/review/pr10/hash_sim.rs"] mod review_hash;
 // Run: cargo test --release --lib review_hash -- --nocapture --ignored
@@ -83,8 +84,11 @@ fn review_hash_chosen_collision() {
     t2[0..8].copy_from_slice(&x2.to_le_bytes());
     t1[8..16].copy_from_slice(&0u64.to_le_bytes());
     t2[8..16].copy_from_slice(&d.to_le_bytes());
-    let k1 = TileCache::key_rgb(16, 16, &t1);
-    let k2 = TileCache::key_rgb(16, 16, &t2);
+    // Since bee2302 the key is a keyed hash with random per-cache keys: the pair
+    // built for the e4506dd hash must no longer collide.
+    let keys: [u64; 2] = rand::random();
+    let k1 = TileCache::key_rgb(keys, 16, 16, &t1);
+    let k2 = TileCache::key_rgb(keys, 16, 16, &t2);
     eprintln!(
         "chosen collision after {:.0} s: tiles differ in {} bytes, keys {:x?} and {:x?}",
         t0.elapsed().as_secs_f64(),
@@ -93,5 +97,14 @@ fn review_hash_chosen_collision() {
         k2
     );
     assert_ne!(t1, t2);
-    assert_eq!(k1, k2, "two different tiles with the same cache key");
+    assert_ne!(k1, k2, "the e4506dd chosen collision still collides");
+}
+
+/// Each tile cache (one per session) draws its own keys.
+#[test]
+fn review_hash_keys_per_cache() {
+    let a = TileCache::new(4).keys;
+    let b = TileCache::new(4).keys;
+    assert_ne!(a, b);
+    assert_ne!(a, [0, 0]);
 }
