@@ -23,7 +23,7 @@ use anyhow::{anyhow, bail, Context};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_connector::{
-    ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorExt as _,
+    BitmapConfig, ClientConnector, Config, ConnectionResult, ConnectorError, ConnectorErrorExt as _,
     ConnectorResult, Credentials, DesktopSize, ServerName,
 };
 use ironrdp_cliprdr::backend::CliprdrBackend;
@@ -40,8 +40,11 @@ use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp_pdu::input::fast_path::FastPathInputEvent;
-use ironrdp_pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
+use ironrdp_pdu::rdp::capability_sets::{BitmapCodecs, Codec, CodecProperty, MajorPlatformType, RailSupportLevel};
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu, Fragmentation, UpdateCode};
+use ironrdp_pdu::surface_commands::{FrameAction, SurfaceCommand};
+use ironrdp_pdu::Action;
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_tokio::{FramedWrite as _, MovableTokioFramed, NetworkClient};
@@ -548,7 +551,14 @@ fn config(target: &Target) -> Config {
         keyboard_layout: 0,
         connection_type: ConnectionType::Lan,
         ime_file_name: String::new(),
-        bitmap: None,
+        // Advertise SurfaceCommands + FrameMarker + FrameAcknowledge when not
+        // using EGFX so Windows sends complete DWM-bracketed frames (Begin/End
+        // markers) instead of unframed 64px legacy bitmap strips.
+        bitmap: (!target.egfx).then(|| BitmapConfig {
+            lossy_compression: false,
+            color_depth: 32,
+            codecs: BitmapCodecs(vec![Codec { id: 0, property: CodecProperty::Ignore }]),
+        }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         // A black-screen single-program session is done with the account's shell
@@ -565,13 +575,9 @@ fn config(target: &Target) -> Config {
         autologon: false,
         enable_audio_playback: true,
         enable_audio_capture: true,
-        // With Windows' H.264, or on the local network, the full desktop
-        // experience costs little: smooth fonts and composition.
-        performance_flags: if target.egfx || target.lan {
-            PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION
-        } else {
-            PerformanceFlags::default()
-        },
+        // Always keep ClearType font smoothing and desktop composition on so
+        // text stays as sharp as a local monitor on every link.
+        performance_flags: PerformanceFlags::ENABLE_FONT_SMOOTHING | PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         compression_type: None,
@@ -1017,6 +1023,44 @@ fn size_text(n: u64) -> String {
     }
 }
 
+/// Inspect a raw Fast-Path output PDU for SurfaceCommands `FrameMarker`
+/// boundaries (`Begin` / `End`) so the portal can hold flushing until Windows
+/// finishes composing a complete frame.
+fn fastpath_frame_markers(payload: &[u8]) -> (bool, bool) {
+    let mut cursor = ironrdp_core::ReadCursor::new(payload);
+    let Ok(header) = ironrdp_core::decode_cursor::<FastPathHeader>(&mut cursor) else {
+        return (false, false);
+    };
+    if !header.flags.is_empty() {
+        return (false, false);
+    }
+    let (mut saw_begin, mut saw_end) = (false, false);
+    while !cursor.is_empty() {
+        let Ok(update) = ironrdp_core::decode_cursor::<FastPathUpdatePdu<'_>>(&mut cursor) else {
+            break;
+        };
+        if update.update_code != UpdateCode::SurfaceCommands
+            || update.fragmentation != Fragmentation::Single
+            || update.compression_flags.is_some()
+        {
+            continue;
+        }
+        if let Ok(FastPathUpdate::SurfaceCommands(cmds)) =
+            FastPathUpdate::decode_with_code(update.data, UpdateCode::SurfaceCommands)
+        {
+            for cmd in cmds {
+                if let SurfaceCommand::FrameMarker(marker) = cmd {
+                    match marker.frame_action {
+                        FrameAction::Begin => saw_begin = true,
+                        FrameAction::End => saw_end = true,
+                    }
+                }
+            }
+        }
+    }
+    (saw_begin, saw_end)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session(
     result: ConnectionResult,
@@ -1103,6 +1147,12 @@ async fn session(
     let mut gfx_report_at = std::time::Instant::now();
     // Screen batches sent, and the last one the browser reported drawing.
     let (mut sent_seq, mut acked_seq) = (0u32, 0u32);
+    // Host frame-boundary tracking (SurfaceCommands FrameMarker Begin/End).
+    // While `in_frame` is true, dirty rects accumulate without flushing so the
+    // browser never receives half of a Windows frame.
+    let mut saw_frame_markers = false;
+    let mut in_frame = false;
+    let mut frame_started_at = std::time::Instant::now();
     // Something is waiting to be sent. The host draws one frame as a burst of
     // updates; the loop below takes everything the host has already delivered
     // first and sends the moment nothing more is queued. No timer is involved,
@@ -1398,7 +1448,7 @@ async fn session(
             }
         }
 
-        let outputs = tokio::select! {
+        let (from_fastpath, fp_begin, fp_end, outputs) = tokio::select! {
             biased;
             reason = &mut kicked => {
                 return Ok(reason);
@@ -1704,9 +1754,10 @@ async fn session(
                     continue;
                 }
                 input_at.get_or_insert_with(std::time::Instant::now);
-                stage
+                let out = stage
                     .process_fastpath_input(&mut image, &events)
-                    .map_err(|e| anyhow!("RDP input error: {e:#}"))?
+                    .map_err(|e| anyhow!("RDP input error: {e:#}"))?;
+                (false, false, false, out)
             }
             pdu = framed.read_pdu() => {
                 let (action, payload) = pdu.context("connection to the host was lost")?;
@@ -1714,18 +1765,26 @@ async fn session(
                 // these, and without them it is told nothing arrived and throttles.
                 let received_at = framed.last_read_at();
                 tstat.bytes_in += payload.len();
-                stage
+                let is_fp = matches!(action, Action::FastPath);
+                let (b, e) = if is_fp { fastpath_frame_markers(&payload) } else { (false, false) };
+                let out = stage
                     .process(&mut image, action, &payload, received_at)
-                    .map_err(|e| anyhow!("RDP protocol error: {e:#}"))?
+                    .map_err(|e| anyhow!("RDP protocol error: {e:#}"))?;
+                (is_fp, b, e, out)
             }
             // Reached only when neither the host nor the browser has anything
             // waiting (the branches above are tried first).
-            _ = std::future::ready(()), if flush_due => {
+            _ = std::future::ready(()), if flush_due && !in_frame => {
                 send_pending!();
                 continue;
             }
             _ = ticker.tick() => {
-                send_pending!();
+                if in_frame && frame_started_at.elapsed() >= Duration::from_millis(80) {
+                    in_frame = false;
+                }
+                if !in_frame {
+                    send_pending!();
+                }
                 if last_keepalive.elapsed() >= KEEPALIVE {
                     io.keepalive().await?;
                     last_keepalive = std::time::Instant::now();
@@ -1792,10 +1851,31 @@ async fn session(
             }
         };
 
+        let fp_ack = from_fastpath
+            && outputs
+                .iter()
+                .any(|o| matches!(o, ActiveStageOutput::ResponseFrame(f) if !f.is_empty()));
+        let frame_end = fp_end || fp_ack;
+        if fp_begin || frame_end {
+            if !saw_frame_markers {
+                saw_frame_markers = true;
+                tracing::debug!("host frame markers active (SurfaceCommands)");
+            }
+            if fp_begin && !frame_end {
+                in_frame = true;
+                frame_started_at = std::time::Instant::now();
+            }
+            if frame_end {
+                in_frame = false;
+            }
+        }
+
         for output in outputs {
             match output {
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    framed.write_all(&frame).await.context("writing to the host")?;
+                    if !frame.is_empty() {
+                        framed.write_all(&frame).await.context("writing to the host")?;
+                    }
                 }
                 ActiveStageOutput::GraphicsUpdate(rect) => {
                     tstat.updates += 1;
@@ -1810,7 +1890,9 @@ async fn session(
                         let v = video.get_or_insert_with(|| Video::new(image.width(), image.height(), true));
                         v.mark(&rect);
                     }
-                    flush_due = true;
+                    if !in_frame {
+                        flush_due = true;
+                    }
                     if let Some(t) = input_at.take() {
                         host_ms.push(t.elapsed().as_secs_f32() * 1000.0);
                         redraw_at = Some(std::time::Instant::now());
@@ -1870,6 +1952,7 @@ async fn session(
                                 // New framebuffer, blank on both sides: start over lazily.
                                 tiles = None;
                                 video = None;
+                                in_frame = false;
                                 (sent_seq, acked_seq) = (0, 0);
                                 // Numbering starts over: batches still on their way are forgotten.
                                 in_flight.clear();
@@ -1885,6 +1968,9 @@ async fn session(
                 ActiveStageOutput::Terminate(reason) => return Ok(reason.description()),
                 _ => {}
             }
+        }
+        if frame_end && sendable!() {
+            flush_due = true;
         }
 
         // Flush any resize that arrived before DisplayControl capabilities were received.
@@ -2474,5 +2560,33 @@ mod tests {
         assert_eq!(io.bins[0][3] & 4, 0, "first video op is not fused");
         assert_eq!(io.bins[1][3] & 4, 4, "second video op fuses EndFrame");
         assert_eq!(u32::from_le_bytes(io.bins[1][6..10].try_into().unwrap()), 99);
+    }
+
+    #[test]
+    fn detects_fastpath_surface_command_frame_markers() {
+        use ironrdp_core::encode_vec;
+        use ironrdp_pdu::fast_path::EncryptionFlags;
+        use ironrdp_pdu::surface_commands::FrameMarkerPdu;
+
+        let make_pdu = |action: FrameAction, id: u32| -> Vec<u8> {
+            let cmd = SurfaceCommand::FrameMarker(FrameMarkerPdu { frame_action: action, frame_id: Some(id) });
+            let cmd_bytes = encode_vec(&cmd).unwrap();
+            let update = FastPathUpdatePdu {
+                fragmentation: Fragmentation::Single,
+                update_code: UpdateCode::SurfaceCommands,
+                compression_flags: None,
+                compression_type: None,
+                data: &cmd_bytes,
+            };
+            let upd_bytes = encode_vec(&update).unwrap();
+            let hdr = FastPathHeader::new(EncryptionFlags::empty(), upd_bytes.len());
+            let mut full = encode_vec(&hdr).unwrap();
+            full.extend_from_slice(&upd_bytes);
+            full
+        };
+
+        assert_eq!(fastpath_frame_markers(&make_pdu(FrameAction::Begin, 1)), (true, false));
+        assert_eq!(fastpath_frame_markers(&make_pdu(FrameAction::End, 1)), (false, true));
+        assert_eq!(fastpath_frame_markers(&[]), (false, false));
     }
 }
