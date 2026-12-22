@@ -82,6 +82,7 @@ html.touch #keys.open{display:flex}
 #keys::-webkit-scrollbar{display:none}
 #keys button{flex:0 0 auto;display:flex;align-items:center;justify-content:center;min-width:48px;height:44px;padding:0 10px;border:0;border-radius:9px;background:#232a42;color:#e8ecf6;font-size:.92rem;touch-action:manipulation}
 #keys button.on{background:#2453d6}
+#keys [data-act=hide]{position:sticky;right:0;box-shadow:-6px 0 0 #171c2e}
 html.touch #panel{width:100%;border-left:0;padding:max(16px,env(safe-area-inset-top)) calc(16px + env(safe-area-inset-right)) calc(16px + env(safe-area-inset-bottom)) calc(16px + env(safe-area-inset-left))}
 html.touch #panel .hint{display:none}
 #panel .path{display:none;color:#9aa3ba;font-size:.82rem;margin:0 0 12px}
@@ -170,7 +171,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   <div class="seg"><span>Quality</span><div data-set="quality"><button type="button" data-v="auto">Auto</button><button type="button" data-v="sharp">Sharp</button><button type="button" data-v="fast">Fast</button></div></div>
   <div class="seg"><span>Size</span><div data-set="size"><button type="button" data-v="device">Phone</button><button type="button" data-v="desktop">Desktop</button></div></div>
   <div class="toggles"><button type="button" data-t="sound">Sound</button><button type="button" data-t="autoprint">Printing</button><button type="button" data-t="mic">Mic</button><button type="button" data-t="cam">Camera</button><button type="button" data-t="full">Full screen</button><button type="button" data-t="screen2">Screen 2</button></div>
-  <div class="rows"><button type="button" class="danger" data-go="signout">Sign out of Windows</button><button type="button" data-go="logout">Log out of the portal</button></div>
+  <div class="rows"><button type="button" class="danger" data-go="signout">Sign out of Windows</button><button type="button" data-go="logout">Log out</button></div>
 </div>
 <div id="panel" class="hidden">
   <h2>Files</h2>
