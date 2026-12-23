@@ -432,9 +432,9 @@ async fn apply_app_access(state: &AppState, user: &User) -> Result<(), ApiError>
             Some(name) => step(format!("Setting up {name} for {win}…")),
             None => step(format!("Restricting {win} to its apps…")),
         }
-        host::set_desktop_mode(win, false, launch.as_ref())
-            .await
-            .map(|_| ())
+        let set = host::set_desktop_mode(win, false, launch.as_ref()).await;
+        crate::activity::prepare_sign_in(&state.pool, Some(user.id), &user.username, win, "this computer").await;
+        set.map(|_| ())
             .map_err(|e| fail(StatusCode::BAD_GATEWAY, &format!("The apps were saved, but the program couldn't be set up for {win}: {e:#}")))
     };
     let (granted, program) = futures_util::future::join(futures_util::future::join_all(grants), program).await;
@@ -560,6 +560,9 @@ async fn set_desktop_mode(
         .await
         .map_err(host_error)?;
     sync_backups(&state).await;
+    if mode == "app" {
+        crate::activity::prepare_sign_in(&state.pool, Some(user.id), &user.username, &user.win_username, "this computer").await;
+    }
     if mode == "missing" {
         return Err(fail(
             StatusCode::CONFLICT,
@@ -737,9 +740,14 @@ fn pick_launch(apps: Vec<crate::models::App>) -> Option<host::Launch> {
 /// The program configured for any portal user that signs in as this Windows
 /// account (several may share it; the first with a program wins).
 pub(crate) async fn account_launch(state: &AppState, name: &str) -> Result<Option<host::Launch>, ApiError> {
-    for user in db::list_users(&state.pool).await? {
+    Ok(launch_of(&state.pool, name).await?)
+}
+
+/// [`account_launch`] with only the database at hand.
+pub(crate) async fn launch_of(pool: &sqlx::SqlitePool, name: &str) -> anyhow::Result<Option<host::Launch>> {
+    for user in db::list_users(pool).await? {
         if user.win_username.eq_ignore_ascii_case(name) {
-            if let Some(found) = pick_launch(db::apps_for_user(&state.pool, user.id).await?) {
+            if let Some(found) = pick_launch(db::apps_for_user(pool, user.id).await?) {
                 return Ok(Some(found));
             }
         }
@@ -761,6 +769,7 @@ async fn set_account_desktop_mode(
         return Err(fail(StatusCode::CONFLICT, &format!("There is no Windows account named {name} on this computer.")));
     }
     if mode == "app" {
+        crate::activity::prepare_sign_in(&state.pool, None, &name, &name, "this computer").await;
         if let Some(dir) = launch.as_ref().and_then(|l| l.work_dir.as_deref()) {
             step(format!("Giving {name} the folder {dir}…"));
             if let Err(e) = crate::host::grant_folder(&name, dir).await {
