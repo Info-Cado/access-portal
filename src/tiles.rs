@@ -278,6 +278,8 @@ impl GlobalPackPool {
                 idx: j.idx,
                 x: j.x,
                 y: j.y,
+                w: j.w,
+                h: j.h,
                 lossless_only: j.lossless_only,
                 full_tile: j.full_tile,
             })
@@ -362,6 +364,8 @@ struct JobMeta {
     idx: usize,
     x: usize,
     y: usize,
+    w: usize,
+    h: usize,
     lossless_only: bool,
     full_tile: bool,
 }
@@ -420,7 +424,8 @@ struct Job {
     y: usize,
     w: usize,
     h: usize,
-    rgb: Vec<u8>,
+    bpp: usize,
+    pixels: Vec<u8>,
     lossless_only: bool,
     full_tile: bool,
 }
@@ -434,6 +439,7 @@ struct PackResult {
 }
 
 enum Packed {
+    Solid([u8; 3]),
     CacheHit(u16),
     Encoded { fmt: u8, data: Vec<u8>, hash: Option<TileKey> },
 }
@@ -737,7 +743,7 @@ impl Tiles {
                 let (bx0, by0, bx1, by1, lossless_only) = if in_sweep && !self.force[idx] {
                     self.dirty[idx] = false;
                     self.sweep_mask[idx] = false;
-                    match changed_box_buf(&self.shadow, src_frame, stride, bpp, x0, y0, x1, y1) {
+                    match changed_box_and_update_shadow(&mut self.shadow, src_frame, stride, bpp, x0, y0, x1, y1) {
                         Some((a, b, c, d)) => (a, b, c, d, false),
                         None => {
                             self.profile.diff_us += t_diff.elapsed().as_micros() as u64;
@@ -745,60 +751,36 @@ impl Tiles {
                         }
                     }
                 } else {
-                    // A forced repaint, or a lossy tile being refined: send the whole
-                    // tile losslessly.
+                    // A forced repaint, or a lossy tile being refined: update
+                    // shadow and send the whole tile losslessly.
                     self.dirty[idx] = false;
                     self.force[idx] = false;
                     self.sweep_mask[idx] = false;
+                    let row_b = (x1 - x0) * bpp;
+                    for y in y0..y1 {
+                        let off = y * stride + x0 * bpp;
+                        self.shadow[off..off + row_b].copy_from_slice(&src_frame[off..off + row_b]);
+                    }
                     (x0, y0, x1, y1, true)
                 };
 
                 let (w, h) = (bx1 - bx0, by1 - by0);
-                // Single fused pass: copy into `shadow`, pack RGB24 into a pre-sized
-                // buffer (no per-pixel Vec bounds/growth), and check if solid.
-                let mut rgb = vec![0u8; w * h * 3];
-                let first_off = by0 * stride + bx0 * bpp;
-                let first_rgb = [src_frame[first_off], src_frame[first_off + 1], src_frame[first_off + 2]];
-                let mut is_solid = true;
-                for row_i in 0..h {
-                    let row = (by0 + row_i) * stride + bx0 * bpp;
-                    let src = &src_frame[row..row + w * bpp];
-                    self.shadow[row..row + w * bpp].copy_from_slice(src);
-                    let dst = &mut rgb[row_i * w * 3..(row_i + 1) * w * 3];
-                    if is_solid {
-                        for (d, px) in dst.chunks_exact_mut(3).zip(src.chunks_exact(bpp)) {
-                            let (r, g, b) = (px[0], px[1], px[2]);
-                            d[0] = r;
-                            d[1] = g;
-                            d[2] = b;
-                            if r != first_rgb[0] || g != first_rgb[1] || b != first_rgb[2] {
-                                is_solid = false;
-                            }
-                        }
-                    } else if bpp == 4 {
-                        for (d, px) in dst.chunks_exact_mut(3).zip(src.chunks_exact(4)) {
-                            d[0] = px[0];
-                            d[1] = px[1];
-                            d[2] = px[2];
-                        }
-                    } else {
-                        dst.copy_from_slice(src);
-                    }
+                // Copy raw sub-box rows with fast memcpy (no per-pixel RGBA->RGB24
+                // loop on the session thread); workers extract solid/palette directly.
+                let row_b = w * bpp;
+                let mut pixels = Vec::with_capacity(h * row_b);
+                for y in by0..by1 {
+                    let off = y * stride + bx0 * bpp;
+                    pixels.extend_from_slice(&src_frame[off..off + row_b]);
                 }
                 self.profile.diff_us += t_diff.elapsed().as_micros() as u64;
 
                 let full_tile = bx0 == x0 && by0 == y0 && bx1 == x1 && by1 == y1;
-                if is_solid {
-                    self.note_sent(idx, FMT_SOLID, lossless_only || full_tile);
-                    put_solid(&mut out, bx0, by0, w, h, first_rgb);
-                    count += 1;
-                    continue;
-                }
-
                 // Estimate packed size so one wave respects `budget`; if tiles turn
-                // out smaller (e.g. cache hits), the outer loop packs another wave.
-                guess += if self.lan { rgb.len() / 2 } else { (rgb.len() / 6).max(2048) };
-                jobs.push(Job { idx, x: bx0, y: by0, w, h, rgb, lossless_only, full_tile });
+                // out smaller (e.g. solid or cache hits), the outer loop packs another wave.
+                let rgb_est = w * h * 3;
+                guess += if self.lan { rgb_est / 2 } else { (rgb_est / 6).max(2048) };
+                jobs.push(Job { idx, x: bx0, y: by0, w, h, bpp, pixels, lossless_only, full_tile });
             }
 
             if jobs.is_empty() {
@@ -810,14 +792,22 @@ impl Tiles {
                 self.profile.hash_us += item.hash_us;
                 self.profile.enc_us += item.enc_us;
             }
-            // Emit all cache hits BEFORE any cache stores in this wave so an
-            // earlier store cannot overwrite a round-robin slot that a later hit
+            // Emit all solid tiles and cache hits BEFORE any cache stores in this wave
+            // so an earlier store cannot overwrite a round-robin slot that a later hit
             // in the same wave still references (tiles in one wave never overlap).
             for (job, item) in jobs.iter().zip(packed.iter()) {
-                if let Some(PackResult { packed: Packed::CacheHit(slot), .. }) = item {
-                    self.note_sent(job.idx, FMT_CACHE_HIT, job.lossless_only || job.full_tile);
-                    put_tile(&mut out, job.x, job.y, FMT_CACHE_HIT, &slot.to_le_bytes());
-                    count += 1;
+                match item {
+                    Some(PackResult { packed: Packed::Solid(rgb), .. }) => {
+                        self.note_sent(job.idx, FMT_SOLID, job.lossless_only || job.full_tile);
+                        put_solid(&mut out, job.x, job.y, job.w, job.h, *rgb);
+                        count += 1;
+                    }
+                    Some(PackResult { packed: Packed::CacheHit(slot), .. }) => {
+                        self.note_sent(job.idx, FMT_CACHE_HIT, job.lossless_only || job.full_tile);
+                        put_tile(&mut out, job.x, job.y, FMT_CACHE_HIT, &slot.to_le_bytes());
+                        count += 1;
+                    }
+                    _ => {}
                 }
             }
             for (job, item) in jobs.iter().zip(packed.into_iter()) {
@@ -1521,6 +1511,8 @@ impl Tiles {
                     idx: j.idx,
                     x: j.x,
                     y: j.y,
+                    w: j.w,
+                    h: j.h,
                     lossless_only: j.lossless_only,
                     full_tile: j.full_tile,
                 })
@@ -1552,10 +1544,11 @@ impl Tiles {
 
 }
 
-/// Smallest box inside the tile that differs from what the browser has.
+/// Find the smallest changed box inside one tile AND update `shadow` in the
+/// same single row pass (one scan per tile, cache-hot copy on differing rows).
 #[allow(clippy::too_many_arguments)]
-fn changed_box_buf(
-    shadow: &[u8],
+fn changed_box_and_update_shadow(
+    shadow: &mut [u8],
     frame: &[u8],
     stride: usize,
     bpp: usize,
@@ -1569,33 +1562,49 @@ fn changed_box_buf(
     for y in y0..y1 {
         let start = y * stride + x0 * bpp;
         let end = y * stride + x1 * bpp;
-        let (new, old) = (&frame[start..end], &shadow[start..end]);
-        if new == old {
+        let new = &frame[start..end];
+        let old = &mut shadow[start..end];
+        if new == &*old {
             continue;
         }
         top = top.min(y);
         bottom = y + 1;
         if left > x0 {
             let limit = (left - x0).min(x1 - x0) * bpp;
-            if let Some(first) = new[..limit]
-                .chunks_exact(bpp)
-                .zip(old[..limit].chunks_exact(bpp))
-                .position(|(a, b)| a != b)
-            {
-                left = x0 + first;
+            let first = if bpp == 4 {
+                new[..limit]
+                    .chunks_exact(4)
+                    .zip(old[..limit].chunks_exact(4))
+                    .position(|(a, b)| u32::from_ne_bytes([a[0], a[1], a[2], a[3]]) != u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            } else {
+                new[..limit]
+                    .chunks_exact(bpp)
+                    .zip(old[..limit].chunks_exact(bpp))
+                    .position(|(a, b)| a != b)
+            };
+            if let Some(f) = first {
+                left = x0 + f;
             }
         }
         if right < x1 {
             let skip_px = right.saturating_sub(x0);
             let skip_b = skip_px * bpp;
-            if let Some(last) = new[skip_b..]
-                .chunks_exact(bpp)
-                .zip(old[skip_b..].chunks_exact(bpp))
-                .rposition(|(a, b)| a != b)
-            {
-                right = x0 + skip_px + last + 1;
+            let last = if bpp == 4 {
+                new[skip_b..]
+                    .chunks_exact(4)
+                    .zip(old[skip_b..].chunks_exact(4))
+                    .rposition(|(a, b)| u32::from_ne_bytes([a[0], a[1], a[2], a[3]]) != u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+            } else {
+                new[skip_b..]
+                    .chunks_exact(bpp)
+                    .zip(old[skip_b..].chunks_exact(bpp))
+                    .rposition(|(a, b)| a != b)
+            };
+            if let Some(l) = last {
+                right = x0 + skip_px + l + 1;
             }
         }
+        old.copy_from_slice(new);
     }
     (top != usize::MAX).then_some((left, top, right, bottom))
 }
@@ -1693,11 +1702,9 @@ fn put_solid(out: &mut Vec<u8>, x: usize, y: usize, w: usize, h: usize, rgb: [u8
     put_tile(out, x, y, FMT_SOLID, &buf);
 }
 
-/// Fast stack-allocated palette extraction (no heap HashMap). Returns
-/// `Some((palette_rgb, indices))` when the region uses at most 256 colours.
-fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)> {
-    // 512-slot open-addressed table on the stack (load factor <= 0.5 for 256 colours).
-    // Bit 31 set marks an occupied slot; lower 24 bits hold 0xRRGGBB.
+/// Fast stack-allocated palette extraction directly from raw `bpp`-byte pixels
+/// (3 or 4 bytes per pixel; no intermediate RGB24 copy needed for UI/text tiles).
+fn extract_palette_raw(pixels: &[u8], w: usize, h: usize, bpp: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut keys = [0u32; 512];
     let mut vals = [0u8; 512];
     let mut palette: Vec<u8> = Vec::with_capacity(64 * 3);
@@ -1706,7 +1713,7 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
     let mut last_key = 0u32;
     let mut last_idx = 0u8;
 
-    for px in rgb.chunks_exact(3) {
+    for px in pixels.chunks_exact(bpp) {
         let key = 0x8000_0000u32 | (u32::from(px[0]) << 16) | (u32::from(px[1]) << 8) | u32::from(px[2]);
         if key == last_key {
             indices.push(last_idx);
@@ -1725,7 +1732,7 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
                 let i = count as u8;
                 keys[slot] = key;
                 vals[slot] = i;
-                palette.extend_from_slice(px);
+                palette.extend_from_slice(&px[..3]);
                 count += 1;
                 break i;
             }
@@ -1738,14 +1745,29 @@ fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)>
     Some((palette, indices))
 }
 
+fn extract_palette(rgb: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, Vec<u8>)> {
+    extract_palette_raw(rgb, w, h, 3)
+}
+
+fn raw_to_rgb24(pixels: &[u8], w: usize, h: usize, bpp: usize) -> std::borrow::Cow<'_, [u8]> {
+    if bpp == 3 {
+        return std::borrow::Cow::Borrowed(pixels);
+    }
+    let mut rgb = vec![0u8; w * h * 3];
+    for (d, px) in rgb.chunks_exact_mut(3).zip(pixels.chunks_exact(bpp)) {
+        d[0] = px[0];
+        d[1] = px[1];
+        d[2] = px[2];
+    }
+    std::borrow::Cow::Owned(rgb)
+}
+
 /// Pick the cheapest faithful encoding for one tile at the link's compression tier:
-/// - `<= 256` colours (text/UI): lossless indexed palette PNG (`Fast` + `Adaptive`
-///   on gigabit, `Balanced` + `NoFilter` on Wi-Fi/internet, `High` + `NoFilter`
-///   on slow internet links), with parallel 128-bit cache lookup on canonical
-///   `(w, h, palette, indices)` (3x fewer bytes to hash than raw RGB).
-/// - `> 256` colours (photos/gradients): on non-gigabit links, try JPEG 4:4:4
-///   first (~0.3 ms) and send it directly when clearly photographic (skipping
-///   both hashing and a throwaway RGB PNG encode); otherwise encode lossless RGB PNG.
+/// - `1` colour: exact solid fill (11 bytes, zero PNG encode).
+/// - `<= 256` colours (text/UI): lossless indexed palette PNG directly from raw
+///   pixels (never allocates an intermediate RGB24 buffer).
+/// - `> 256` colours (photos/gradients): unpacks RGB24 on the worker thread and
+///   picks temporary JPEG (with later lossless refinement) or lossless RGB PNG.
 fn pack_tile(
     job: &Job,
     allow_lossy: bool,
@@ -1754,12 +1776,20 @@ fn pack_tile(
     keys: [u64; 2],
     cache: &HashMap<TileKey, u16>,
 ) -> Option<PackResult> {
-    let (w, h, rgb) = (job.w, job.h, &job.rgb);
+    let (w, h, bpp) = (job.w, job.h, job.bpp);
     let cacheable = w * h >= TILE_CACHE_MIN_PIXELS;
     let t_pal = Instant::now();
-    let pal = extract_palette(rgb, w, h);
+    let pal = extract_palette_raw(&job.pixels, w, h, bpp);
     let pal_us = t_pal.elapsed().as_micros() as u64;
     if let Some((palette, indices)) = pal {
+        if palette.len() == 3 {
+            return Some(PackResult {
+                packed: Packed::Solid([palette[0], palette[1], palette[2]]),
+                pal_us,
+                hash_us: 0,
+                enc_us: 0,
+            });
+        }
         let mut hash_us = 0u64;
         let hash = if cacheable {
             let t_h = Instant::now();
@@ -1777,6 +1807,8 @@ fn pack_tile(
         let enc_us = t_e.elapsed().as_micros() as u64;
         return Some(PackResult { packed: Packed::Encoded { fmt: FMT_PNG, data, hash }, pal_us, hash_us, enc_us });
     }
+    let rgb_cow = raw_to_rgb24(&job.pixels, w, h, bpp);
+    let rgb = rgb_cow.as_ref();
     if allow_lossy && !job.lossless_only && w * h >= MIN_LOSSY_PIXELS {
         let t_e = Instant::now();
         if let Some(lossy) = jpeg(rgb, w, h, slow_jpeg) {
