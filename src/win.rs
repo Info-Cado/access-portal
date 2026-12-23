@@ -563,6 +563,23 @@ impl Key {
         Ok(Some(Key(key, true)))
     }
 
+    /// The names of the keys directly below this one.
+    pub fn sub_key_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for index in 0..100_000 {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let rc = unsafe { reg::RegEnumKeyExW(self.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc == 0 {
+                names.push(String::from_utf16_lossy(&name[..len as usize]));
+            }
+        }
+        names
+    }
+
     pub fn create_sub(&self, path: &str) -> Result<Key> {
         if !self.1 {
             return Key::create(self.0, path);

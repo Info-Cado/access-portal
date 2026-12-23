@@ -374,7 +374,9 @@ fn sign_in_task(xml: &str, them: impl Fn(&str) -> bool, machine: impl Fn(&str) -
     };
     let Some(principals) = part("Principals") else { return false };
     let as_them = value(principals, "UserId").is_some_and(|id| them(&id));
-    let stored_password = value(principals, "LogonType").is_some_and(|t| t != "InteractiveToken");
+    // InteractiveTokenOrPassword still runs in the account's own open session
+    // when no password is stored; only Password and S4U need one on file.
+    let stored_password = value(principals, "LogonType").is_some_and(|t| t == "Password" || t == "S4U");
     let off = part("Settings").and_then(|s| value(s, "Enabled")).is_some_and(|on| on == "false");
     let Some(actions) = part("Actions") else { return false };
     // No program in any form (an action may carry attributes: `<Exec id=..>`),
@@ -1207,7 +1209,10 @@ mod imp {
             })
         };
         let started = std::time::Instant::now();
-        let candidates = tasks_the_account_could_write(&files, sid, out);
+        let written = tasks_the_account_could_write(&files, sid, out);
+        let fileless = tasks_without_a_file(&files, &written);
+        let mut candidates = written;
+        candidates.extend(fileless.iter().cloned());
         tracing::debug!("looked at the scheduled task files in {} ms", started.elapsed().as_millis());
         let (mut done, mut refused, mut problems, mut unopened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let looked = crate::tasks::visit(&candidates, &mut unopened, |task| {
@@ -1268,6 +1273,38 @@ mod imp {
                     Ok(_) => {}
                     Err(e) => out.problems.push(format!("{e:#}")),
                 }
+            }
+        }
+        found
+    }
+
+    /// The tasks the registry still lists (`already` found by their file is
+    /// skipped) whose file the account deleted after registering it: the
+    /// scheduler keeps running them from its own copy regardless.
+    /// `\Microsoft` is Windows' own and never looked at. The cache entry
+    /// itself is always SYSTEM's, whoever the task runs as, so it says
+    /// nothing about who could have made the task; `disable_sign_in_tasks`
+    /// still only acts once the task's own Principal says it is the
+    /// account's, the same as for one found by its file.
+    fn tasks_without_a_file(files: &std::path::Path, already: &[String]) -> Vec<String> {
+        const TREE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
+        let Ok(Some(root)) = Key::backup(win::HKEY_LOCAL_MACHINE, TREE) else { return Vec::new() };
+        let mut found = Vec::new();
+        let mut folders = vec![(root, String::new())];
+        while let Some((key, prefix)) = folders.pop() {
+            for name in key.sub_key_names() {
+                if prefix.is_empty() && name.eq_ignore_ascii_case("Microsoft") {
+                    continue;
+                }
+                let Ok(Some(sub)) = key.open_as_backup(&name) else { continue };
+                let path = format!("{prefix}\\{name}");
+                let is_new = sub.get_string("Id").is_some()
+                    && !already.iter().any(|f| f.eq_ignore_ascii_case(&path))
+                    && !files.join(path.trim_start_matches('\\')).try_exists().unwrap_or(true);
+                if is_new {
+                    found.push(path.clone());
+                }
+                folders.push((sub, path));
             }
         }
         found
@@ -2057,6 +2094,16 @@ mod imp {
                 assert!(crate::host::profile_is_shut_out(&hive.root().rights().unwrap(), "S-1-5-21-1-2-3-1001"));
             }
             std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn a_normal_settings_key_is_not_shut_out() {
+            // As a real account's own profile reports it once Windows has resolved
+            // ownership (not the Default template, which still says CREATOR OWNER):
+            // the read of its rights must not itself refuse the account.
+            let sid = "S-1-5-21-1-2-3-1001";
+            let rights = format!("O:BAD:PAI(A;OICI;KR;;;RC)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KA;;;{sid})(A;;KR;;;AC)");
+            assert!(!crate::host::profile_is_shut_out(&rights, sid), "{rights}");
         }
 
         /// Run by the test below, in a process that it kills.
@@ -3860,6 +3907,21 @@ mod start_settings_tests {
     }
 
     #[test]
+    fn an_administrators_task_without_a_file_stays() {
+        // `tasks_without_a_file` finds a task by its registry entry alone
+        // (the cache entry itself is always SYSTEM's, which says nothing
+        // about who made the task); it is only ever turned off or deleted
+        // once `sign_in_task` also says its own Principal is the account's,
+        // whether or not a file backs it.
+        const PROGRAM: &str = "<Exec><Command>x.exe</Command></Exec>";
+        let admins_task = "<Task><Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers><Principals>\
+                            <Principal id=\"Author\"><UserId>admin</UserId><LogonType>InteractiveToken</LogonType></Principal>\
+                            </Principals><Settings><Enabled>true</Enabled></Settings><Actions Context=\"Author\">{PROGRAM}</Actions></Task>"
+            .replace("{PROGRAM}", PROGRAM);
+        assert!(!sign_in_task(&admins_task, |id| id == "apvps_a", |class| class == "{machine}"));
+    }
+
+    #[test]
     fn only_the_accounts_own_sign_in_tasks_are_turned_off() {
         const PROGRAM: &str = "<Exec><Command>x.exe</Command></Exec>";
         let task = |who: &str, logon: &str, on: &str, action: &str| {
@@ -3875,6 +3937,9 @@ mod start_settings_tests {
         assert!(found("anita", "InteractiveToken", "true", PROGRAM));
         assert!(!found("ravi", "InteractiveToken", "true", PROGRAM));
         assert!(!found("anita", "Password", "true", PROGRAM));
+        assert!(!found("anita", "S4U", "true", PROGRAM));
+        // Still runs in the open session without a stored password.
+        assert!(found("anita", "InteractiveTokenOrPassword", "true", PROGRAM));
         assert!(!found("anita", "InteractiveToken", "false", PROGRAM));
         // A component: Windows' own are left, one the account registered is not.
         let component = |class: &str| format!("<ComHandler><ClassId>{class}</ClassId></ComHandler>");
