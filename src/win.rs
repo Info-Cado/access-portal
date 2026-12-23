@@ -545,6 +545,18 @@ impl Key {
         Key::backup(self.0, path)
     }
 
+    /// Read a key below this one: plainly, when that already works, and only
+    /// with backup rights (shared with whatever this thread already holds,
+    /// via [`BackupRestore::begin`]) when a plain read is refused. Never
+    /// creates it: a race with the key's own deletion then looks like "not
+    /// there", not "made anew".
+    pub fn open_read_only_or_backup(&self, name: &str) -> Result<Option<Key>> {
+        match Key::open(self.0, name, false) {
+            ok @ Ok(_) => ok,
+            Err(_) => self.open_as_backup(name),
+        }
+    }
+
     /// [`Key::open_as_backup`] below a key that is always there (HKEY_USERS).
     pub fn backup(parent: reg::HKEY, path: &str) -> Result<Option<Key>> {
         // Not to be read says that it is there.
@@ -570,12 +582,13 @@ impl Key {
             let mut name = [0u16; 256];
             let mut len = name.len() as u32;
             let rc = unsafe { reg::RegEnumKeyExW(self.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
-            if rc == ERROR_NO_MORE_ITEMS {
+            if rc != 0 {
+                // Also ends it on any other error (e.g. the key was deleted
+                // mid-walk): guessing wrong here would mean 100,000 failing
+                // calls instead of stopping at the first one.
                 break;
             }
-            if rc == 0 {
-                names.push(String::from_utf16_lossy(&name[..len as usize]));
-            }
+            names.push(String::from_utf16_lossy(&name[..len as usize]));
         }
         names
     }
@@ -598,7 +611,6 @@ impl Key {
 
     /// The key's owner and permission list (SDDL).
     pub fn rights(&self) -> Result<String> {
-        use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
         let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
         let mut needed = 0u32;
         unsafe { reg::RegGetKeySecurity(self.0, what, null_mut(), &mut needed) };
@@ -608,13 +620,9 @@ impl Key {
         if rc != 0 {
             bail!("reading the rights of a registry key: {}", error_text(rc));
         }
-        let mut text: *mut u16 = null_mut();
-        if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
-            bail!("reading the rights of a registry key: {}", error_text(unsafe { GetLastError() }));
-        }
-        let sddl = unsafe { from_pwstr(text) };
-        unsafe { LocalFree(text.cast()) };
-        Ok(sddl)
+        // Already aligned (it came straight from RegGetKeySecurity); no copy needed.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), needed as usize) };
+        sddl_from_descriptor(bytes).context("reading the rights of a registry key")
     }
 
     fn query(&self, name: &str) -> Option<(u32, Vec<u8>)> {
@@ -1290,6 +1298,42 @@ fn sddl_of(item: &std::fs::File) -> Result<String> {
     let sddl = unsafe { from_pwstr(text) };
     unsafe { LocalFree(text.cast()) };
     Ok(sddl)
+}
+
+/// Validate a raw, self-relative security descriptor (such as a task's own
+/// `SD` registry value, or bytes already read with [`RegGetKeySecurity`])
+/// and convert it to its owner-and-DACL SDDL text. The bytes are copied into
+/// a `u64` buffer first, so the descriptor is aligned whatever the caller's
+/// own buffer was.
+///
+/// [`RegGetKeySecurity`]: windows_sys::Win32::System::Registry::RegGetKeySecurity
+fn sddl_from_descriptor(bytes: &[u8]) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
+    let mut buffer = vec![0u64; bytes.len() / 8 + 1];
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.as_mut_ptr().cast(), bytes.len()) };
+    let descriptor: *mut c_void = buffer.as_mut_ptr().cast();
+    if unsafe { sec::IsValidSecurityDescriptor(descriptor) } == 0 {
+        bail!("not a valid security descriptor");
+    }
+    let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
+    let mut text: *mut u16 = null_mut();
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
+        bail!("converting a security descriptor: {}", error_text(unsafe { GetLastError() }));
+    }
+    let sddl = unsafe { from_pwstr(text) };
+    unsafe { LocalFree(text.cast()) };
+    Ok(sddl)
+}
+
+/// A scheduled task's own rights (SDDL), as it recorded them for itself in
+/// the `"SD"` value of its TaskCache registry entry — not the entry's own
+/// key rights, which are always SYSTEM's and say nothing about who made the
+/// task. `path` is `\Folder\Name`, the same as [`Key::sub_key_names`] builds
+/// it. `None` when the entry, or a valid `"SD"` value on it, is not there.
+pub fn task_own_rights(path: &str) -> Option<String> {
+    const TREE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
+    let key = Key::backup(HKEY_LOCAL_MACHINE, &format!("{TREE}{path}")).ok().flatten()?;
+    sddl_from_descriptor(&key.get_binary("SD")?).ok()
 }
 
 /// The rights of a file or folder (SDDL) and whether it is a read-only file,

@@ -1217,19 +1217,36 @@ mod imp {
         let (mut done, mut refused, mut problems, mut unopened) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let looked = crate::tasks::visit(&candidates, &mut unopened, |task| {
             let path = task.path.clone();
+            let file = files.join(path.trim_start_matches('\\'));
             // A task that cannot be opened is read from its file.
-            let xml = task.xml().unwrap_or_else(|| win::read_as_backup(&files.join(path.trim_start_matches('\\'))));
+            let opened = task.xml();
+            let locked = opened.is_none();
+            let xml = opened.unwrap_or_else(|| win::read_as_backup(&file));
+            let refusal = || {
+                format!(
+                    "The scheduled task {path} of {name} could not be turned off or deleted. Delete it in Task Scheduler, or give the \
+                     person a new Windows account."
+                )
+            };
             match xml {
                 Ok(xml) if !super::sign_in_task(&xml, them, machine) => {}
-                Err(e) => problems.push(format!("Could not read the scheduled task {path}: {e:#}")),
                 Ok(_) if task.turn_off() => done.push(format!("Turned off the account's scheduled task {path}")),
                 // The account can give its task rights that forbid turning it
                 // off; an administrator can still delete it.
                 Ok(_) if task.delete() => done.push(format!("Deleted the account's scheduled task {path}, which could not be turned off")),
-                Ok(_) => refused.push(format!(
-                    "The scheduled task {path} of {name} could not be turned off or deleted. Delete it in Task Scheduler, or give the \
-                     person a new Windows account."
-                )),
+                Ok(_) => refused.push(refusal()),
+                // Locked even to an administrator, and its file is gone too:
+                // only the task's own security descriptor (not the registry
+                // entry's, which is always SYSTEM's) can still show whether
+                // the account made it.
+                Err(e) if locked && !file.try_exists().unwrap_or(true) => match win::task_own_rights(&path) {
+                    Some(sd) if super::account_could_write(&sd, sid) && task.delete() => {
+                        done.push(format!("Deleted the account's scheduled task {path}, which could not be opened or read"));
+                    }
+                    Some(sd) if super::account_could_write(&sd, sid) => refused.push(refusal()),
+                    _ => problems.push(format!("Could not read the scheduled task {path}: {e:#}")),
+                },
+                Err(e) => problems.push(format!("Could not read the scheduled task {path}: {e:#}")),
             }
         });
         if let Err(e) = looked {
@@ -1288,6 +1305,10 @@ mod imp {
     /// account's, the same as for one found by its file.
     fn tasks_without_a_file(files: &std::path::Path, already: &[String]) -> Vec<String> {
         const TREE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
+        // Held once for the whole walk: a nested `Key::backup` then shares it
+        // (by its own thread-local count) instead of toggling the privilege
+        // on every one of the (possibly 500+) entries below.
+        let _rights = win::BackupRestore::begin().ok();
         let Ok(Some(root)) = Key::backup(win::HKEY_LOCAL_MACHINE, TREE) else { return Vec::new() };
         let mut found = Vec::new();
         let mut folders = vec![(root, String::new())];
@@ -1296,11 +1317,13 @@ mod imp {
                 if prefix.is_empty() && name.eq_ignore_ascii_case("Microsoft") {
                     continue;
                 }
-                let Ok(Some(sub)) = key.open_as_backup(&name) else { continue };
+                let Ok(Some(sub)) = key.open_read_only_or_backup(&name) else { continue };
                 let path = format!("{prefix}\\{name}");
                 let is_new = sub.get_string("Id").is_some()
                     && !already.iter().any(|f| f.eq_ignore_ascii_case(&path))
-                    && !files.join(path.trim_start_matches('\\')).try_exists().unwrap_or(true);
+                    // An unreadable folder must not hide a candidate; the
+                    // destructive check later is the one that stays cautious.
+                    && !files.join(path.trim_start_matches('\\')).try_exists().unwrap_or(false);
                 if is_new {
                     found.push(path.clone());
                 }
@@ -2094,16 +2117,6 @@ mod imp {
                 assert!(crate::host::profile_is_shut_out(&hive.root().rights().unwrap(), "S-1-5-21-1-2-3-1001"));
             }
             std::fs::remove_dir_all(dir).unwrap();
-        }
-
-        #[test]
-        fn a_normal_settings_key_is_not_shut_out() {
-            // As a real account's own profile reports it once Windows has resolved
-            // ownership (not the Default template, which still says CREATOR OWNER):
-            // the read of its rights must not itself refuse the account.
-            let sid = "S-1-5-21-1-2-3-1001";
-            let rights = format!("O:BAD:PAI(A;OICI;KR;;;RC)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KA;;;{sid})(A;;KR;;;AC)");
-            assert!(!crate::host::profile_is_shut_out(&rights, sid), "{rights}");
         }
 
         /// Run by the test below, in a process that it kills.
@@ -3918,7 +3931,30 @@ mod start_settings_tests {
                             <Principal id=\"Author\"><UserId>admin</UserId><LogonType>InteractiveToken</LogonType></Principal>\
                             </Principals><Settings><Enabled>true</Enabled></Settings><Actions Context=\"Author\">{PROGRAM}</Actions></Task>"
             .replace("{PROGRAM}", PROGRAM);
-        assert!(!sign_in_task(&admins_task, |id| id == "apvps_a", |class| class == "{machine}"));
+        assert!(!sign_in_task(&admins_task, |id| id == "anita", |class| class == "{machine}"));
+    }
+
+    #[test]
+    fn a_normal_settings_key_is_not_shut_out() {
+        // As a real account's own profile reports it once Windows has resolved
+        // ownership (not the Default template, which still says CREATOR OWNER):
+        // the read of its rights must not itself refuse the account.
+        let sid = "S-1-5-21-1-2-3-1001";
+        let rights = format!("O:BAD:PAI(A;OICI;KR;;;RC)(A;OICI;KA;;;SY)(A;OICI;KA;;;BA)(A;OICI;KA;;;{sid})(A;;KR;;;AC)");
+        assert!(!profile_is_shut_out(&rights, sid), "{rights}");
+    }
+
+    #[test]
+    fn a_fileless_locked_task_is_deleted_only_when_the_account_could_write_it() {
+        // F1: a task whose file is gone AND whose XML cannot even be opened
+        // (locked out an administrator too) is still only ever destroyed
+        // once its own security descriptor shows the account could have
+        // made it; Windows' or another account's stays, left as a problem.
+        let user = "S-1-5-21-1-2-3-1001";
+        let its_own = format!("O:{user}D:PAI(A;;FA;;;{user})(A;;FA;;;SY)");
+        assert!(account_could_write(&its_own, user));
+        let system_and_admins_only = "O:SYG:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)";
+        assert!(!account_could_write(system_and_admins_only, user));
     }
 
     #[test]
