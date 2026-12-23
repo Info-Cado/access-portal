@@ -395,13 +395,20 @@ const PROFILE_LIST: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Profil
 
 /// Whether Windows has a profile entry for this SID (it signed in, or one was made).
 pub fn has_profile(sid: &str) -> bool {
-    matches!(Key::open(reg::HKEY_LOCAL_MACHINE, &format!(r"{PROFILE_LIST}\{sid}"), false), Ok(Some(_)))
+    profile_entry(sid).is_some()
+}
+
+/// The account's profile entry. After a sign-in with a temporary profile the
+/// real one is under `<SID>.bak`, which Windows goes back to by itself.
+fn profile_entry(sid: &str) -> Option<Key> {
+    [format!(r"{PROFILE_LIST}\{sid}.bak"), format!(r"{PROFILE_LIST}\{sid}")]
+        .iter()
+        .find_map(|path| Key::open(reg::HKEY_LOCAL_MACHINE, path, false).ok()?)
 }
 
 /// The account's profile folder (C:\Users\name), from its profile entry.
 pub fn profile_path(sid: &str) -> Option<PathBuf> {
-    let key = Key::open(reg::HKEY_LOCAL_MACHINE, &format!(r"{PROFILE_LIST}\{sid}"), false).ok()??;
-    let raw = key.get_string("ProfileImagePath")?;
+    let raw = profile_entry(sid)?.get_string("ProfileImagePath")?;
     Some(PathBuf::from(expand_env(&raw)))
 }
 
@@ -474,8 +481,21 @@ pub fn expand_env(s: &str) -> String {
 
 pub use reg::{HKEY_LOCAL_MACHINE, HKEY_USERS};
 
-/// An open registry key; closed on drop.
-pub struct Key(reg::HKEY);
+/// An open registry key; closed on drop. One opened as a backup program opens
+/// what is below it the same way (the second field).
+pub struct Key(reg::HKEY, bool);
+
+/// The account's settings are there and cannot be read, even as a backup program.
+#[derive(Debug)]
+pub struct Unreadable;
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the account's settings cannot be read")
+    }
+}
+
+impl std::error::Error for Unreadable {}
 
 impl Drop for Key {
     fn drop(&mut self) {
@@ -492,7 +512,7 @@ impl Key {
         let access = if write { reg::KEY_ALL_ACCESS } else { reg::KEY_READ };
         let rc = unsafe { reg::RegOpenKeyExW(parent, w.as_ptr(), 0, access, &mut key) };
         match rc {
-            0 => Ok(Some(Key(key))),
+            0 => Ok(Some(Key(key, false))),
             ERROR_FILE_NOT_FOUND => Ok(None),
             _ => bail!("opening the registry key {path}: {}", error_text(rc)),
         }
@@ -508,15 +528,101 @@ impl Key {
         if rc != 0 {
             bail!("creating the registry key {path}: {}", error_text(rc));
         }
-        Ok(Key(key))
+        Ok(Key(key, false))
     }
 
     pub fn open_sub(&self, path: &str, write: bool) -> Result<Option<Key>> {
+        if self.1 {
+            return self.open_as_backup(path);
+        }
         Key::open(self.0, path, write)
     }
 
+    /// Open a key below this one to read and change it, whatever its own list
+    /// says (the account can take administrators off it). `None` when it is
+    /// not there.
+    pub fn open_as_backup(&self, path: &str) -> Result<Option<Key>> {
+        Key::backup(self.0, path)
+    }
+
+    /// Read a key below this one: plainly, when that already works, and only
+    /// with backup rights (shared with whatever this thread already holds,
+    /// via [`BackupRestore::begin`]) when a plain read is refused. Never
+    /// creates it: a race with the key's own deletion then looks like "not
+    /// there", not "made anew".
+    pub fn open_read_only_or_backup(&self, name: &str) -> Result<Option<Key>> {
+        match Key::open(self.0, name, false) {
+            ok @ Ok(_) => ok,
+            Err(_) => self.open_as_backup(name),
+        }
+    }
+
+    /// [`Key::open_as_backup`] below a key that is always there (HKEY_USERS).
+    pub fn backup(parent: reg::HKEY, path: &str) -> Result<Option<Key>> {
+        // Not to be read says that it is there.
+        if matches!(Key::open(parent, path, false), Ok(None)) {
+            return Ok(None);
+        }
+        let _rights = BackupRestore::begin()?;
+        let w = wide(path);
+        let mut key: reg::HKEY = null_mut();
+        let rc = unsafe {
+            reg::RegCreateKeyExW(parent, w.as_ptr(), 0, null(), reg::REG_OPTION_BACKUP_RESTORE, reg::KEY_ALL_ACCESS, null(), &mut key, null_mut())
+        };
+        if rc != 0 {
+            bail!("opening the registry key {path}: {}", error_text(rc));
+        }
+        Ok(Some(Key(key, true)))
+    }
+
+    /// The names of the keys directly below this one.
+    pub fn sub_key_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for index in 0..100_000 {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let rc = unsafe { reg::RegEnumKeyExW(self.0, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+            if rc != 0 {
+                // Also ends it on any other error (e.g. the key was deleted
+                // mid-walk): guessing wrong here would mean 100,000 failing
+                // calls instead of stopping at the first one.
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..len as usize]));
+        }
+        names
+    }
+
     pub fn create_sub(&self, path: &str) -> Result<Key> {
-        Key::create(self.0, path)
+        if !self.1 {
+            return Key::create(self.0, path);
+        }
+        let _rights = BackupRestore::begin()?;
+        let w = wide(path);
+        let mut key: reg::HKEY = null_mut();
+        let rc = unsafe {
+            reg::RegCreateKeyExW(self.0, w.as_ptr(), 0, null(), reg::REG_OPTION_BACKUP_RESTORE, reg::KEY_ALL_ACCESS, null(), &mut key, null_mut())
+        };
+        if rc != 0 {
+            bail!("creating the registry key {path}: {}", error_text(rc));
+        }
+        Ok(Key(key, true))
+    }
+
+    /// The key's owner and permission list (SDDL).
+    pub fn rights(&self) -> Result<String> {
+        let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
+        let mut needed = 0u32;
+        unsafe { reg::RegGetKeySecurity(self.0, what, null_mut(), &mut needed) };
+        // u64s, so that the descriptor is aligned.
+        let mut buffer = vec![0u64; needed as usize / 8 + 1];
+        let rc = unsafe { reg::RegGetKeySecurity(self.0, what, buffer.as_mut_ptr().cast(), &mut needed) };
+        if rc != 0 {
+            bail!("reading the rights of a registry key: {}", error_text(rc));
+        }
+        // Already aligned (it came straight from RegGetKeySecurity); no copy needed.
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), needed as usize) };
+        sddl_from_descriptor(bytes).context("reading the rights of a registry key")
     }
 
     fn query(&self, name: &str) -> Option<(u32, Vec<u8>)> {
@@ -633,16 +739,26 @@ impl Key {
 /// switched on: to load and unload another account's settings file, and to
 /// read and change a backup folder's contents however their lists are written.
 /// Only this thread gets them, and only until this is dropped.
-pub struct BackupRestore;
+pub struct BackupRestore(std::marker::PhantomData<*const ()>);
+
+thread_local! {
+    /// How many [`BackupRestore`] this thread holds: they end together, with
+    /// the last one. Ending one would otherwise take the rights from the rest.
+    static HOLDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl BackupRestore {
     pub fn begin() -> Result<Self> {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+        if HOLDING.get() > 0 {
+            HOLDING.set(HOLDING.get() + 1);
+            return Ok(BackupRestore(std::marker::PhantomData));
+        }
         unsafe {
             if sec::ImpersonateSelf(sec::SecurityImpersonation) == 0 {
                 bail!("acting with backup rights: {}", error_text(GetLastError()));
             }
-            let me = BackupRestore; // reverts on any early return
+            let me = BackupRestore(std::marker::PhantomData); // reverts on any early return
             let mut token: HANDLE = null_mut();
             if OpenThreadToken(GetCurrentThread(), sec::TOKEN_ADJUST_PRIVILEGES | sec::TOKEN_QUERY, 1, &mut token) == 0 {
                 bail!("acting with backup rights: {}", error_text(GetLastError()));
@@ -663,6 +779,7 @@ impl BackupRestore {
                     bail!("The portal lacks the backup and restore rights.");
                 }
             }
+            HOLDING.set(1);
             Ok(me)
         }
     }
@@ -688,7 +805,11 @@ pub fn drop_backup_rights() {
 
 impl Drop for BackupRestore {
     fn drop(&mut self) {
-        unsafe { sec::RevertToSelf() };
+        let held = HOLDING.get().saturating_sub(1);
+        HOLDING.set(held);
+        if held == 0 {
+            unsafe { sec::RevertToSelf() };
+        }
     }
 }
 
@@ -702,15 +823,18 @@ pub struct Hive {
 }
 
 impl Hive {
-    /// `None` when the settings file can't be opened.
+    /// `None` when the settings file can't be opened, [`Unreadable`] when it
+    /// is open and its top key is not to be read. Everything is opened as a
+    /// backup program does: the account can take administrators off its keys.
     pub fn open(sid: &str, profile_dir: &Path) -> Result<Option<Hive>> {
-        if let Some(root) = Key::open(HKEY_USERS, sid, true)? {
+        if let Some(root) = Key::backup(HKEY_USERS, sid).context(Unreadable)? {
             return Ok(Some(Hive { root: Some(root), temp: None, _rights: None }));
         }
         let rights = BackupRestore::begin()?;
-        let temp = format!("ap_{sid}");
+        let temp = format!("{LOADED}{}_{sid}", run_token());
+        guard_hives();
         // Left loaded by a run that stopped half way: use it, unload it after.
-        if Key::open(HKEY_USERS, &temp, false)?.is_none() {
+        if matches!(Key::open(HKEY_USERS, &temp, false), Ok(None)) {
             let (t, f) = (wide(&temp), wide_path(&profile_dir.join("NTUSER.DAT")));
             let rc = unsafe { reg::RegLoadKeyW(HKEY_USERS, t.as_ptr(), f.as_ptr()) };
             if rc != 0 {
@@ -719,7 +843,7 @@ impl Hive {
             }
         }
         let mut hive = Hive { root: None, temp: Some(wide(&temp)), _rights: Some(rights) };
-        hive.root = Key::open(HKEY_USERS, &temp, true)?;
+        hive.root = Key::backup(HKEY_USERS, &temp).context(Unreadable)?;
         if hive.root.is_none() {
             return Ok(None);
         }
@@ -750,6 +874,78 @@ impl Drop for Hive {
     }
 }
 
+// A settings file the portal has loaded stays loaded when the portal stops
+// without closing it, and Windows then signs that account in with a temporary
+// profile. So a small second process waits for this one to end and unloads
+// what it left, and each start unloads all there is. (The kind of loading that
+// ends by itself with the process needs the same rights on every key of the
+// file, which an account's settings do not have.)
+
+/// The names the portal loads settings files under start with this.
+const LOADED: &str = "ap_";
+
+/// What this run's own names start with after [`LOADED`], so that its guard
+/// never touches what a later portal loads.
+fn run_token() -> &'static str {
+    static TOKEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+        format!("{}-{}", std::process::id(), started.as_millis())
+    });
+    &TOKEN
+}
+
+/// Unload every settings file a portal left loaded. Returns how many.
+pub fn unload_left_over_hives() -> usize {
+    let mut names = Vec::new();
+    for index in 0..100_000 {
+        let mut name = [0u16; 256];
+        let mut len = name.len() as u32;
+        let rc = unsafe { reg::RegEnumKeyExW(HKEY_USERS, index, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut()) };
+        if rc == ERROR_NO_MORE_ITEMS {
+            break;
+        }
+        let name = String::from_utf16_lossy(&name[..len as usize]);
+        if rc == 0 && name.starts_with(LOADED) {
+            names.push(name);
+        }
+    }
+    let Ok(_rights) = BackupRestore::begin() else { return 0 };
+    names.iter().filter(|name| unsafe { reg::RegUnLoadKeyW(HKEY_USERS, wide(name).as_ptr()) } == 0).count()
+}
+
+/// Start the process that unloads what this one leaves loaded, once. It reads
+/// a pipe from the portal, which ends when the portal does, however it does.
+fn guard_hives() {
+    use std::os::windows::process::CommandExt;
+    static GUARD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+    let mut guard = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(None))) {
+        return;
+    }
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("System32");
+    // Programs by their full names: nothing is looked for elsewhere.
+    let tool = |name: &str| system.join(name).display().to_string();
+    let script = format!(
+        "{find} \"^\" >nul & for /f \"delims=\" %k in ('{reg} query HKU ^| {find} /l /c:\"{LOADED}{token}_\"') do {reg} unload \"%k\"",
+        find = tool("findstr.exe"),
+        reg = tool("reg.exe"),
+        token = run_token(),
+    );
+    let child = std::process::Command::new(tool("cmd.exe"))
+        .raw_arg(format!("/d /s /c \"{script}\""))
+        .current_dir(&system)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(0x0800_0000)
+        .spawn();
+    match child {
+        // The pipe stays open inside the kept child, and nothing is written.
+        Ok(child) => *guard = Some(child),
+        Err(e) => tracing::warn!("starting the guard for loaded settings files: {e}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Sessions (wtsapi32)
 // ---------------------------------------------------------------------------
@@ -762,6 +958,14 @@ pub struct Session {
     /// WTS_CONNECTSTATE_CLASS: 0 active, 4 disconnected, ...
     pub state: u32,
     pub disconnected_secs: u64,
+    /// When it signed in (a Windows file time; 0 when Windows does not say).
+    pub logon_time: i64,
+}
+
+/// Now, as Windows counts time.
+pub fn now_filetime() -> i64 {
+    let since_1970 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() / 100).unwrap_or(0);
+    since_1970 as i64 + 116_444_736_000_000_000
 }
 
 /// Every session with a signed-in user.
@@ -793,11 +997,16 @@ pub fn sessions() -> Vec<Session> {
             } else {
                 0
             };
-            list.push(Session { id: s.SessionId, user, state, disconnected_secs });
+            list.push(Session { id: s.SessionId, user, state, disconnected_secs, logon_time: info.LogonTime });
         }
         wts::WTSFreeMemory(p.cast());
     }
     list
+}
+
+/// Take whoever is looking at a session off it; the session itself stays.
+pub fn disconnect(id: u32) {
+    unsafe { windows_sys::Win32::System::RemoteDesktop::WTSDisconnectSession(null_mut(), id, 1) };
 }
 
 /// Sign a session out; with `wait`, return once it has ended.
@@ -985,6 +1194,274 @@ pub fn protect(path: &Path) -> Result<()> {
         bail!("Could not set the permissions of {} (error {rc}).", path.display());
     }
     Ok(())
+}
+
+/// Move `name` in `folder` out of the way, whatever it is (a file, a folder or
+/// a link), to a free name in the same folder; nothing is deleted or written
+/// over. `None` when there is nothing there. It is renamed through a handle on
+/// the object itself, so a link is moved, never what it points at, and putting
+/// something else there meanwhile changes nothing about what is moved.
+pub fn move_aside(folder: &Path, name: &str) -> Result<Option<PathBuf>> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const REPARSE: u32 = 0x400;
+    let from = folder.join(name);
+    // Whatever permissions the account has put on it.
+    let _rights = BackupRestore::begin()?;
+    let meta = std::fs::symlink_metadata(folder).with_context(|| format!("looking at {}", folder.display()))?;
+    if !meta.is_dir() || meta.file_attributes() & REPARSE != 0 {
+        bail!("{} is not an ordinary folder.", folder.display());
+    }
+    let cannot = || format!("{} cannot be moved away", from.display());
+    let item = match std::fs::OpenOptions::new()
+        .access_mode(fs::DELETE)
+        .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+        .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&from)
+    {
+        Ok(item) => item,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(cannot),
+    };
+    for n in 1..1000 {
+        let to = folder.join(format!("{name}.removed-{n}"));
+        if std::fs::symlink_metadata(&to).is_ok() {
+            continue;
+        }
+        let path = wide_path(&to);
+        let bytes = (path.len() - 1) * 2;
+        let size = std::mem::size_of::<fs::FILE_RENAME_INFO>() + bytes;
+        // u64s, so that the structure is aligned.
+        let mut buffer = vec![0u64; size / 8 + 1];
+        let info = buffer.as_mut_ptr().cast::<fs::FILE_RENAME_INFO>();
+        // Zeroed: no replacing, no root folder.
+        unsafe {
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(path.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(), path.len());
+        }
+        let ok = unsafe { fs::SetFileInformationByHandle(item.as_raw_handle(), fs::FileRenameInfo, info.cast(), size as u32) };
+        if ok != 0 {
+            drop(item);
+            // Something put there again meanwhile would be used by the sign-in.
+            return match std::fs::symlink_metadata(&from) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(to)),
+                _ => Err(anyhow::anyhow!("{} was put there again.", from.display())),
+            };
+        }
+        let error = unsafe { GetLastError() };
+        if std::fs::symlink_metadata(&to).is_err() {
+            bail!("{} ({}).", cannot(), error_text(error));
+        }
+    }
+    bail!("{}: no free name.", cannot())
+}
+
+/// What putting rights back found. An error instead means it could not look.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Repair {
+    Fine,
+    Done,
+    /// Something was wrong and is still wrong.
+    Stuck(String),
+}
+
+/// An object opened for its permissions: itself, not what a link points at.
+fn open_rights(path: &Path, access: u32) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const READ_CONTROL: u32 = 0x0002_0000;
+    std::fs::OpenOptions::new()
+        .access_mode(READ_CONTROL | fs::FILE_READ_ATTRIBUTES | access)
+        .share_mode(fs::FILE_SHARE_READ | fs::FILE_SHARE_WRITE | fs::FILE_SHARE_DELETE)
+        .custom_flags(fs::FILE_FLAG_BACKUP_SEMANTICS | fs::FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// The owner and permission list (SDDL) of an open object.
+fn sddl_of(item: &std::fs::File) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
+    let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
+    let handle = item.as_raw_handle();
+    let mut needed = 0u32;
+    unsafe { sec::GetKernelObjectSecurity(handle, what, null_mut(), 0, &mut needed) };
+    // u64s, so that the descriptor is aligned.
+    let mut buffer = vec![0u64; needed as usize / 8 + 1];
+    if unsafe { sec::GetKernelObjectSecurity(handle, what, buffer.as_mut_ptr().cast(), needed, &mut needed) } == 0 {
+        bail!("{}", error_text(unsafe { GetLastError() }));
+    }
+    let mut text: *mut u16 = null_mut();
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(buffer.as_mut_ptr().cast(), SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
+        bail!("{}", error_text(unsafe { GetLastError() }));
+    }
+    let sddl = unsafe { from_pwstr(text) };
+    unsafe { LocalFree(text.cast()) };
+    Ok(sddl)
+}
+
+/// Validate a raw, self-relative security descriptor (such as a task's own
+/// `SD` registry value, or bytes already read with [`RegGetKeySecurity`])
+/// and convert it to its owner-and-DACL SDDL text. The bytes are copied into
+/// a `u64` buffer first, so the descriptor is aligned whatever the caller's
+/// own buffer was.
+///
+/// [`RegGetKeySecurity`]: windows_sys::Win32::System::Registry::RegGetKeySecurity
+fn sddl_from_descriptor(bytes: &[u8]) -> Result<String> {
+    use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
+    // A self-relative descriptor's fixed header alone is this big; shorter
+    // means corrupt or truncated, and IsValidSecurityDescriptor must never be
+    // asked to read past the end of a buffer this small.
+    const SECURITY_DESCRIPTOR_MIN_LENGTH: usize = 20;
+    if bytes.len() < SECURITY_DESCRIPTOR_MIN_LENGTH {
+        bail!("not a valid security descriptor: only {} bytes", bytes.len());
+    }
+    let mut buffer = vec![0u64; bytes.len() / 8 + 1];
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.as_mut_ptr().cast(), bytes.len()) };
+    let descriptor: *mut c_void = buffer.as_mut_ptr().cast();
+    if unsafe { sec::IsValidSecurityDescriptor(descriptor) } == 0 {
+        bail!("not a valid security descriptor");
+    }
+    let what = sec::OWNER_SECURITY_INFORMATION | sec::DACL_SECURITY_INFORMATION;
+    let mut text: *mut u16 = null_mut();
+    if unsafe { ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, SDDL_REVISION_1, what, &mut text, null_mut()) } == 0 {
+        bail!("converting a security descriptor: {}", error_text(unsafe { GetLastError() }));
+    }
+    let sddl = unsafe { from_pwstr(text) };
+    unsafe { LocalFree(text.cast()) };
+    Ok(sddl)
+}
+
+/// A scheduled task's own rights (SDDL), as it recorded them for itself in
+/// the `"SD"` value of its TaskCache registry entry — not the entry's own
+/// key rights, which are always SYSTEM's and say nothing about who made the
+/// task. `path` is `\Folder\Name`, the same as [`Key::sub_key_names`] builds
+/// it. `None` when the entry, or a valid `"SD"` value on it, is not there.
+pub fn task_own_rights(path: &str) -> Option<String> {
+    const TREE: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree";
+    let key = Key::backup(HKEY_LOCAL_MACHINE, &format!("{TREE}{path}")).ok().flatten()?;
+    sddl_from_descriptor(&key.get_binary("SD")?).ok()
+}
+
+/// The rights of a file or folder (SDDL) and whether it is a read-only file,
+/// read the way a backup program reads; `None` when it is not there. Nothing is
+/// changed.
+pub fn security_of(path: &Path) -> Result<Option<(String, bool)>> {
+    use std::os::windows::fs::MetadataExt;
+    let _rights = BackupRestore::begin()?;
+    let cannot = || format!("reading the rights of {}", path.display());
+    let item = match open_rights(path, 0) {
+        Ok(item) => item,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(cannot),
+    };
+    let meta = item.metadata().with_context(cannot)?;
+    let read_only = !meta.is_dir() && meta.file_attributes() & 0x1 != 0;
+    Ok(Some((sddl_of(&item).with_context(cannot)?, read_only)))
+}
+
+/// The text of a file, read the way a backup program reads. Task files are
+/// UTF-16.
+pub fn read_as_backup(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let _rights = BackupRestore::begin()?;
+    let cannot = || format!("reading {}", path.display());
+    let mut bytes = Vec::new();
+    open_rights(path, 0x1).with_context(cannot)?.take(1 << 20).read_to_end(&mut bytes).with_context(cannot)?;
+    Ok(match bytes.strip_prefix(&[0xFF, 0xFE]) {
+        Some(wide) => String::from_utf16_lossy(&wide.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<_>>()),
+        None => String::from_utf8_lossy(&bytes).into_owned(),
+    })
+}
+
+/// Where an open object really is.
+fn handle_path(item: &std::fs::File) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    let mut buffer = vec![0u16; 32_768];
+    let n = unsafe { fs::GetFinalPathNameByHandleW(item.as_raw_handle(), buffer.as_mut_ptr(), buffer.len() as u32, 0) };
+    if n == 0 || n as usize >= buffer.len() {
+        bail!("{}", error_text(unsafe { GetLastError() }));
+    }
+    Ok(String::from_utf16_lossy(&buffer[..n as usize]))
+}
+
+/// Give SYSTEM, Administrators and the account `sid` their rights on `relative` in the profile
+/// folder again, and take "read only" off a file. Only the very object Windows
+/// uses is changed: a link, a junction on the way or a file with a second name
+/// could lead these rights anywhere on the computer, so they are left alone.
+pub fn repair_access(profile: &Path, relative: &str, sid: &str) -> Result<Repair> {
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Storage::FileSystem as fs;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const REPARSE: u32 = 0x400;
+    const READONLY: u32 = 0x1;
+    let _rights = BackupRestore::begin()?;
+    let path = if relative.is_empty() { profile.to_path_buf() } else { profile.join(relative) };
+    let cannot = || format!("putting the rights of {} back", path.display());
+    let item = match open_rights(&path, WRITE_DAC | fs::FILE_WRITE_ATTRIBUTES) {
+        Ok(item) => item,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Repair::Fine),
+        Err(e) => return Err(e).with_context(cannot),
+    };
+    let meta = item.metadata().with_context(cannot)?;
+    let sddl = sddl_of(&item).with_context(cannot)?;
+    let read_only = !meta.is_dir() && meta.file_attributes() & READONLY != 0;
+    let after = crate::host::repaired_rights(&sddl, sid, meta.is_dir());
+    if !read_only && after.is_none() {
+        return Ok(Repair::Fine);
+    }
+    let handle = item.as_raw_handle();
+    let mut facts: fs::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { fs::GetFileInformationByHandle(handle, &mut facts) } == 0 {
+        bail!("{}: {}", cannot(), error_text(unsafe { GetLastError() }));
+    }
+    let root = open_rights(profile, 0).with_context(cannot)?;
+    let mut expected = handle_path(&root).with_context(cannot)?;
+    if !relative.is_empty() {
+        expected = format!(r"{expected}\{relative}");
+    }
+    if meta.file_attributes() & REPARSE != 0
+        || (!meta.is_dir() && facts.nNumberOfLinks != 1)
+        || !handle_path(&item).with_context(cannot)?.eq_ignore_ascii_case(&expected)
+    {
+        return Ok(Repair::Stuck(format!("{} is not the file Windows uses (a link), so it was left alone.", path.display())));
+    }
+    if read_only {
+        // Zeroed times are left as they are.
+        let mut basic: fs::FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+        basic.FileAttributes = (meta.file_attributes() & !READONLY) | fs::FILE_ATTRIBUTE_ARCHIVE;
+        let size = std::mem::size_of_val(&basic) as u32;
+        if unsafe { fs::SetFileInformationByHandle(handle, fs::FileBasicInfo, std::ptr::addr_of!(basic).cast(), size) } == 0 {
+            return Ok(Repair::Stuck(format!("{}: {}", cannot(), error_text(unsafe { GetLastError() }))));
+        }
+    }
+    let Some(after) = after else { return Ok(Repair::Done) };
+    let after = wide(&after);
+    let mut sd: sec::PSECURITY_DESCRIPTOR = null_mut();
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(after.as_ptr(), SDDL_REVISION_1, &mut sd, null_mut()) } == 0 {
+        return Ok(Repair::Stuck(cannot()));
+    }
+    let ok = unsafe { sec::SetKernelObjectSecurity(handle, sec::DACL_SECURITY_INFORMATION, sd) };
+    let error = unsafe { GetLastError() };
+    unsafe { LocalFree(sd) };
+    Ok(if ok == 0 { Repair::Stuck(format!("{}: {}", cannot(), error_text(error))) } else { Repair::Done })
+}
+
+/// The SID an account name stands for, however it is written.
+pub fn sid_of(name: &str) -> Option<String> {
+    let w = wide(name);
+    let mut sid = [0u64; 16];
+    let mut domain = [0u16; 256];
+    let (mut n, mut d) = (std::mem::size_of_val(&sid) as u32, domain.len() as u32);
+    let mut usage = 0;
+    let ok = unsafe { sec::LookupAccountNameW(null(), w.as_ptr(), sid.as_mut_ptr().cast(), &mut n, domain.as_mut_ptr(), &mut d, &mut usage) };
+    if ok == 0 {
+        return None;
+    }
+    unsafe { sid_to_string(sid.as_mut_ptr().cast()) }
 }
 
 /// A folder's own permission list, as far as the portal cares about it.

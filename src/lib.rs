@@ -30,6 +30,8 @@ pub mod progress;
 mod rdp;
 mod settings;
 mod sound;
+#[cfg(windows)]
+mod tasks;
 mod textprint;
 mod tiles;
 mod transport;
@@ -149,9 +151,27 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         .await
         .context("updating the database")?;
 
+    // Before anything signs in: a settings file left open would give its
+    // account a temporary profile.
+    host::unload_left_over_settings().await;
+
     // Restricted accounts of an earlier version move to the current launcher.
-    let accounts = db::list_users(&pool).await?.into_iter().map(|u| u.win_username).collect();
-    tokio::spawn(host::update_launcher(accounts));
+    let users = db::list_users(&pool).await?;
+    // With the program the portal has for each: what an account's own settings
+    // name is not taken on trust.
+    let mut accounts = Vec::new();
+    for user in &users {
+        accounts.push((user.win_username.clone(), api::launch_of(&pool, &user.win_username).await?));
+    }
+    let activity_log = pool.clone();
+    tokio::spawn(async move {
+        for (name, detail) in host::update_launcher(accounts).await {
+            activity::log(&activity_log, None, &name, "restriction", &detail, "this computer").await;
+        }
+        for user in users {
+            activity::prepare_sign_in(&activity_log, Some(user.id), &user.username, &user.win_username, "this computer").await;
+        }
+    });
 
     // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
     tokio::task::spawn_blocking(host::tune_remote_desktop);
