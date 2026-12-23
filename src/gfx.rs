@@ -1169,8 +1169,8 @@ impl DvcClientProcessor for Channel {}
 // ---------------------------------------------------------------------------
 
 const ZGFX_HISTORY_SIZE: usize = 2_500_000;
-const ZGFX_MAX_SEG_OUT: usize = 64 * 1024 * 1024;
-const ZGFX_MAX_TOTAL_OUT: usize = 256 * 1024 * 1024;
+const ZGFX_MAX_SEG_OUT: usize = 32 * 1024 * 1024;
+const ZGFX_MAX_TOTAL_OUT: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 struct ZgfxLut {

@@ -153,8 +153,13 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
     let accounts = db::list_users(&pool).await?.into_iter().map(|u| u.win_username).collect();
     tokio::spawn(host::update_launcher(accounts));
 
-    // Windows-side settings for smooth sessions (GPU encoding, 60 fps).
-    tokio::task::spawn_blocking(host::tune_remote_desktop);
+    // Windows-side settings for smooth sessions (GPU encoding, 60 fps) and
+    // cleanup of any leftover portal-managed ImageQuality=1 from a prior crash.
+    // Wait for it before accepting connections so startup cleanup cannot race
+    // an early exact-mode session.
+    if let Err(e) = tokio::task::spawn_blocking(host::tune_remote_desktop).await {
+        tracing::warn!("tuning remote desktop settings failed: {e:#}");
+    }
 
     // A Windows update can leave Remote Desktop listening to nobody. Tried again
     // later: the network may not be up yet, or somebody may be connected.
