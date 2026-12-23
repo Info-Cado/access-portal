@@ -1235,11 +1235,13 @@ mod imp {
                 // off; an administrator can still delete it.
                 Ok(_) if task.delete() => done.push(format!("Deleted the account's scheduled task {path}, which could not be turned off")),
                 Ok(_) => refused.push(refusal()),
-                // Locked even to an administrator, and its file is gone too:
-                // only the task's own security descriptor (not the registry
-                // entry's, which is always SYSTEM's) can still show whether
-                // the account made it.
-                Err(e) if locked && !file.try_exists().unwrap_or(true) => match win::task_own_rights(&path) {
+                // Locked even to an administrator, and reading its file (with
+                // backup rights, above) also failed, whether because it is
+                // gone or because even that could not read it: only the
+                // task's own security descriptor (not the registry entry's,
+                // which is always SYSTEM's) can still show whether the
+                // account made it.
+                Err(e) if locked => match win::task_own_rights(&path) {
                     Some(sd) if super::account_could_write(&sd, sid) && task.delete() => {
                         done.push(format!("Deleted the account's scheduled task {path}, which could not be opened or read"));
                     }

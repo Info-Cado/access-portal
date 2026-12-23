@@ -1309,6 +1309,13 @@ fn sddl_of(item: &std::fs::File) -> Result<String> {
 /// [`RegGetKeySecurity`]: windows_sys::Win32::System::Registry::RegGetKeySecurity
 fn sddl_from_descriptor(bytes: &[u8]) -> Result<String> {
     use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1};
+    // A self-relative descriptor's fixed header alone is this big; shorter
+    // means corrupt or truncated, and IsValidSecurityDescriptor must never be
+    // asked to read past the end of a buffer this small.
+    const SECURITY_DESCRIPTOR_MIN_LENGTH: usize = 20;
+    if bytes.len() < SECURITY_DESCRIPTOR_MIN_LENGTH {
+        bail!("not a valid security descriptor: only {} bytes", bytes.len());
+    }
     let mut buffer = vec![0u64; bytes.len() / 8 + 1];
     unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer.as_mut_ptr().cast(), bytes.len()) };
     let descriptor: *mut c_void = buffer.as_mut_ptr().cast();
