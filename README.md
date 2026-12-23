@@ -70,7 +70,9 @@ per connection based on the Windows account's mode:
   `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1` first, sets
   `ImageQuality = 1` if absent, and removes both as soon as Windows confirms
   graphics capabilities, or on connect failure or the bounded 10 s hold timeout
-  (which covers both RDP connect/sign-in and graphics confirmation). Concurrent
+  (which covers both RDP connect/sign-in and graphics confirmation for exact
+  starts; Full desktop H.264 connects are not cut off at 10 s once past the
+  gate). Concurrent
   exact starts share the gate; a Full desktop H.264 start waits up to 12 s until
   `ImageQuality` is gone and fails cleanly to retry if the gate times out rather
   than connecting while `ImageQuality = 1` may still be set. An existing

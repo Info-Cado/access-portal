@@ -793,9 +793,21 @@ async fn connect(
     Ok((result, framed, clip_rx, gfx_shared, sound_rx, devices))
 }
 
-/// Run `fut` bounded by the remaining `ImageQuality` gate hold duration when a
-/// gate guard is held, so a hanging TLS/CredSSP/RDP connect always drops the
-/// guard and removes `ImageQuality = 1` within `GATE_HOLD_TIMEOUT`.
+/// Compute the remaining `connect()` timeout under the `ImageQuality` gate:
+/// only exact-mode starts (`egfx_lossless == true`) set `ImageQuality = 1` and
+/// are bounded to `GATE_HOLD_TIMEOUT`; Full desktop H.264 starts keep `main`'s
+/// unbounded connect once past `enter_h264`.
+fn connect_gate_limit(egfx_lossless: bool, hold_elapsed: Option<Duration>) -> Option<Duration> {
+    if egfx_lossless {
+        hold_elapsed.map(|elapsed| GATE_HOLD_TIMEOUT.saturating_sub(elapsed))
+    } else {
+        None
+    }
+}
+
+/// Run `fut` bounded by the remaining `ImageQuality` gate hold duration when an
+/// exact-mode gate guard is held, so a hanging TLS/CredSSP/RDP connect always
+/// drops the guard and removes `ImageQuality = 1` within `GATE_HOLD_TIMEOUT`.
 async fn run_under_gate_hold<T, F>(
     remaining: Option<Duration>,
     username: &str,
@@ -913,9 +925,10 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
             egfx_lossless
         );
         let prints = target.files_dir.as_deref().map(crate::print::Connection::new);
-        let connect_limit = start_guard
-            .as_ref()
-            .map(|g| GATE_HOLD_TIMEOUT.saturating_sub(g.hold_elapsed()));
+        let connect_limit = connect_gate_limit(
+            egfx_lossless,
+            start_guard.as_ref().map(|g| g.hold_elapsed()),
+        );
         let connected = run_under_gate_hold(
             connect_limit,
             &target.username,
@@ -4280,6 +4293,25 @@ mod tests {
         // Once the aborted exact connect drops its guard, H.264 enters immediately.
         let h264 = gate.enter_h264(Duration::from_millis(200)).await;
         assert!(h264.is_some(), "H.264 must enter cleanly once hanging exact guard drops");
+    }
+
+    #[tokio::test]
+    async fn h264_connect_is_not_bounded_by_exact_gate_hold_limit() {
+        // Exact starts bound connect() to the remaining GATE_HOLD_TIMEOUT.
+        assert_eq!(
+            connect_gate_limit(true, Some(Duration::from_secs(3))),
+            Some(GATE_HOLD_TIMEOUT - Duration::from_secs(3))
+        );
+        // Full desktop H.264 starts never set ImageQuality=1 and keep main's unbounded connect.
+        assert_eq!(connect_gate_limit(false, Some(Duration::from_secs(12))), None);
+
+        let lim = connect_gate_limit(false, Some(Duration::from_secs(12)));
+        let res = run_under_gate_hold(lim, "fulluser", async {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok::<&str, anyhow::Error>("connected")
+        })
+        .await;
+        assert_eq!(res.unwrap(), "connected");
     }
 
     #[tokio::test]
