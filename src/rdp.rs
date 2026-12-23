@@ -2721,7 +2721,7 @@ async fn session(
                 let p = tiles.as_mut().map(Tiles::take_profile).unwrap_or_default();
                 let mode = if gfx_lossless { "exact" } else { "tiles" };
                 let win_dec_ms = if gfx_lossless {
-                    gfx.as_ref().map_or(0.0, |g| g.lock().unwrap().stats.decode_us as f64 / 1000.0)
+                    gfx.as_ref().map_or(0.0, |g| std::mem::take(&mut g.lock().unwrap().stage_decode_us) as f64 / 1000.0)
                 } else {
                     tstat.win_dec_us as f64 / 1000.0
                 };

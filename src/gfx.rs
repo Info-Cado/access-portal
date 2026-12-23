@@ -77,7 +77,6 @@ pub struct StreamStats {
     pub planar_bytes: usize,
     pub clear_bytes: usize,
     pub w2s2_bytes: usize,
-    pub decode_us: u64,
 }
 
 struct SurfaceBuf {
@@ -648,6 +647,8 @@ pub struct Shared {
     pub saw_lossy_codec: Option<&'static str>,
     /// Per-stream byte breakdown since the last diagnostic report.
     pub stats: StreamStats,
+    /// Cumulative lossless decode time (us) read and reset exclusively by `session stage`.
+    pub stage_decode_us: u64,
 }
 
 pub type SharedRef = Arc<Mutex<Shared>>;
@@ -1153,7 +1154,7 @@ impl DvcProcessor for Channel {
         for pdu in pdus {
             self.handle(pdu)?;
         }
-        self.shared.lock().unwrap().stats.decode_us += t0.elapsed().as_micros() as u64;
+        self.shared.lock().unwrap().stage_decode_us += t0.elapsed().as_micros() as u64;
         // Frame acknowledgements are sent by the session loop for backpressure.
         Ok(Vec::new())
     }
