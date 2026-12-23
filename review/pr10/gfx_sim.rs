@@ -436,7 +436,8 @@ fn review_gfx_remaps_and_midframe() {
 }
 
 /// A surface already on the output is mapped again at another place: its old
-/// place changes (the surfaces under it show again) but is not reported dirty.
+/// place changes (the surfaces under it show again). Round 5 (bee2302): not
+/// reported dirty (S-a). Since c315c0b: reported dirty; this test checks the fix.
 #[test]
 fn review_gfx_remap_moves() {
     let mut tot = GfxOut::default();
@@ -465,5 +466,6 @@ fn review_gfx_remap_moves() {
     let in_dirty = f.dirty.iter().any(|d| d.left <= 4 && d.right >= 4 && d.top <= 4 && d.bottom >= 4);
     eprintln!("after the move, (4,4) is {:?}, reported dirty: {in_dirty}", &data[p..p + 3]);
     assert_eq!(&data[p..p + 3], &[255, 255, 255]);
-    assert!(!in_dirty, "fixed: the old place is now reported dirty");
+    assert!(in_dirty, "the old place of a moved surface must be reported dirty");
+    assert_eq!((tot.undirty_frames, tot.wrong_frames), (0, 0), "{tot:?}");
 }

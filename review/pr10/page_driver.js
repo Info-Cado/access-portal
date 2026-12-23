@@ -44,23 +44,30 @@ Ctx.prototype.drawImage = function (src, a, b, cw, ch, dx, dy, dw, dh) {
     process.stderr.write("watch " + Date.now() % 100000 + " " + (src.video ? "VIDEO" : sd === c.data ? "COPY-same" : src.ctx ? "COPY-via-tmp/surf" : "TILE") +
       " dst " + [x, y, w, h] + " src " + [sx, sy] + " from " + (sx + WATCH[0] - x) + "," + (sy + WATCH[1] - y) + " val " + [snap[s], snap[s + 1], snap[s + 2]] + "\n");
   }
+  const srcWho = src.ctx ? (sd === c.data ? Int32Array.from(src.ctx.c.who) : src.ctx.c.who) : null;
+  const label = src.video ? -(1000000 + (src.block || 0) * 1000 + ((curVideoSeq.get(src) || 0) % 1000)) : (src.batch || curBatch);
   for (let r = 0; r < h; r++) {
     const yy = y + r, ys = sy + r; if (yy < 0 || yy >= c.height || ys < 0 || ys >= src.height) continue;
     for (let k = 0; k < w; k++) {
       const xx = x + k, xs = sx + k; if (xx < 0 || xx >= c.width || xs < 0 || xs >= sw) continue;
       const s = (ys * sw + xs) * 3, d = (yy * c.width + xx) * 3;
       c.data[d] = snap[s]; c.data[d + 1] = snap[s + 1]; c.data[d + 2] = snap[s + 2];
+      c.who[yy * c.width + xx] = srcWho ? srcWho[ys * sw + xs] : label;
     }
   }
 };
 Ctx.prototype.fillRect = function (x, y, w, h) {
   const m = /rgb\((\d+),(\d+),(\d+)\)/.exec(this.fillStyle), c = this.c;
   for (let r = Math.max(0, y); r < Math.min(y + h, c.height); r++)
-    for (let k = Math.max(0, x); k < Math.min(x + w, c.width); k++) { const d = (r * c.width + k) * 3; c.data[d] = +m[1]; c.data[d + 1] = +m[2]; c.data[d + 2] = +m[3]; }
+    for (let k = Math.max(0, x); k < Math.min(x + w, c.width); k++) { const d = (r * c.width + k) * 3; c.data[d] = +m[1]; c.data[d + 1] = +m[2]; c.data[d + 2] = +m[3]; c.who[r * c.width + k] = curBatch; }
 };
-function Canvas() { this._w = 0; this._h = 0; this.data = new Uint8Array(0); this.ctx = new Ctx(this); this.style = {}; }
-Object.defineProperty(Canvas.prototype, "width", { get() { return this._w; }, set(v) { this._w = v; this.data = new Uint8Array(this._w * this._h * 3); } });
-Object.defineProperty(Canvas.prototype, "height", { get() { return this._h; }, set(v) { this._h = v; this.data = new Uint8Array(this._w * this._h * 3); } });
+function Canvas() { this._w = 0; this._h = 0; this.data = new Uint8Array(0); this.who = new Int32Array(0); this.ctx = new Ctx(this); this.style = {}; }
+Object.defineProperty(Canvas.prototype, "width", { get() { return this._w; }, set(v) { this._w = v; this.data = new Uint8Array(this._w * this._h * 3); this.who = new Int32Array(this._w * this._h); } });
+Object.defineProperty(Canvas.prototype, "height", { get() { return this._h; }, set(v) { this._h = v; this.data = new Uint8Array(this._w * this._h * 3); this.who = new Int32Array(this._w * this._h); } });
+let curBatch = 0;
+const curVideoSeq = new WeakMap();
+const events = [];
+function ev(s) { events.push(Date.now() % 100000 + " " + s); if (events.length > 60) events.shift(); }
 Canvas.prototype.getContext = function () { return this.ctx; };
 Canvas.prototype.focus = function () {};
 
@@ -69,6 +76,7 @@ function rawImage(bytes) {
   return { width: w, height: h, data: bytes.subarray(4), close() { this.closed = true; } };
 }
 const stats = { decodes: 0, failed: 0 };
+let lastBlock = -1;
 const canvas = new Canvas();
 const env = {
   canvas, ctx: canvas.ctx,
@@ -76,23 +84,25 @@ const env = {
   Blob: function (parts) { this.bytes = Uint8Array.from(parts[0]); },
   createImageBitmap: function (blob) {
     stats.decodes++;
+    const tag = curBatch;
     const fail = failEvery > 0 && rnd() < 1 / failEvery;
     return new Promise((res, rej) => setTimeout(() => {
       if (fail) { stats.failed++; return rej(new Error("decode failed")); }
-      res(rawImage(blob.bytes));
+      const im = rawImage(blob.bytes); im.batch = tag; res(im);
     }, Math.floor(rnd() * 4) + DECODE_MS));
   },
   VideoDecoder: function (o) {
-    this.state = "configured";
+    this.state = "configured"; this.block = lastBlock;
     this.configure = function () {};
     this.close = function () { this.state = "closed"; };
     const self = this;
     let q = Promise.resolve();   // real decoders output in decode order
     this.decode = function (chunk) {
-      q = q.then(() => sleep(Math.floor(rnd() * 6))).then(() => { if (self.state !== "closed") { const f = rawImage(chunk.data); f.video = true; o.output(f); } });
+      const vseq = chunk.timestamp / 33000, blk = self.block;
+      q = q.then(() => sleep(Math.floor(rnd() * 6))).then(() => { if (self.state !== "closed") { const f = rawImage(chunk.data); f.video = true; f.block = blk; curVideoSeq.set(f, vseq); ev("video out block " + blk + " seq " + vseq); o.output(f); } });
     };
   },
-  EncodedVideoChunk: function (o) { this.type = o.type; this.data = o.data; },
+  EncodedVideoChunk: function (o) { this.type = o.type; this.data = o.data; this.timestamp = o.timestamp; },
   requestAnimationFrame: (f) => setTimeout(f, 1 + Math.floor(rnd() * 8)),
   out: (m) => process.stdout.write(JSON.stringify(m) + "\n"),
 };
@@ -109,7 +119,7 @@ const factory = new Function("env", `
     onBinary: onBinary, vstart: vstart, vstop: vstop,
     size: function (w, h) { draw = draw.then(function () { canvas.width = w; canvas.height = h; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tilePresented = false; clearTileCache(); cellSeq = {}; }); },
     idle: function () { return draw; },
-    decoders: function () { return window.__video(); },
+    decoders: function () { return window.__video ? window.__video() : Object.keys(decoders).map(function (b) { return { b: +b }; }); },
     surf: function () { return tileSurf ? tileSurf.canvas.data : new Uint8Array(0); },
   };`);
 const page = factory(env);
@@ -134,9 +144,10 @@ function handle(kind, body) {
     vstats.packets++;
     if (!page.decoders().some((d) => d.b === body[1])) vstats.orphan++;
   }
-  if (kind === 1 || kind === 4) { page.onBinary(ab(body)); return; }
-  if (kind === 3) { const u = (i) => body.readUInt16LE(i * 2); page.vstart(u(0), u(1), u(2), u(3), u(4), u(5)); return; }
-  if (kind === 5) { page.vstop(body.readUInt16LE(0)); return; }
+  if (kind === 1) { const sq = body.readUInt32LE(1); ev("batch in " + sq + " flags " + body[7]); curBatch = sq; page.onBinary(ab(body)); return; }
+  if (kind === 4) { ev("vpkt block " + body[1] + " seq " + body.readUInt32LE(4)); page.onBinary(ab(body)); return; }
+  if (kind === 3) { const u = (i) => body.readUInt16LE(i * 2); ev("vstart " + u(0) + " at " + u(2) + "," + u(3)); lastBlock = u(0); page.vstart(u(0), u(1), u(2), u(3), u(4), u(5)); return; }
+  if (kind === 5) { ev("vstop " + body.readUInt16LE(0)); page.vstop(body.readUInt16LE(0)); return; }
   if (kind === 6) { page.size(body.readUInt16LE(0), body.readUInt16LE(2)); return; }
   if (kind === 2) {
     queue = queue.then(async () => {
@@ -149,7 +160,7 @@ function handle(kind, body) {
           if (body[i] !== canvas.data[i] || body[i + 1] !== canvas.data[i + 1] || body[i + 2] !== canvas.data[i + 2]) { n++; if (first < 0) first = i / 3; }
           if (sd.length && (body[i] !== sd[i] || body[i + 1] !== sd[i + 1] || body[i + 2] !== sd[i + 2])) ns++;
         }
-        if (n) diff = { px: n, surfPx: ns, x: first % canvas.width, y: Math.floor(first / canvas.width),
+        if (n) diff = { px: n, surfPx: ns, x: first % canvas.width, y: Math.floor(first / canvas.width), who: canvas.who[first], events: events.slice(-40),
           page: Array.from(canvas.data.subarray(first * 3, first * 3 + 3)), want: Array.from(body.subarray(first * 3, first * 3 + 3)) };
       }
       process.stderr.write("video packets " + vstats.packets + " dropped (no decoder on the page while the server streams) " + vstats.orphan + "\n");

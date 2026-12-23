@@ -321,6 +321,11 @@ struct Sim {
     next_block: u16,
     out: Out,
     last_ops: std::collections::VecDeque<String>,
+    /// REVIEW_WD=1: model rdp.rs StallWatchdog and an unreliable answer path:
+    /// acks are lost (5 %), repeated (5 %), and at random moments the server
+    /// clears in_flight and calls reset_cache_and_repaint while batches are
+    /// still unprocessed on the page (late acks for them come back afterwards).
+    wd: Option<StdRng>,
 }
 
 impl Sim {
@@ -331,8 +336,14 @@ impl Sim {
     fn pump(&mut self, block: bool) {
         loop {
             let m = if block {
-                match self.drv.rx.recv_timeout(Duration::from_secs(20)) {
+                let wait = if self.wd.is_some() { Duration::from_millis(400) } else { Duration::from_secs(20) };
+                match self.drv.rx.recv_timeout(wait) {
                     Ok(m) => m,
+                    Err(_) if self.wd.is_some() => {
+                        // lost acks: the watchdog fires
+                        self.watchdog();
+                        return;
+                    }
                     Err(_) => panic!("page stopped answering (seq {} acked {})", self.seq, self.acked),
                 }
             } else {
@@ -342,19 +353,40 @@ impl Sim {
                 }
             };
             if let Msg::Ack { n, bad } = m {
-                if bad {
-                    self.out.repairs += 1;
-                    self.tiles.reset_cache_and_repaint();
+                let times = match self.wd.as_mut() {
+                    Some(r) => {
+                        let x: f64 = r.gen();
+                        if !bad && x < 0.05 { 0 } else if x > 0.95 { 2 } else { 1 } // lost / repeated
+                    }
+                    None => 1,
+                };
+                for _ in 0..times {
+                    if bad {
+                        self.out.repairs += 1;
+                        self.tiles.reset_cache_and_repaint();
+                        // c315c0b: a bad ack also clears in_flight
+                        if self.wd.is_some() {
+                            self.acked = self.seq;
+                        }
+                    }
+                    if n <= self.seq && n > self.acked {
+                        self.acked = n;
+                    }
+                    self.in_flight = self.seq - self.acked;
                 }
-                if n <= self.seq && n > self.acked {
-                    self.acked = n;
-                }
-                self.in_flight = self.seq - self.acked;
             }
             if block {
                 return;
             }
         }
+    }
+
+    fn watchdog(&mut self) {
+        self.out.repairs += 1;
+        self.note(format!("watchdog at seq {}", self.seq));
+        self.acked = self.seq;
+        self.in_flight = 0;
+        self.tiles.reset_cache_and_repaint();
     }
 
     /// What rdp.rs send_pending! does: video packets for active blocks, then
@@ -375,6 +407,9 @@ impl Sim {
         let skip: Vec<InclusiveRectangle> = self.video.iter().map(|v| v.1.clone()).collect();
         for _ in 0..max {
             self.pump(false);
+            if self.wd.as_mut().is_some_and(|r| r.gen_bool(0.02)) {
+                self.watchdog();
+            }
             let t = &self.tiles;
             let refine = still && !t.has_dirty() && !t.needs_present() && t.has_lossy() && self.in_flight == 0;
             if self.in_flight >= 4 || !(t.has_dirty() || t.needs_present() || refine) {
@@ -474,6 +509,7 @@ fn run_with(drv: Driver, seed: u64, lan: bool, steps: usize) -> Out {
         w, h,
         tiles: Tiles::new(w as u16, h as u16, frame.len(), lan),
         frame, drv, seq: 0, acked: 0, in_flight: 0, video: Vec::new(), next_block: 0, out: Out::default(), last_ops: Default::default(),
+        wd: std::env::var("REVIEW_WD").ok().map(|_| StdRng::seed_from_u64(seed ^ 0x5eed)),
     };
     sim.drv.put(6, &[(w as u16).to_le_bytes(), (h as u16).to_le_bytes()].concat());
     sim.tiles.mark(&rect(0, 0, w, h));
@@ -592,7 +628,7 @@ fn run_with(drv: Driver, seed: u64, lan: bool, steps: usize) -> Out {
             }
         }
         // Motion blocks start and stop (tile aligned).
-        if rng.gen_bool(0.04) && sim.video.len() < 2 {
+        if rng.gen_bool(0.04) && sim.video.len() < 2 && std::env::var("REVIEW_NO_VIDEO").is_err() {
             let (tx, ty) = (rng.gen_range(0..w / 256), rng.gen_range(0..h / 256));
             let r = rect(tx * 256, ty * 256, 256.min(w - tx * 256), 256.min(h - ty * 256));
             if !sim.video.iter().any(|v| v.1 == r) {
@@ -632,7 +668,11 @@ fn review2_model() {
 
 fn report(name: &str, runs: &[(u64, bool, usize, u32)]) -> usize {
     let mut bad = 0;
+    let only: Option<u64> = std::env::var("SIM2_ONLY").ok().and_then(|v| v.parse().ok());
     for &(seed, lan, steps, fail) in runs {
+        if only.is_some_and(|o| o != seed) {
+            continue;
+        }
         let Some(o) = run2(seed, lan, steps, fail) else {
             eprintln!("{name}: PAGE_DRIVER/SESSION_HTML not set, skipped");
             return 0;
