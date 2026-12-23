@@ -26,7 +26,6 @@ use ironrdp_graphics::clearcodec::ClearCodecDecoder;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_graphics::progressive::{ProgressiveDecoder, TILE_DIM};
 use ironrdp_graphics::rdp6::BitmapStreamDecoder;
-use ironrdp_graphics::zgfx;
 use ironrdp_pdu::geometry::{ExclusiveRectangle, InclusiveRectangle};
 use ironrdp_pdu::{decode_err, PduResult};
 use ironrdp_session::image::DecodedImage;
@@ -656,7 +655,7 @@ pub type SharedRef = Arc<Mutex<Shared>>;
 pub struct Channel {
     shared: SharedRef,
     lossless: bool,
-    decompressor: zgfx::Decompressor,
+    decompressor: FastZgfxDecompressor,
     buffer: Vec<u8>,
     rgb_scratch: Vec<u8>,
     clearcodec: Option<ClearCodecDecoder>,
@@ -685,7 +684,7 @@ fn make_channel(lossless: bool) -> (Channel, SharedRef) {
     let channel = Channel {
         shared: shared.clone(),
         lossless,
-        decompressor: zgfx::Decompressor::new(),
+        decompressor: FastZgfxDecompressor::new(),
         buffer: Vec::new(),
         rgb_scratch: Vec::new(),
         clearcodec: None,
@@ -1138,7 +1137,9 @@ impl DvcProcessor for Channel {
     fn process(&mut self, _channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
         let t0 = std::time::Instant::now();
         self.buffer.clear();
-        self.decompressor.decompress(payload, &mut self.buffer).map_err(|e| decode_err!(e))?;
+        self.decompressor
+            .decompress(payload, &mut self.buffer)
+            .map_err(|e| ironrdp_pdu::pdu_other_err!("ZGFX decompress", source: std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
         self.shared.lock().unwrap().stats.raw_in_bytes += payload.len();
         let buffer = std::mem::take(&mut self.buffer);
         let mut pdus = Vec::new();
@@ -1159,6 +1160,458 @@ impl DvcProcessor for Channel {
 }
 
 impl DvcClientProcessor for Channel {}
+
+// ---------------------------------------------------------------------------
+// Fast, 100% safe ZGFX (RDP8) decompressor (MS-RDPEGFX 3.1.9.1.2).
+// Replaces ironrdp-graphics' bit-by-bit 40-entry BitSlice scan with a 512-entry
+// L1 lookup table, 64-bit MSB-first bit buffer, and slice-copy history ring.
+// ---------------------------------------------------------------------------
+
+const ZGFX_HISTORY_SIZE: usize = 2_500_000;
+const ZGFX_MAX_SEG_OUT: usize = 64 * 1024 * 1024;
+const ZGFX_MAX_TOTAL_OUT: usize = 256 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct ZgfxLut {
+    /// 0 = invalid, 1 = null literal (0 + 8b), 2 = fixed literal, 3 = match
+    kind: u8,
+    prefix_len: u8,
+    /// Literal byte when kind == 2; distance value bit-width when kind == 3.
+    val: u8,
+    dist_base: u32,
+}
+
+const fn build_zgfx_lut() -> [ZgfxLut; 512] {
+    let mut lut = [ZgfxLut { kind: 0, prefix_len: 0, val: 0, dist_base: 0 }; 512];
+
+    // Helper: fill all 9-bit entries matching `(prefix, prefix_len)`.
+    macro_rules! fill {
+        ($prefix:expr, $plen:expr, $entry:expr) => {{
+            let shift = 9usize - ($plen as usize);
+            let base = ($prefix as usize) << shift;
+            let count = 1usize << shift;
+            let mut i = 0;
+            while i < count {
+                lut[base + i] = $entry;
+                i += 1;
+            }
+        }};
+    }
+
+    // 0 -> NullLiteral (1-bit prefix + 8-bit literal in low 8 bits of the 9-bit peek)
+    fill!(0b0u16, 1u8, ZgfxLut { kind: 1, prefix_len: 1, val: 0, dist_base: 0 });
+
+    // Fixed literals (MS-RDPEGFX 3.1.9.1.2.2)
+    let lits: [(u16, u8, u8); 25] = [
+        (0b11000, 5, 0x00),
+        (0b11001, 5, 0x01),
+        (0b110100, 6, 0x02),
+        (0b110101, 6, 0x03),
+        (0b110110, 6, 0xFF),
+        (0b1101110, 7, 0x04),
+        (0b1101111, 7, 0x05),
+        (0b1110000, 7, 0x06),
+        (0b1110001, 7, 0x07),
+        (0b1110010, 7, 0x08),
+        (0b1110011, 7, 0x09),
+        (0b1110100, 7, 0x0A),
+        (0b1110101, 7, 0x0B),
+        (0b1110110, 7, 0x3A),
+        (0b1110111, 7, 0x3B),
+        (0b1111000, 7, 0x3C),
+        (0b1111001, 7, 0x3D),
+        (0b1111010, 7, 0x3E),
+        (0b1111011, 7, 0x3F),
+        (0b1111100, 7, 0x40),
+        (0b1111101, 7, 0x80),
+        (0b11111100, 8, 0x0C),
+        (0b11111101, 8, 0x38),
+        (0b11111110, 8, 0x39),
+        (0b11111111, 8, 0x66),
+    ];
+    let mut li = 0;
+    while li < lits.len() {
+        let (p, plen, b) = lits[li];
+        fill!(p, plen, ZgfxLut { kind: 2, prefix_len: plen, val: b, dist_base: 0 });
+        li += 1;
+    }
+
+    // Match tokens (MS-RDPEGFX 3.1.9.1.2.2)
+    let matches: [(u16, u8, u8, u32); 14] = [
+        (0b10001, 5, 5, 0),
+        (0b10010, 5, 7, 32),
+        (0b10011, 5, 9, 160),
+        (0b10100, 5, 10, 672),
+        (0b10101, 5, 12, 1_696),
+        (0b101100, 6, 14, 5_792),
+        (0b101101, 6, 15, 22_176),
+        (0b1011100, 7, 18, 54_944),
+        (0b1011101, 7, 20, 317_088),
+        (0b10111100, 8, 20, 1_365_664),
+        (0b10111101, 8, 21, 2_414_240),
+        (0b101111100, 9, 22, 4_511_392),
+        (0b101111101, 9, 23, 8_705_696),
+        (0b101111110, 9, 24, 17_094_304),
+    ];
+    let mut mi = 0;
+    while mi < matches.len() {
+        let (p, plen, dbits, dbase) = matches[mi];
+        fill!(p, plen, ZgfxLut { kind: 3, prefix_len: plen, val: dbits, dist_base: dbase });
+        mi += 1;
+    }
+
+    lut
+}
+
+static ZGFX_LUT: [ZgfxLut; 512] = build_zgfx_lut();
+
+struct ZgfxHistory {
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ZgfxHistory {
+    fn new() -> Self {
+        Self { buf: vec![0u8; ZGFX_HISTORY_SIZE], pos: 0 }
+    }
+
+    #[inline(always)]
+    fn push_byte(&mut self, b: u8) {
+        self.buf[self.pos] = b;
+        let next = self.pos + 1;
+        self.pos = if next == ZGFX_HISTORY_SIZE { 0 } else { next };
+    }
+
+    fn write_slice(&mut self, mut src: &[u8]) {
+        if src.len() >= ZGFX_HISTORY_SIZE {
+            let skip = src.len() - ZGFX_HISTORY_SIZE;
+            src = &src[skip..];
+            self.pos = (self.pos + skip) % ZGFX_HISTORY_SIZE;
+        }
+        let tail = ZGFX_HISTORY_SIZE - self.pos;
+        if src.len() <= tail {
+            self.buf[self.pos..self.pos + src.len()].copy_from_slice(src);
+            self.pos += src.len();
+            if self.pos == ZGFX_HISTORY_SIZE {
+                self.pos = 0;
+            }
+        } else {
+            let (a, b) = src.split_at(tail);
+            self.buf[self.pos..].copy_from_slice(a);
+            self.buf[..b.len()].copy_from_slice(b);
+            self.pos = b.len();
+        }
+    }
+
+    #[inline]
+    fn copy_match(&mut self, dist: usize, len: usize, output: &mut Vec<u8>) {
+        debug_assert!(dist >= 1 && dist <= ZGFX_HISTORY_SIZE);
+        let out_start = output.len();
+        let src = if self.pos >= dist { self.pos - dist } else { ZGFX_HISTORY_SIZE + self.pos - dist };
+        if dist >= len {
+            // Non-overlapping: 1 or 2 slice copies from the history ring.
+            let tail = ZGFX_HISTORY_SIZE - src;
+            if len <= tail {
+                output.extend_from_slice(&self.buf[src..src + len]);
+            } else {
+                output.extend_from_slice(&self.buf[src..]);
+                output.extend_from_slice(&self.buf[..len - tail]);
+            }
+        } else if dist == 1 {
+            // Single-byte repeat (very common in RLE/Planar streams).
+            let b = self.buf[src];
+            output.resize(out_start + len, b);
+        } else {
+            // Repeating period `dist < len`: seed first `dist` bytes then double-copy.
+            let tail = ZGFX_HISTORY_SIZE - src;
+            if dist <= tail {
+                output.extend_from_slice(&self.buf[src..src + dist]);
+            } else {
+                output.extend_from_slice(&self.buf[src..]);
+                output.extend_from_slice(&self.buf[..dist - tail]);
+            }
+            let mut copied = dist;
+            while copied < len {
+                let chunk = (len - copied).min(copied);
+                output.extend_from_within(out_start..out_start + chunk);
+                copied += chunk;
+            }
+        }
+        self.write_slice(&output[out_start..]);
+    }
+}
+
+struct ZgfxBitReader<'a> {
+    data: &'a [u8],
+    byte_pos: usize,
+    buf: u64,
+    buf_len: u32,
+    bits_rem: usize,
+    bits_consumed: usize,
+    last_mask: u8,
+}
+
+impl<'a> ZgfxBitReader<'a> {
+    fn new(payload: &'a [u8], bit_count: usize, trailing_unused: usize) -> Self {
+        let last_mask = 0xFFu8.wrapping_shl(trailing_unused as u32);
+        Self {
+            data: payload,
+            byte_pos: 0,
+            buf: 0,
+            buf_len: 0,
+            bits_rem: bit_count,
+            bits_consumed: 0,
+            last_mask,
+        }
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        let n = self.data.len();
+        // Fast 4-byte load whenever at least 1 byte remains after it (so the final
+        // byte always goes through the trailing-bit mask below).
+        if self.buf_len <= 32 && self.byte_pos + 4 < n {
+            let p = self.byte_pos;
+            let w = u32::from_be_bytes([self.data[p], self.data[p + 1], self.data[p + 2], self.data[p + 3]]);
+            self.buf |= u64::from(w) << (32 - self.buf_len);
+            self.buf_len += 32;
+            self.byte_pos = p + 4;
+        }
+        while self.buf_len <= 56 && self.byte_pos < n {
+            let mut b = self.data[self.byte_pos];
+            if self.byte_pos + 1 == n {
+                b &= self.last_mask;
+            }
+            self.buf |= u64::from(b) << (56 - self.buf_len);
+            self.buf_len += 8;
+            self.byte_pos += 1;
+        }
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.buf = if n >= 64 { 0 } else { self.buf << n };
+        self.buf_len = self.buf_len.saturating_sub(n);
+        self.bits_rem -= n as usize;
+        self.bits_consumed += n as usize;
+    }
+
+    #[inline(always)]
+    fn read_bits(&mut self, n: u32) -> Result<u32, &'static str> {
+        if (n as usize) > self.bits_rem {
+            return Err("zgfx incomplete bit stream");
+        }
+        if self.buf_len < n {
+            self.refill();
+        }
+        let val = (self.buf >> (64 - n)) as u32;
+        self.consume(n);
+        Ok(val)
+    }
+
+    fn read_unencoded(&mut self, len: usize, history: &mut ZgfxHistory, output: &mut Vec<u8>) -> Result<(), &'static str> {
+        let rem = self.bits_consumed & 7;
+        if rem != 0 {
+            let pad = 8 - rem;
+            if pad > self.bits_rem {
+                return Err("zgfx incomplete unencoded padding");
+            }
+            if (self.buf_len as usize) < pad {
+                self.refill();
+            }
+            self.consume(pad as u32);
+        }
+        let need_bits = len.checked_mul(8).ok_or("zgfx unencoded length overflow")?;
+        if need_bits > self.bits_rem {
+            return Err("zgfx incomplete unencoded bytes");
+        }
+        let byte_idx = self.bits_consumed / 8;
+        let end = byte_idx.checked_add(len).ok_or("zgfx unencoded range overflow")?;
+        let slice = self.data.get(byte_idx..end).ok_or("zgfx unencoded out of bounds")?;
+        history.write_slice(slice);
+        output.extend_from_slice(slice);
+        self.bits_consumed += need_bits;
+        self.bits_rem -= need_bits;
+        self.byte_pos = end;
+        self.buf = 0;
+        self.buf_len = 0;
+        Ok(())
+    }
+}
+
+pub(crate) struct FastZgfxDecompressor {
+    history: ZgfxHistory,
+}
+
+impl FastZgfxDecompressor {
+    pub(crate) fn new() -> Self {
+        Self { history: ZgfxHistory::new() }
+    }
+
+    pub(crate) fn decompress(&mut self, input: &[u8], output: &mut Vec<u8>) -> Result<usize, &'static str> {
+        let (&desc, rest) = input.split_first().ok_or("zgfx empty input")?;
+        match desc {
+            0xE0 => {
+                let (compressed, seg_data) = parse_zgfx_segment(rest)?;
+                self.handle_segment(compressed, seg_data, output)
+            }
+            0xE1 => {
+                if rest.len() < 6 {
+                    return Err("zgfx truncated multipart header");
+                }
+                let seg_count = usize::from(u16::from_le_bytes([rest[0], rest[1]]));
+                let uncompressed_size = u32::from_le_bytes([rest[2], rest[3], rest[4], rest[5]]) as usize;
+                let mut cur = &rest[6..];
+                let max_possible = cur.len() / 5;
+                let mut segs = Vec::with_capacity(seg_count.min(max_possible));
+                for _ in 0..seg_count {
+                    if cur.len() < 4 {
+                        return Err("zgfx truncated segment size");
+                    }
+                    let size = u32::from_le_bytes([cur[0], cur[1], cur[2], cur[3]]) as usize;
+                    cur = &cur[4..];
+                    let (seg_slice, next_cur) = cur.split_at_checked(size).ok_or("zgfx segment size exceeds buffer")?;
+                    cur = next_cur;
+                    segs.push(parse_zgfx_segment(seg_slice)?);
+                }
+                output.reserve(uncompressed_size.min(ZGFX_MAX_TOTAL_OUT).min(4 * 1024 * 1024));
+                let mut total = 0usize;
+                for (compressed, seg_data) in segs {
+                    let written = self.handle_segment(compressed, seg_data, output)?;
+                    total = total.checked_add(written).ok_or("zgfx multipart size overflow")?;
+                    if total > uncompressed_size {
+                        return Err("zgfx multipart exceeds declared uncompressed size");
+                    }
+                    if total > ZGFX_MAX_TOTAL_OUT {
+                        return Err("zgfx multipart exceeds total budget");
+                    }
+                }
+                if total != uncompressed_size {
+                    return Err("zgfx multipart size mismatch");
+                }
+                Ok(total)
+            }
+            _ => Err("zgfx invalid segmented descriptor"),
+        }
+    }
+
+    fn handle_segment(&mut self, compressed: bool, seg_data: &[u8], output: &mut Vec<u8>) -> Result<usize, &'static str> {
+        if seg_data.is_empty() {
+            return Ok(0);
+        }
+        if !compressed {
+            self.history.write_slice(seg_data);
+            output.extend_from_slice(seg_data);
+            return Ok(seg_data.len());
+        }
+        let trailing_unused = usize::from(*seg_data.last().unwrap() & 0x07);
+        let payload = &seg_data[..seg_data.len() - 1];
+        let bit_count = payload
+            .len()
+            .checked_mul(8)
+            .and_then(|n| n.checked_sub(trailing_unused))
+            .ok_or("zgfx invalid trailing bit count")?;
+        let mut reader = ZgfxBitReader::new(payload, bit_count, trailing_unused);
+        let mut bytes_written = 0usize;
+
+        while reader.bits_rem > 0 {
+            if reader.buf_len < 9 {
+                reader.refill();
+            }
+            let peek = (reader.buf >> 55) as usize;
+            let entry = ZGFX_LUT[peek];
+            match entry.kind {
+                1 => {
+                    if reader.bits_rem < 9 {
+                        return Err("zgfx incomplete null literal");
+                    }
+                    let b = (peek & 0xFF) as u8;
+                    reader.consume(9);
+                    self.history.push_byte(b);
+                    output.push(b);
+                    bytes_written += 1;
+                }
+                2 => {
+                    let plen = entry.prefix_len;
+                    if (plen as usize) > reader.bits_rem {
+                        return Err("zgfx literal prefix truncated");
+                    }
+                    reader.consume(u32::from(plen));
+                    let b = entry.val;
+                    self.history.push_byte(b);
+                    output.push(b);
+                    bytes_written += 1;
+                }
+                3 => {
+                    let plen = entry.prefix_len;
+                    if (plen as usize) > reader.bits_rem {
+                        return Err("zgfx match prefix truncated");
+                    }
+                    reader.consume(u32::from(plen));
+                    let dist_val = reader.read_bits(u32::from(entry.val))?;
+                    let dist = entry
+                        .dist_base
+                        .checked_add(dist_val)
+                        .ok_or("zgfx match distance overflow")? as usize;
+                    let max_rem = ZGFX_MAX_SEG_OUT.saturating_sub(bytes_written);
+                    if dist == 0 {
+                        let len = reader.read_bits(15)? as usize;
+                        if len > max_rem {
+                            return Err("zgfx segment exceeds limit");
+                        }
+                        reader.read_unencoded(len, &mut self.history, output)?;
+                        bytes_written += len;
+                    } else {
+                        if dist > ZGFX_HISTORY_SIZE {
+                            return Err("zgfx match distance out of range");
+                        }
+                        if reader.buf_len < 57 {
+                            reader.refill();
+                        }
+                        let ones = (reader.buf.leading_ones() as usize).min(reader.bits_rem);
+                        if ones >= 57 {
+                            return Err("zgfx match length too large");
+                        }
+                        let plen_bits = ones + 1;
+                        if plen_bits > reader.bits_rem {
+                            return Err("zgfx incomplete match length prefix");
+                        }
+                        reader.consume(plen_bits as u32);
+                        let len = if ones == 0 {
+                            3usize
+                        } else {
+                            let vbits = (ones + 1) as u32;
+                            if vbits > 26 {
+                                return Err("zgfx match length exceeds segment limit");
+                            }
+                            let v = reader.read_bits(vbits)? as usize;
+                            (1usize << vbits) + v
+                        };
+                        if len > max_rem {
+                            return Err("zgfx segment exceeds limit");
+                        }
+                        self.history.copy_match(dist, len, output);
+                        bytes_written += len;
+                    }
+                }
+                _ => return Err("zgfx invalid token prefix"),
+            }
+            if bytes_written > ZGFX_MAX_SEG_OUT {
+                return Err("zgfx segment exceeds limit");
+            }
+        }
+        Ok(bytes_written)
+    }
+}
+
+fn parse_zgfx_segment(buf: &[u8]) -> Result<(bool, &[u8]), &'static str> {
+    let (&flags_and_type, data) = buf.split_first().ok_or("zgfx empty segment")?;
+    if (flags_and_type & 0x0F) != 0x04 {
+        return Err("zgfx invalid compression type");
+    }
+    let compressed = (flags_and_type & 0x20) != 0;
+    Ok((compressed, data))
+}
 
 #[cfg(test)]
 mod tests {
@@ -1538,5 +1991,191 @@ mod tests {
         let f3 = c.end_frame(3);
         let covers_reused = f3.dirty.iter().any(|d| d.left <= 32 && d.top <= 32 && d.right >= 47 && d.bottom >= 47);
         assert!(covers_reused, "reusing a mapped surface id must mark its old footprint dirty: {:?}", f3.dirty);
+    }
+
+    #[test]
+    fn fast_zgfx_matches_ironrdp_on_valid_streams_and_wraparound() {
+        use ironrdp_graphics::zgfx::{compress_and_wrap_egfx, wrap_uncompressed_recorded, CompressionMode, Compressor, Decompressor};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0x5A67_6678);
+        let mut comp = Compressor::new();
+        let mut ref_dec = Decompressor::new();
+        let mut fast_dec = FastZgfxDecompressor::new();
+
+        // Build diverse payloads that exercise literals, short/long matches,
+        // overlapping RLE repeats, unencoded runs, multipart segments,
+        // uncompressed-recorded segments, and history wraparound past 2.5 MB.
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        payloads.push(vec![0u8; 4096]);
+        payloads.push((0..16_000).map(|i| [0x00, 0x01, 0x02, 0x03, 0xFF, 0x3A, 0x66][i % 7]).collect());
+        let mut mix = Vec::with_capacity(90_000);
+        for i in 0..90_000usize {
+            if (i / 512) % 3 == 0 {
+                mix.push((i % 5) as u8);
+            } else if (i / 512) % 3 == 1 {
+                mix.push(rng.gen());
+            } else {
+                mix.push((i / 13) as u8);
+            }
+        }
+        payloads.push(mix.clone());
+        payloads.push(mix); // cross-message back-references
+
+        // Wrap around the 2,500,000-byte history buffer (> 3 MB total).
+        let block_a: Vec<u8> = (0..180_000).map(|i| ((i * 7 + (i >> 8)) & 255) as u8).collect();
+        for k in 0..16 {
+            let mut b = block_a.clone();
+            b[0] = k;
+            payloads.push(b);
+        }
+
+        let mut ref_out = Vec::new();
+        let mut fast_out = Vec::new();
+        for (idx, p) in payloads.iter().enumerate() {
+            let wire = if idx % 5 == 4 {
+                wrap_uncompressed_recorded(p, &mut comp)
+            } else {
+                let mode = if idx % 2 == 0 { CompressionMode::Always } else { CompressionMode::Auto };
+                compress_and_wrap_egfx(p, &mut comp, mode).unwrap()
+            };
+            ref_out.clear();
+            fast_out.clear();
+            let r_n = ref_dec.decompress(&wire, &mut ref_out).unwrap();
+            let f_n = fast_dec.decompress(&wire, &mut fast_out).unwrap();
+            assert_eq!(f_n, r_n, "len mismatch at payload {idx}");
+            assert_eq!(fast_out, ref_out, "byte mismatch at payload {idx}");
+            assert_eq!(&fast_out, p, "roundtrip mismatch at payload {idx}");
+        }
+    }
+
+    #[test]
+    fn fast_zgfx_matches_ironrdp_on_100k_random_and_damaged_inputs() {
+        use ironrdp_graphics::zgfx::{compress_and_wrap_egfx, CompressionMode, Compressor, Decompressor};
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF_100_000);
+        // Seed corpus of valid single and multipart ZGFX packets to mutate/truncate.
+        let mut corpus: Vec<Vec<u8>> = Vec::new();
+        let mut comp = Compressor::new();
+        for i in 0..8usize {
+            let len = match i {
+                0 => 17,
+                1 => 64,
+                2 => 512,
+                3 => 4096,
+                4 => 20_000,
+                5 => 70_000, // multipart
+                6 => 1500,
+                _ => 256,
+            };
+            let data: Vec<u8> = (0..len)
+                .map(|j| if i % 2 == 0 { ((j / 3) % 19) as u8 } else { rng.gen() })
+                .collect();
+            corpus.push(compress_and_wrap_egfx(&data, &mut comp, CompressionMode::Always).unwrap());
+        }
+
+        // Reuse fresh decompressors whenever no history byte was written, so 100,000
+        // cases run in ~1s while keeping exact initial zero-history equivalence.
+        let mut ref_dec = Decompressor::new();
+        let mut fast_dec = FastZgfxDecompressor::new();
+        let mut ref_out = Vec::new();
+        let mut fast_out = Vec::new();
+        let mut scratch = Vec::with_capacity(256);
+
+        let total_cases: usize = 100_000;
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for case in 0..total_cases {
+            scratch.clear();
+            match case % 5 {
+                0 => {
+                    // Pure random bytes (0..64 bytes)
+                    let n = rng.gen_range(0..=64);
+                    scratch.resize(n, 0);
+                    rng.fill(&mut scratch[..]);
+                }
+                1 => {
+                    // Valid single compressed header (0xE0, 0x24) + random payload (0..48 bytes)
+                    let n = rng.gen_range(0..=48);
+                    scratch.push(0xE0);
+                    scratch.push(0x24);
+                    let off = scratch.len();
+                    scratch.resize(off + n, 0);
+                    rng.fill(&mut scratch[off..]);
+                }
+                2 => {
+                    // Valid multipart header (0xE1) + random/corrupt fields
+                    let n = rng.gen_range(0..=48);
+                    scratch.push(0xE1);
+                    let off = scratch.len();
+                    scratch.resize(off + n, 0);
+                    rng.fill(&mut scratch[off..]);
+                }
+                3 => {
+                    // Mutated real ZGFX packet (truncate or flip 1..3 bytes)
+                    let src = &corpus[rng.gen_range(0..corpus.len())];
+                    let take = if rng.gen_bool(0.5) {
+                        rng.gen_range(0..=src.len().min(512))
+                    } else {
+                        src.len().min(512)
+                    };
+                    scratch.extend_from_slice(&src[..take]);
+                    if !scratch.is_empty() {
+                        for _ in 0..rng.gen_range(1..=3) {
+                            let p = rng.gen_range(0..scratch.len());
+                            scratch[p] ^= 1u8 << rng.gen_range(0..8);
+                        }
+                    }
+                }
+                _ => {
+                    // Targeted edge cases: uncompressed segments, trailing bit counts 0..255,
+                    // unencoded runs (10001 00000 ...), huge match lengths (111111...).
+                    scratch.push(0xE0);
+                    scratch.push(if rng.gen_bool(0.2) { 0x04 } else { 0x24 });
+                    let n = rng.gen_range(1..=24);
+                    for _ in 0..n {
+                        let pick = rng.gen_range(0..6);
+                        scratch.push(match pick {
+                            0 => 0x88, // 10001_000 (dist=0 unencoded run prefix)
+                            1 => 0xFF, // all ones (match length / literal 0x66)
+                            2 => 0x00, // null literals / zero padding
+                            3 => 0xBF, // 10111111 (invalid/long match boundary)
+                            4 => 0x80, // 10000xxx (invalid prefix)
+                            _ => rng.gen(),
+                        });
+                    }
+                }
+            }
+
+            ref_out.clear();
+            fast_out.clear();
+            let r = ref_dec.decompress(&scratch, &mut ref_out);
+            let f = fast_dec.decompress(&scratch, &mut fast_out);
+            match (&r, &f) {
+                (Ok(rn), Ok(fn_)) => {
+                    assert_eq!(fn_, rn, "case {case}: ok len mismatch on {:02x?}", &scratch[..scratch.len().min(32)]);
+                    assert_eq!(fast_out, ref_out, "case {case}: ok output mismatch");
+                    ok_count += 1;
+                }
+                (Err(_), Err(_)) => {
+                    err_count += 1;
+                }
+                _ => {
+                    panic!(
+                        "case {case}: ref={r:?} vs fast={f:?} on input len={} {:02x?}",
+                        scratch.len(),
+                        &scratch[..scratch.len().min(64)]
+                    );
+                }
+            }
+            // If either decompressor wrote any byte into its history ring, reset
+            // both so the next independent fuzz case starts from clean zero history.
+            if !ref_out.is_empty() || !fast_out.is_empty() {
+                ref_dec = Decompressor::new();
+                fast_dec = FastZgfxDecompressor::new();
+            }
+        }
+        assert!(ok_count > 1000 && err_count > 50_000, "unexpected ok={ok_count} err={err_count}");
     }
 }
