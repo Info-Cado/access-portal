@@ -663,7 +663,7 @@ impl Tiles {
             if let Some(cp) = self.detect_copy(frame, stride, bpp, skip) {
                 let ddx = cp.dst_x as i32 - cp.src_x as i32;
                 let ddy = cp.dst_y as i32 - cp.src_y as i32;
-                self.last_drag_delta = if ddx != 0 { Some((ddx, ddy)) } else { None };
+                self.last_drag_delta = if ddx != 0 || ddy != 0 { Some((ddx, ddy)) } else { None };
                 self.apply_copy(cp, stride, bpp);
                 put_copy(&mut out, cp);
                 count += 1;
@@ -921,13 +921,25 @@ impl Tiles {
         let dx1 = ((max_tx + 1) * TILE).min(self.width);
         let dy1 = ((max_ty + 1) * TILE).min(self.height);
 
-        // Phase 1: Vertical scroll (dx == 0, dy != 0) via row hashing on the
-        // middle horizontal strip of the dirty region.
+        // Phase 0: O(1) fast path when we already know the previous scroll/drag
+        // delta (or received an EGFX SurfaceToSurface copy hint). Skips all row
+        // hashing and 2D searching on steady drags and scrolls.
+        if self.last_drag_delta.is_some() {
+            if let Some(cp) = self.detect_2d_drag(frame, stride, bpp, dx0, dy0, dx1, dy1, skip, true) {
+                return Some(cp);
+            }
+        }
+        // Phase 1: Fast 64-probe vertical scroll check (stack table, no full
+        // HashMap). Exits in ~0.04 ms when nothing scrolled.
         if let Some(cp) = self.detect_vertical_scroll(frame, stride, bpp, dx0, dy0, dx1, dy1, skip) {
             return Some(cp);
         }
-        // Phase 2: 2D window drag (dx != 0) via 32-px high-contrast anchors.
-        self.detect_2d_drag(frame, stride, bpp, dx0, dy0, dx1, dy1, skip)
+        // Phase 2: Cold-start 2D window drag search. Skip on full-screen
+        // replacements (> 85% of tiles dirty, e.g. Page Down or tab switch).
+        if dirty_tiles * 100 > self.dirty.len() * 85 {
+            return None;
+        }
+        self.detect_2d_drag(frame, stride, bpp, dx0, dy0, dx1, dy1, skip, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -949,34 +961,73 @@ impl Tiles {
         }
         let margin = (span_w / 6).min(128);
         let px0 = dx0 + margin;
-        let px1 = (dx1 - margin).min(px0 + 512);
+        let px1 = (dx1 - margin).min(px0 + 256);
         if px1 <= px0 + 64 {
             return None;
         }
 
-        let mut shadow_rows: HashMap<u64, i32> = HashMap::with_capacity(self.height);
-        for y in 0..self.height {
-            let row = &self.shadow[y * stride + px0 * bpp..y * stride + px1 * bpp];
-            if let Some(h) = hash_non_uniform_row(row, bpp) {
-                shadow_rows
-                    .entry(h)
-                    .and_modify(|v| *v = -1)
-                    .or_insert(y as i32);
+        // Probe up to 64 evenly-spaced changed rows of `frame` into a tiny
+        // stack-allocated open-addressed table (zero heap allocation).
+        let mut keys = [0u64; 128];
+        let mut vals = [-1i32; 128]; // >=0 unique frame y, -2 duplicate hash
+        let probe_n = span_h.min(64);
+        let mut probes_inserted = 0usize;
+        for p in 0..probe_n {
+            let y = dy0 + (p * span_h) / probe_n;
+            let row_off = y * stride + px0 * bpp;
+            let f_row = &frame[row_off..y * stride + px1 * bpp];
+            let s_row = &self.shadow[row_off..y * stride + px1 * bpp];
+            if f_row == s_row {
+                continue;
             }
+            let Some(mut h) = hash_non_uniform_row_fast(f_row, bpp) else { continue };
+            if h == 0 {
+                h = 1;
+            }
+            let mut slot = ((h ^ (h >> 32)) as usize) & 127;
+            for _ in 0..128 {
+                if keys[slot] == 0 {
+                    keys[slot] = h;
+                    vals[slot] = y as i32;
+                    probes_inserted += 1;
+                    break;
+                }
+                if keys[slot] == h {
+                    vals[slot] = -2;
+                    break;
+                }
+                slot = (slot + 1) & 127;
+            }
+        }
+        if probes_inserted < 2 {
+            return None;
         }
 
         let mut votes: HashMap<i32, usize> = HashMap::new();
-        for y in dy0..dy1 {
-            let row = &frame[y * stride + px0 * bpp..y * stride + px1 * bpp];
-            let Some(h) = hash_non_uniform_row(row, bpp) else { continue };
-            if let Some(&sy) = shadow_rows.get(&h) {
-                if sy >= 0 && sy as usize != y {
-                    *votes.entry(y as i32 - sy).or_insert(0) += 1;
+        for sy in 0..self.height {
+            let row = &self.shadow[sy * stride + px0 * bpp..sy * stride + px1 * bpp];
+            let Some(mut h) = hash_non_uniform_row_fast(row, bpp) else { continue };
+            if h == 0 {
+                h = 1;
+            }
+            let mut slot = ((h ^ (h >> 32)) as usize) & 127;
+            for _ in 0..128 {
+                let k = keys[slot];
+                if k == 0 {
+                    break;
                 }
+                if k == h {
+                    let fy = vals[slot];
+                    if fy >= 0 && fy as usize != sy {
+                        *votes.entry(fy - sy as i32).or_insert(0) += 1;
+                    }
+                    break;
+                }
+                slot = (slot + 1) & 127;
             }
         }
         let (&best_dy, &best_votes) = votes.iter().max_by_key(|(_, v)| *v)?;
-        if best_votes < 24 {
+        if best_votes < 2 {
             return None;
         }
 
@@ -1045,6 +1096,7 @@ impl Tiles {
         dx1: usize,
         dy1: usize,
         skip: &[InclusiveRectangle],
+        hint_only: bool,
     ) -> Option<CopyRect> {
         const ANCHOR_W: usize = 32;
         let span_w = dx1.saturating_sub(dx0);
@@ -1135,8 +1187,8 @@ impl Tiles {
             }
             // Search outward from (0, 0) so small drag deltas (±14..±48 px) hit
             // immediately and repeating textures do not match a far-away copy.
-            if matched.is_none() {
-            'search: for abs_dy in 0..=24i32 {
+            if !hint_only && matched.is_none() {
+            'search: for abs_dy in 0..=16i32 {
                 let dys: &[i32] = if abs_dy == 0 { &[0] } else { &[abs_dy, -abs_dy] };
                 for &dy in dys {
                     let sy = y as i32 - dy;
@@ -1144,7 +1196,7 @@ impl Tiles {
                         continue;
                     }
                     let s_base = (sy as usize) * stride;
-                    for abs_dx in 0..=128i32 {
+                    for abs_dx in 0..=96i32 {
                         let dxs: &[i32] = if abs_dx == 0 { &[0] } else { &[abs_dx, -abs_dx] };
                         for &dx in dxs {
                             if dx == 0 && dy == 0 {
@@ -1174,8 +1226,7 @@ impl Tiles {
                     .and_modify(|e| e.0 += 1)
                     .or_insert((1, ax, y));
             } else if votes.is_empty() && s >= 2 {
-                // First 3 scanlines had zero matches: this frame is not a 2D drag
-                // (e.g. Page Down or animation); bail out early to save CPU.
+                // First 3 scanlines had zero matches: bail out early to save CPU.
                 return None;
             }
         }
@@ -1566,6 +1617,44 @@ fn put_copy(out: &mut Vec<u8>, cp: CopyRect) {
     buf[4..6].copy_from_slice(&(cp.w as u16).to_le_bytes());
     buf[6..8].copy_from_slice(&(cp.h as u16).to_le_bytes());
     put_tile(out, cp.dst_x, cp.dst_y, FMT_COPY, &buf);
+}
+
+/// Fast 64-bit hash of a pixel row at stride-2 (sampling up to 128 pixels with
+/// word reads on RGBA32), returning `None` if all sampled pixels match the first.
+fn hash_non_uniform_row_fast(row: &[u8], bpp: usize) -> Option<u64> {
+    if row.len() < bpp * 4 {
+        return None;
+    }
+    let step = bpp * 2;
+    let mut uniform = true;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if bpp == 4 {
+        let first = u32::from_ne_bytes([row[0], row[1], row[2], 0]);
+        let mut i = 0;
+        while i + 4 <= row.len() {
+            let v = u32::from_ne_bytes([row[i], row[i + 1], row[i + 2], 0]);
+            if v != first {
+                uniform = false;
+            }
+            h ^= u64::from(v);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            i += step;
+        }
+    } else {
+        let first = &row[..3];
+        let mut i = 0;
+        while i + 3 <= row.len() {
+            let p = &row[i..i + 3];
+            if p != first {
+                uniform = false;
+            }
+            let v = u64::from(p[0]) | (u64::from(p[1]) << 8) | (u64::from(p[2]) << 16);
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            i += step;
+        }
+    }
+    (!uniform).then_some(h)
 }
 
 /// Fast 64-bit FNV-1a hash of a pixel row, returning `None` if every pixel in
