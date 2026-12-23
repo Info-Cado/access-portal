@@ -205,7 +205,7 @@ struct PackBatch {
     jobs: Vec<Job>,
     allow_lossy: bool,
     slow_jpeg: bool,
-    comp: png::Compression,
+    comp: png::DeflateCompression,
     keys: [u64; 2],
     cache: Arc<HashMap<TileKey, u16>>,
     next: AtomicUsize,
@@ -267,7 +267,7 @@ impl GlobalPackPool {
         jobs: Vec<Job>,
         allow_lossy: bool,
         slow_jpeg: bool,
-        comp: png::Compression,
+        comp: png::DeflateCompression,
         keys: [u64; 2],
         cache: Arc<HashMap<TileKey, u16>>,
     ) -> (Vec<JobMeta>, Vec<Option<PackResult>>, u64, u64) {
@@ -683,13 +683,16 @@ impl Tiles {
         // cache hits (2 bytes each) never split a small UI update across batches
         // while keeping hashing and PNG/JPEG packing off the session thread.
         let allow_lossy = !self.lossless_link;
-        // Local network always uses `Fast` (fdeflate, ~4x less CPU than zlib Balanced);
-        // Internet always uses `Balanced` (zlib level 6 + NoFilter on indexed palettes)
-        // because level-9 `High` burns ~4x CPU for only ~2-3% fewer bytes.
-        let comp = if self.lan {
-            png::Compression::Fast
+        // Local/gigabit links use `fdeflate` (~15x less CPU); normal internet uses
+        // zlib `Level(2)` + `NoFilter` on indexed palettes (~3.8x less CPU than
+        // Balanced L6 for ~21% more bytes); slow links (< 2 Mbit/s) keep `Level(6)`
+        // for the smallest possible wire size.
+        let comp = if self.lan || self.lossless_link {
+            png::DeflateCompression::FdeflateUltraFast
+        } else if self.slow_link {
+            png::DeflateCompression::Level(6)
         } else {
-            png::Compression::Balanced
+            png::DeflateCompression::Level(2)
         };
 
         let total = self.dirty.len();
@@ -1498,7 +1501,7 @@ impl Tiles {
         &mut self,
         jobs: Vec<Job>,
         allow_lossy: bool,
-        comp: png::Compression,
+        comp: png::DeflateCompression,
     ) -> (Vec<JobMeta>, Vec<Option<PackResult>>) {
         let slow_jpeg = !self.lan && self.slow_link;
         let keys = self.cache.keys;
@@ -1772,7 +1775,7 @@ fn pack_tile(
     job: &Job,
     allow_lossy: bool,
     slow_jpeg: bool,
-    comp: png::Compression,
+    comp: png::DeflateCompression,
     keys: [u64; 2],
     cache: &HashMap<TileKey, u16>,
 ) -> Option<PackResult> {
@@ -1837,7 +1840,7 @@ fn pack_tile(
                 None
             };
             let t_p = Instant::now();
-            let exact = png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)?;
+            let exact = png_image(w, h, png::ColorType::Rgb, rgb, None, png::DeflateCompression::FdeflateUltraFast)?;
             let enc_us = jpeg_us + t_p.elapsed().as_micros() as u64;
             if lossy.len() * 2 < exact.len() {
                 return Some(PackResult {
@@ -1868,8 +1871,7 @@ fn pack_tile(
         None
     };
     let t_e = Instant::now();
-    let rgb_comp = if matches!(comp, png::Compression::Fast) { png::Compression::Fast } else { png::Compression::Balanced };
-    let data = png_image(w, h, png::ColorType::Rgb, rgb, None, rgb_comp)?;
+    let data = png_image(w, h, png::ColorType::Rgb, rgb, None, comp)?;
     let enc_us = t_e.elapsed().as_micros() as u64;
     Some(PackResult { packed: Packed::Encoded { fmt: FMT_PNG, data, hash }, pal_us, hash_us, enc_us })
 }
@@ -1901,9 +1903,9 @@ pub fn encode_lossless_png(rgb: &[u8], w: usize, h: usize) -> Option<Vec<u8>> {
         return None;
     }
     if let Some((palette, indices)) = extract_palette(rgb, w, h) {
-        return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), png::Compression::Fast);
+        return png_image(w, h, png::ColorType::Indexed, &indices, Some(palette), png::DeflateCompression::FdeflateUltraFast);
     }
-    png_image(w, h, png::ColorType::Rgb, rgb, None, png::Compression::Fast)
+    png_image(w, h, png::ColorType::Rgb, rgb, None, png::DeflateCompression::FdeflateUltraFast)
 }
 
 fn png_image(
@@ -1912,23 +1914,24 @@ fn png_image(
     colour: png::ColorType,
     data: &[u8],
     palette: Option<Vec<u8>>,
-    compression: png::Compression,
+    compression: png::DeflateCompression,
 ) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len() / 8 + 128);
     {
         let mut encoder = png::Encoder::new(&mut out, w as u32, h as u32);
         encoder.set_color(colour);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(compression);
-        // `png::Compression::Fast` (fdeflate) relies on Adaptive/Sub row filtering
-        // to produce compressible zero-runs; `NoFilter` with `Fast` balloons size
-        // by ~5x. With zlib (`Balanced`/`High`), `NoFilter` is smaller and faster
-        // on palette indices.
-        if colour == png::ColorType::Indexed
-            && !matches!(compression, png::Compression::Fast | png::Compression::Fastest)
-        {
-            encoder.set_filter(png::Filter::NoFilter);
-        }
+        encoder.set_deflate_compression(compression);
+        // `FdeflateUltraFast` relies on Adaptive row filtering for good ratios;
+        // zlib (`Level(1..=9)`) is smaller and faster with `NoFilter` on indexed
+        // palettes and `Sub` on fast RGB encodes.
+        let filter = match (colour, compression) {
+            (_, png::DeflateCompression::FdeflateUltraFast) => png::Filter::Adaptive,
+            (png::ColorType::Indexed, _) => png::Filter::NoFilter,
+            (_, png::DeflateCompression::Level(l)) if l <= 3 => png::Filter::Sub,
+            _ => png::Filter::Adaptive,
+        };
+        encoder.set_filter(filter);
         if let Some(palette) = palette {
             encoder.set_palette(palette);
         }
