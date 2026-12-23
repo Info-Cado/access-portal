@@ -2227,6 +2227,486 @@ pub fn tune_remote_desktop() {
                 tracing::info!("remote desktop tuned: {name} = {value}");
             }
         }
+        cleanup_stale_image_quality();
+    }
+}
+
+#[cfg(windows)]
+const TS_POLICIES_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services";
+#[cfg(windows)]
+const PORTAL_STATE_KEY: &str = r"SOFTWARE\Access Portal";
+#[cfg(windows)]
+const IMAGE_QUALITY_VALUE: &str = "ImageQuality";
+#[cfg(windows)]
+const IMAGE_QUALITY_MANAGED: &str = "ImageQualityManaged";
+
+/// Decision for the machine-wide `ImageQuality` RemoteFX Adaptive Graphics policy.
+///
+/// Rule: never overwrite a value set by an administrator or Group Policy, and
+/// only delete `ImageQuality` if Access Portal itself created it (tracked by
+/// `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageQualityAction {
+    /// Leave the registry untouched.
+    Keep,
+    /// Write `ImageQualityManaged = 1` first, then `ImageQuality = 1`.
+    SetLosslessAndMark,
+    /// Remove `ImageQuality` and clear `ImageQualityManaged`.
+    DeleteLosslessAndUnmark,
+    /// Leave `ImageQuality` untouched, but remove a stale `ImageQualityManaged` marker.
+    ClearMarkerOnly,
+}
+
+fn decide_image_quality(
+    want_lossless: bool,
+    current: Option<u32>,
+    managed_by_portal: bool,
+) -> ImageQualityAction {
+    if want_lossless {
+        match current {
+            None => ImageQualityAction::SetLosslessAndMark,
+            Some(1) => ImageQualityAction::Keep,
+            Some(_) => {
+                if managed_by_portal {
+                    ImageQualityAction::ClearMarkerOnly
+                } else {
+                    ImageQualityAction::Keep
+                }
+            }
+        }
+    } else if managed_by_portal && current == Some(1) {
+        ImageQualityAction::DeleteLosslessAndUnmark
+    } else if managed_by_portal {
+        ImageQualityAction::ClearMarkerOnly
+    } else {
+        ImageQualityAction::Keep
+    }
+}
+
+/// Storage backend for `ImageQuality` + `ImageQualityManaged` so the per-connection
+/// gate and crash recovery can be exhaustively unit-tested without touching HKLM.
+pub trait ImageQualityStore: Send + Sync {
+    /// Return `(current_image_quality, managed_by_portal)`.
+    fn read(&self) -> (Option<u32>, bool);
+    /// Record `ImageQualityManaged = 1` first, and only if that succeeds write
+    /// `ImageQuality = 1`. Returns `Ok(())` when `ImageQuality = 1` is in place.
+    fn write_managed_lossless(&self) -> Result<()>;
+    /// Delete `ImageQuality` and clear `ImageQualityManaged`.
+    fn delete_managed_lossless(&self) -> Result<()>;
+    /// Clear a stale `ImageQualityManaged` marker without touching `ImageQuality`.
+    fn clear_marker_only(&self);
+}
+
+/// Production registry backend on Windows (no-op on non-Windows).
+#[derive(Default)]
+pub struct SystemImageQualityStore;
+
+impl ImageQualityStore for SystemImageQualityStore {
+    fn read(&self) -> (Option<u32>, bool) {
+        #[cfg(windows)]
+        {
+            use crate::win::{Key, HKEY_LOCAL_MACHINE};
+            let current = Key::open(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY, false)
+                .ok()
+                .flatten()
+                .and_then(|k| k.get_dword(IMAGE_QUALITY_VALUE));
+            let managed = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, false)
+                .ok()
+                .flatten()
+                .and_then(|k| k.get_dword(IMAGE_QUALITY_MANAGED))
+                == Some(1);
+            (current, managed)
+        }
+        #[cfg(not(windows))]
+        {
+            (None, false)
+        }
+    }
+
+    fn write_managed_lossless(&self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            use crate::win::{Key, HKEY_LOCAL_MACHINE};
+            // Write ownership marker FIRST so a crash can never leave an untracked value.
+            Key::create(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY)
+                .and_then(|k| k.set_dword(IMAGE_QUALITY_MANAGED, 1))
+                .context("recording ImageQualityManaged marker")?;
+            if let Err(e) = Key::create(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY)
+                .and_then(|k| k.set_dword(IMAGE_QUALITY_VALUE, 1))
+            {
+                if let Ok(Some(k)) = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, true) {
+                    let _ = k.delete_value(IMAGE_QUALITY_MANAGED);
+                }
+                return Err(e).context("setting ImageQuality = 1");
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            bail!("ImageQuality registry policy is only available on Windows")
+        }
+    }
+
+    fn delete_managed_lossless(&self) -> Result<()> {
+        #[cfg(windows)]
+        {
+            use crate::win::{Key, HKEY_LOCAL_MACHINE};
+            if let Some(k) = Key::open(HKEY_LOCAL_MACHINE, TS_POLICIES_KEY, true)? {
+                k.delete_value(IMAGE_QUALITY_VALUE)?;
+            }
+            if let Ok(Some(k)) = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, true) {
+                let _ = k.delete_value(IMAGE_QUALITY_MANAGED);
+            }
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(())
+        }
+    }
+
+    fn clear_marker_only(&self) {
+        #[cfg(windows)]
+        {
+            use crate::win::{Key, HKEY_LOCAL_MACHINE};
+            if let Ok(Some(k)) = Key::open(HKEY_LOCAL_MACHINE, PORTAL_STATE_KEY, true) {
+                let _ = k.delete_value(IMAGE_QUALITY_MANAGED);
+            }
+        }
+    }
+}
+
+/// Crash recovery at portal start: remove any leftover portal-managed
+/// `ImageQuality = 1` from an earlier process that exited while an exact
+/// connection was starting. Never modifies an administrator's own value.
+fn cleanup_stale_image_quality_with(store: &dyn ImageQualityStore) {
+    let (current, managed) = store.read();
+    match decide_image_quality(false, current, managed) {
+        ImageQualityAction::DeleteLosslessAndUnmark => {
+            if let Err(e) = store.delete_managed_lossless() {
+                tracing::warn!("startup cleanup: could not remove leftover ImageQuality=1: {e:#}");
+            } else {
+                tracing::info!("startup cleanup: removed leftover portal-managed ImageQuality=1");
+            }
+        }
+        ImageQualityAction::ClearMarkerOnly => {
+            store.clear_marker_only();
+            if let Some(other) = current.filter(|&v| v != 1) {
+                tracing::info!(
+                    "keeping existing administrator ImageQuality={other}; exact starts will fall back"
+                );
+            }
+        }
+        ImageQualityAction::Keep | ImageQualityAction::SetLosslessAndMark => {}
+    }
+}
+
+#[cfg(windows)]
+fn cleanup_stale_image_quality() {
+    cleanup_stale_image_quality_with(&SystemImageQualityStore);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GateMode {
+    None,
+    Exact,
+    H264,
+}
+
+struct GateState<S> {
+    mode: GateMode,
+    /// Strict turn handoff: when an active wave finishes while the opposite
+    /// mode is waiting, `prefer` pins the next wave to that waiting mode so
+    /// newly arriving or earlier-waking tasks of the old mode cannot cut ahead.
+    prefer: GateMode,
+    active: usize,
+    waiting_exact: usize,
+    waiting_h264: usize,
+    /// True when this gate wrote `ImageQuality = 1` for the current Exact wave
+    /// and must delete it once `active` drops back to 0.
+    wrote_lossless: bool,
+    exact_enabled: bool,
+    store: S,
+}
+
+/// Per-connection startup gate coordinating Windows' machine-wide `ImageQuality`
+/// value between exact (Planar) connections and Full-desktop H.264 connections.
+///
+/// - Exact starts may share the gate concurrently; the first writes
+///   `ImageQualityManaged = 1` then `ImageQuality = 1`, and the last deletes it
+///   as soon as graphics capabilities are confirmed, the start fails, or the
+///   bounded hold times out.
+/// - H.264 starts wait until `ImageQuality` is gone, then share the H.264 phase
+///   until Windows confirms H.264 capabilities (or timeout/failure).
+/// - Fair turn-taking prevents either mode from starving the other.
+/// - An administrator's own `ImageQuality` value is never overwritten or deleted.
+pub struct ImageQualityGate<S: ImageQualityStore = SystemImageQualityStore> {
+    state: std::sync::Mutex<GateState<S>>,
+    notify: tokio::sync::Notify,
+    max_wait_us: std::sync::atomic::AtomicU64,
+}
+
+/// Active hold on [`ImageQualityGate`]; releases automatically on drop so errors,
+/// cancellations, or timeouts never leak `ImageQuality = 1`.
+pub struct GateGuard<S: ImageQualityStore = SystemImageQualityStore> {
+    gate: std::sync::Arc<ImageQualityGate<S>>,
+    mode: GateMode,
+    /// True when `ImageQuality = 1` is active for this exact connection.
+    pub exact_enabled: bool,
+    /// How long this connection waited to enter the gate.
+    pub waited: std::time::Duration,
+    acquired_at: std::time::Instant,
+    released: bool,
+}
+
+pub type ImageQualityGuard = GateGuard<SystemImageQualityStore>;
+
+impl<S: ImageQualityStore> GateGuard<S> {
+    /// How long this guard has held the gate since acquisition.
+    pub fn hold_elapsed(&self) -> std::time::Duration {
+        self.acquired_at.elapsed()
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut st = self.gate.state.lock().unwrap();
+        st.active = st.active.saturating_sub(1);
+        if st.active == 0 {
+            if self.mode == GateMode::Exact && st.wrote_lossless {
+                if let Err(e) = st.store.delete_managed_lossless() {
+                    tracing::warn!("could not remove portal-managed ImageQuality=1 after exact start: {e:#}");
+                }
+                st.wrote_lossless = false;
+            }
+            st.exact_enabled = false;
+            st.prefer = match self.mode {
+                GateMode::Exact if st.waiting_h264 > 0 => GateMode::H264,
+                GateMode::H264 if st.waiting_exact > 0 => GateMode::Exact,
+                _ => GateMode::None,
+            };
+            st.mode = GateMode::None;
+            drop(st);
+            self.gate.notify.notify_waiters();
+        }
+    }
+}
+
+impl<S: ImageQualityStore> Drop for GateGuard<S> {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+impl<S: ImageQualityStore> ImageQualityGate<S> {
+    pub fn new(store: S) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            state: std::sync::Mutex::new(GateState {
+                mode: GateMode::None,
+                prefer: GateMode::None,
+                active: 0,
+                waiting_exact: 0,
+                waiting_h264: 0,
+                wrote_lossless: false,
+                exact_enabled: false,
+                store,
+            }),
+            notify: tokio::sync::Notify::new(),
+            max_wait_us: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn record_wait(&self, waited: std::time::Duration) {
+        let us = waited.as_micros().min(u64::MAX as u128) as u64;
+        self.max_wait_us.fetch_max(us, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Maximum wait observed across all connections since portal start (milliseconds).
+    pub fn max_wait_ms(&self) -> f64 {
+        self.max_wait_us.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0
+    }
+
+    /// Enter the startup gate for an exact (Planar) connection, waiting up to `timeout`.
+    pub async fn enter_exact(
+        self: &std::sync::Arc<Self>,
+        timeout: std::time::Duration,
+    ) -> Option<GateGuard<S>> {
+        let start = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + timeout;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.waiting_exact += 1;
+        }
+        let entered = loop {
+            let notified = self.notify.notified();
+            {
+                let mut st = self.state.lock().unwrap();
+                let can_enter = (st.mode == GateMode::None
+                    && (st.waiting_h264 == 0 || st.prefer == GateMode::Exact))
+                    || (st.mode == GateMode::Exact && st.waiting_h264 == 0);
+                if can_enter {
+                    st.waiting_exact -= 1;
+                    if st.prefer == GateMode::Exact {
+                        st.prefer = GateMode::None;
+                    }
+                    if st.active == 0 {
+                        let (current, managed) = st.store.read();
+                        match decide_image_quality(true, current, managed) {
+                            ImageQualityAction::SetLosslessAndMark => {
+                                match st.store.write_managed_lossless() {
+                                    Ok(()) => {
+                                        st.wrote_lossless = true;
+                                        st.exact_enabled = true;
+                                    }
+                                    Err(e) => {
+                                        tracing::warn!(
+                                            "exact start: could not set ImageQuality=1 (needs administrator rights): {e:#}"
+                                        );
+                                        st.wrote_lossless = false;
+                                        st.exact_enabled = false;
+                                    }
+                                }
+                            }
+                            ImageQualityAction::Keep => {
+                                // Already 1 (admin-set or leftover) -> exact works; never delete admin's value.
+                                // Admin set another value (0/2/3/4) -> never overwrite; exact_enabled=false.
+                                st.wrote_lossless = managed && current == Some(1);
+                                st.exact_enabled = current == Some(1);
+                                if let Some(other) = current.filter(|&v| v != 1) {
+                                    tracing::info!(
+                                        "keeping existing administrator ImageQuality={other}; exact start falling back"
+                                    );
+                                }
+                            }
+                            ImageQualityAction::ClearMarkerOnly => {
+                                st.store.clear_marker_only();
+                                st.wrote_lossless = false;
+                                st.exact_enabled = false;
+                                if let Some(other) = current.filter(|&v| v != 1) {
+                                    tracing::info!(
+                                        "keeping existing administrator ImageQuality={other}; exact start falling back"
+                                    );
+                                }
+                            }
+                            ImageQualityAction::DeleteLosslessAndUnmark => {
+                                st.wrote_lossless = false;
+                                st.exact_enabled = false;
+                            }
+                        }
+                    }
+                    let exact_enabled = st.exact_enabled;
+                    st.mode = GateMode::Exact;
+                    st.active += 1;
+                    break Some(exact_enabled);
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let mut st = self.state.lock().unwrap();
+                st.waiting_exact = st.waiting_exact.saturating_sub(1);
+                if st.waiting_exact == 0 && st.prefer == GateMode::Exact {
+                    st.prefer = GateMode::None;
+                }
+                drop(st);
+                self.notify.notify_waiters();
+                break None;
+            }
+        };
+        let waited = start.elapsed();
+        self.record_wait(waited);
+        entered.map(|exact_enabled| GateGuard {
+            gate: std::sync::Arc::clone(self),
+            mode: GateMode::Exact,
+            exact_enabled,
+            waited,
+            acquired_at: std::time::Instant::now(),
+            released: false,
+        })
+    }
+
+    /// Enter the startup gate for a Full-desktop H.264 connection, waiting up to
+    /// `timeout` for any in-progress exact starts to finish and remove `ImageQuality = 1`.
+    pub async fn enter_h264(
+        self: &std::sync::Arc<Self>,
+        timeout: std::time::Duration,
+    ) -> Option<GateGuard<S>> {
+        let start = std::time::Instant::now();
+        let deadline = tokio::time::Instant::now() + timeout;
+        {
+            let mut st = self.state.lock().unwrap();
+            st.waiting_h264 += 1;
+        }
+        let entered = loop {
+            let notified = self.notify.notified();
+            {
+                let mut st = self.state.lock().unwrap();
+                let can_enter = (st.mode == GateMode::None
+                    && (st.waiting_exact == 0 || st.prefer == GateMode::H264))
+                    || (st.mode == GateMode::H264 && st.waiting_exact == 0);
+                if can_enter {
+                    st.waiting_h264 -= 1;
+                    if st.prefer == GateMode::H264 {
+                        st.prefer = GateMode::None;
+                    }
+                    if st.active == 0 {
+                        // Safety belt: if a stale portal-managed value somehow lingered, clear it.
+                        let (current, managed) = st.store.read();
+                        if managed && current == Some(1) {
+                            let _ = st.store.delete_managed_lossless();
+                        }
+                    }
+                    st.mode = GateMode::H264;
+                    st.active += 1;
+                    break true;
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let mut st = self.state.lock().unwrap();
+                st.waiting_h264 = st.waiting_h264.saturating_sub(1);
+                if st.waiting_h264 == 0 && st.prefer == GateMode::H264 {
+                    st.prefer = GateMode::None;
+                }
+                drop(st);
+                self.notify.notify_waiters();
+                break false;
+            }
+        };
+        let waited = start.elapsed();
+        self.record_wait(waited);
+        if entered {
+            Some(GateGuard {
+                gate: std::sync::Arc::clone(self),
+                mode: GateMode::H264,
+                exact_enabled: false,
+                waited,
+                acquired_at: std::time::Instant::now(),
+                released: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Process-wide per-connection `ImageQuality` mode gate.
+pub fn image_quality_gate() -> &'static std::sync::Arc<ImageQualityGate<SystemImageQualityStore>> {
+    static GATE: std::sync::LazyLock<std::sync::Arc<ImageQualityGate<SystemImageQualityStore>>> =
+        std::sync::LazyLock::new(|| ImageQualityGate::new(SystemImageQualityStore));
+    &GATE
+}
+
+/// True when the local Windows host can use per-connection lossless graphics
+/// (`ImageQuality = 1` managed by the portal, or already set to `1` by admin).
+pub fn egfx_lossless_policy_enabled() -> bool {
+    #[cfg(windows)]
+    {
+        let (current, _) = SystemImageQualityStore.read();
+        current.is_none() || current == Some(1)
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -3855,6 +4335,266 @@ mod record_tests {
         // No complete record yet: an account it lacks cannot be told.
         assert!(shut_out(false, None, None));
         assert!(!shut_out(false, None, Some(false)));
+    }
+
+    #[test]
+    fn image_quality_policy_never_overwrites_admin_and_cleans_only_own_value() {
+        use super::{decide_image_quality, ImageQualityAction as A};
+        // Default (want lossless):
+        // - Absent -> set 1 and mark as portal-managed.
+        assert_eq!(decide_image_quality(true, None, false), A::SetLosslessAndMark);
+        assert_eq!(decide_image_quality(true, None, true), A::SetLosslessAndMark);
+        // - Already 1 -> keep as is (do not mark an admin-set 1 as portal-managed).
+        assert_eq!(decide_image_quality(true, Some(1), false), A::Keep);
+        assert_eq!(decide_image_quality(true, Some(1), true), A::Keep);
+        // - Admin/GPO set another value (2=High, 3=Medium, 4=Default) -> NEVER overwrite.
+        assert_eq!(decide_image_quality(true, Some(3), false), A::Keep);
+        assert_eq!(decide_image_quality(true, Some(2), true), A::ClearMarkerOnly);
+
+        // Switched off (EGFX_LOSSLESS=off):
+        // - Portal set it (managed + still 1) -> remove it and clear marker.
+        assert_eq!(decide_image_quality(false, Some(1), true), A::DeleteLosslessAndUnmark);
+        // - Admin set 1 (not managed) -> NEVER delete admin's value.
+        assert_eq!(decide_image_quality(false, Some(1), false), A::Keep);
+        // - Admin changed value to 3 after portal set 1 -> leave value, clear marker.
+        assert_eq!(decide_image_quality(false, Some(3), true), A::ClearMarkerOnly);
+        // - Already absent -> clear stale marker if present, else no-op.
+        assert_eq!(decide_image_quality(false, None, true), A::ClearMarkerOnly);
+        assert_eq!(decide_image_quality(false, None, false), A::Keep);
+    }
+
+    struct MemStore {
+        inner: std::sync::Arc<std::sync::Mutex<MemStoreState>>,
+    }
+
+    #[derive(Default)]
+    struct MemStoreState {
+        iq: Option<u32>,
+        managed: bool,
+        writes: usize,
+        deletes: usize,
+        marker_before_value: bool,
+    }
+
+    impl MemStore {
+        fn new(iq: Option<u32>, managed: bool) -> (Self, std::sync::Arc<std::sync::Mutex<MemStoreState>>) {
+            let inner = std::sync::Arc::new(std::sync::Mutex::new(MemStoreState {
+                iq,
+                managed,
+                writes: 0,
+                deletes: 0,
+                marker_before_value: false,
+            }));
+            (Self { inner: std::sync::Arc::clone(&inner) }, inner)
+        }
+    }
+
+    impl super::ImageQualityStore for MemStore {
+        fn read(&self) -> (Option<u32>, bool) {
+            let st = self.inner.lock().unwrap();
+            (st.iq, st.managed)
+        }
+
+        fn write_managed_lossless(&self) -> anyhow::Result<()> {
+            let mut st = self.inner.lock().unwrap();
+            // Verify marker is recorded first, then ImageQuality=1.
+            st.managed = true;
+            st.marker_before_value = st.managed && st.iq.is_none();
+            st.iq = Some(1);
+            st.writes += 1;
+            Ok(())
+        }
+
+        fn delete_managed_lossless(&self) -> anyhow::Result<()> {
+            let mut st = self.inner.lock().unwrap();
+            if st.iq.take().is_some() {
+                st.deletes += 1;
+            }
+            st.managed = false;
+            Ok(())
+        }
+
+        fn clear_marker_only(&self) {
+            self.inner.lock().unwrap().managed = false;
+        }
+    }
+
+    #[test]
+    fn portal_killed_while_value_is_set_recovers_on_next_start() {
+        let (store, st) = MemStore::new(Some(1), true);
+        super::cleanup_stale_image_quality_with(&store);
+        let s = st.lock().unwrap();
+        assert_eq!(s.iq, None);
+        assert!(!s.managed);
+        assert_eq!(s.deletes, 1);
+
+        // An admin's own ImageQuality=1 (without portal marker) is NEVER deleted.
+        let (admin_store, admin_st) = MemStore::new(Some(1), false);
+        super::cleanup_stale_image_quality_with(&admin_store);
+        let a = admin_st.lock().unwrap();
+        assert_eq!(a.iq, Some(1));
+        assert!(!a.managed);
+        assert_eq!(a.deletes, 0);
+    }
+
+    #[tokio::test]
+    async fn exact_start_that_hangs_releases_value_on_timeout_and_unblocks_h264() {
+        use std::time::Duration;
+        let (store, st) = MemStore::new(None, false);
+        let gate = super::ImageQualityGate::new(store);
+
+        let g_exact = gate.enter_exact(Duration::from_secs(1)).await.unwrap();
+        assert!(g_exact.exact_enabled);
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.iq, Some(1));
+            assert!(s.managed);
+            assert!(s.marker_before_value);
+        }
+
+        // H.264 tries to enter while exact start hangs past a short wait timeout.
+        assert!(gate.enter_h264(Duration::from_millis(40)).await.is_none());
+
+        // Exact start hold times out and drops its guard -> value deleted immediately.
+        drop(g_exact);
+        {
+            let s = st.lock().unwrap();
+            assert_eq!(s.iq, None);
+            assert!(!s.managed);
+            assert_eq!(s.deletes, 1);
+        }
+
+        // H.264 can now enter cleanly with ImageQuality absent.
+        let g_h264 = gate.enter_h264(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(st.lock().unwrap().iq, None);
+        drop(g_h264);
+    }
+
+    #[tokio::test]
+    async fn h264_start_waits_until_exact_finishes_and_value_is_gone() {
+        use std::time::Duration;
+        let (store, st) = MemStore::new(None, false);
+        let gate = super::ImageQualityGate::new(store);
+
+        let g1 = gate.enter_exact(Duration::from_secs(1)).await.unwrap();
+        let g2 = gate.enter_exact(Duration::from_secs(1)).await.unwrap();
+        assert_eq!(st.lock().unwrap().writes, 1, "concurrent exact starts share one write");
+
+        let gate_h = std::sync::Arc::clone(&gate);
+        let st_h = std::sync::Arc::clone(&st);
+        let h_task = tokio::spawn(async move {
+            let g_h = gate_h.enter_h264(Duration::from_secs(2)).await.unwrap();
+            let seen_iq = st_h.lock().unwrap().iq;
+            let waited = g_h.waited;
+            drop(g_h);
+            (seen_iq, waited)
+        });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!h_task.is_finished(), "H.264 must wait while exact starts hold gate");
+
+        // Releasing first exact keeps ImageQuality=1 while second exact is still starting.
+        drop(g1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(st.lock().unwrap().iq, Some(1));
+        assert!(!h_task.is_finished());
+
+        // Releasing last exact removes ImageQuality=1 and wakes H.264.
+        drop(g2);
+        let (seen_iq, waited) = h_task.await.unwrap();
+        assert_eq!(seen_iq, None, "H.264 must see ImageQuality absent");
+        assert!(waited >= Duration::from_millis(40));
+        assert!(gate.max_wait_ms() >= 40.0);
+    }
+
+    #[tokio::test]
+    async fn admin_own_value_is_never_overwritten_or_deleted() {
+        use std::time::Duration;
+        // Case A: Admin set ImageQuality=2 (High) -> exact falls back, value untouched.
+        let (store2, st2) = MemStore::new(Some(2), false);
+        let gate2 = super::ImageQualityGate::new(store2);
+        let g = gate2.enter_exact(Duration::from_secs(1)).await.unwrap();
+        assert!(!g.exact_enabled);
+        drop(g);
+        {
+            let s = st2.lock().unwrap();
+            assert_eq!(s.iq, Some(2));
+            assert!(!s.managed);
+            assert_eq!(s.writes, 0);
+            assert_eq!(s.deletes, 0);
+        }
+
+        // Case B: Admin set ImageQuality=1 -> exact works, value NOT deleted on release.
+        let (store1, st1) = MemStore::new(Some(1), false);
+        let gate1 = super::ImageQualityGate::new(store1);
+        let g = gate1.enter_exact(Duration::from_secs(1)).await.unwrap();
+        assert!(g.exact_enabled);
+        drop(g);
+        {
+            let s = st1.lock().unwrap();
+            assert_eq!(s.iq, Some(1));
+            assert!(!s.managed);
+            assert_eq!(s.writes, 0);
+            assert_eq!(s.deletes, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn many_exact_starts_in_a_row_cannot_starve_waiting_h264() {
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        let (store, st) = MemStore::new(None, false);
+        let gate = super::ImageQualityGate::new(store);
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        // Exact #1 is currently starting.
+        let g_first = gate.enter_exact(Duration::from_secs(1)).await.unwrap();
+        order.lock().unwrap().push("exact_initial");
+
+        // Full desktop H.264 start arrives and waits behind Exact #1.
+        let gate_h = Arc::clone(&gate);
+        let st_h = Arc::clone(&st);
+        let order_h = Arc::clone(&order);
+        let h_task = tokio::spawn(async move {
+            let g_h = gate_h.enter_h264(Duration::from_secs(2)).await.unwrap();
+            assert_eq!(st_h.lock().unwrap().iq, None, "H.264 must see ImageQuality absent");
+            order_h.lock().unwrap().push("h264");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(g_h);
+        });
+
+        // Give H.264 time to register in waiting_h264.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Five new exact starts arrive in a row while H.264 is waiting:
+        // NONE of them may jump ahead of the waiting H.264 start.
+        let mut exact_tasks = Vec::new();
+        for _ in 0..5 {
+            let gate_e = Arc::clone(&gate);
+            let order_e = Arc::clone(&order);
+            exact_tasks.push(tokio::spawn(async move {
+                let g_e = gate_e.enter_exact(Duration::from_secs(2)).await.unwrap();
+                order_e.lock().unwrap().push("exact_after");
+                drop(g_e);
+            }));
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        // Release Exact #1 -> H.264 MUST run next, strictly before all 5 queued exact starts.
+        drop(g_first);
+
+        h_task.await.unwrap();
+        for t in exact_tasks {
+            t.await.unwrap();
+        }
+
+        let seq = order.lock().unwrap().clone();
+        assert_eq!(seq.len(), 7);
+        assert_eq!(seq[0], "exact_initial");
+        assert_eq!(seq[1], "h264", "waiting H.264 must run before queued exact starts, got {seq:?}");
+        assert!(seq[2..].iter().all(|&x| x == "exact_after"));
+        assert_eq!(st.lock().unwrap().iq, None);
     }
 }
 

@@ -317,16 +317,29 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
   function fit() {
     if (touchUi) { touchLayout(); return; }
-    var v = view(), availH = v.h;
+    var v = view(), insetW = (typeof barW === "number" ? barW : 0), availW = Math.max(1, v.w - insetW), availH = Math.max(1, v.h - barH), dpr = window.devicePixelRatio || 1;
     // With a second screen, this window shows only the first monitor (the left
     // part of the desktop); the rest of the canvas lies off to the right.
     var shownW = screens ? Math.min(screens[0].w, canvas.width) : canvas.width;
-    var s = Math.min(v.w / shownW, availH / canvas.height, 1);
-    var w = Math.round(canvas.width * s), h = Math.round(canvas.height * s), sw = Math.round(shownW * s);
-    canvas.style.width = w + "px";
-    canvas.style.height = h + "px";
-    canvas.style.left = Math.round(v.x + (v.w - sw) / 2) + "px";
-    canvas.style.top = Math.round(v.y + (availH - h) / 2) + "px";
+    var w, h, sw, s;
+    // Native 1:1 match: draw each canvas pixel onto exactly one physical display
+    // pixel with zero browser resampling (no CSS blur from rounding). Uses
+    // shownW so screen 1 stays 1:1 sharp even while screen 2 is open.
+    var nativeMatch = zoom === 1 && fitWindow && shownW > 1 && canvas.height > 1 &&
+      Math.abs(shownW - availW * dpr) <= 6 && Math.abs(canvas.height - availH * dpr) <= 6;
+    if (nativeMatch) {
+      w = canvas.width / dpr; h = canvas.height / dpr; sw = shownW / dpr; s = 1 / dpr;
+    } else {
+      s = Math.min(availW / shownW, availH / canvas.height) * zoom;
+      w = Math.round(canvas.width * s); h = Math.round(canvas.height * s); sw = Math.round(shownW * s);
+    }
+    // Larger than the viewport (zoomed in): keep the pointer in view. Otherwise centre.
+    var left = sw <= v.w ? (v.w - sw) / 2 : Math.min(0, Math.max(v.w - sw, v.w / 2 - cur.x * s));
+    var top = h <= availH ? (availH - h) / 2 : Math.min(0, Math.max(availH - h, availH / 2 - cur.y * s));
+    canvas.style.width = (nativeMatch ? w : Math.round(w)) + "px";
+    canvas.style.height = (nativeMatch ? h : Math.round(h)) + "px";
+    canvas.style.left = (Math.round((v.x + left) * dpr) / dpr) + "px";
+    canvas.style.top = (Math.round((v.y + top) * dpr) / dpr) + "px";
   }
 
   // ---- phones and tablets: layout ----
@@ -358,7 +371,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     tg.L = { w: W - i.l - i.r, h: H - i.t - i.b };
     var keysH = keysOpen ? 52 : 0, bottom = kbUp ? 0 : i.b;
     tg.V = { x: v.x + i.l, y: v.y + i.t, w: v.w - i.l - i.r, h: Math.max(80, v.h - i.t - bottom - keysH) };
-    tg.s0 = Math.min(tg.L.w / shownWidth(), tg.L.h / canvas.height);
+    var s0 = Math.min(tg.L.w / shownWidth(), tg.L.h / canvas.height), dpr = window.devicePixelRatio || 1;
+    // Snap to exact 1:1 physical pixels when within ~1% so Fit stays sharp.
+    tg.s0 = Math.abs(s0 * dpr - 1) <= 0.01 ? 1 / dpr : s0;
     var k = $("keys");
     k.style.transform = "translate3d(0," + Math.round(v.y + v.h - bottom - 52) + "px,0)";
     k.style.left = v.x + "px"; k.style.width = v.w + "px";
@@ -439,38 +454,101 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   window.addEventListener("orientationchange", function () { setTimeout(fit, 300); });
 
   // ---- session size ----
-  // "Fit to window" (default on phones and tablets): the Windows session takes
-  // the size of the browser window. Otherwise it has the portal's fixed size
-  // (1920x1080 by default) and the browser scales it. On a slow link ("Quality:
-  // Auto" or "Fast") the session is made smaller, which needs much less data.
+  // By default ("Fit to window" on, unless an explicit SESSION_SIZE is set on
+  // the portal), the Windows session matches the real physical pixels of this
+  // display area (CSS size x devicePixelRatio) with the matching Windows scale
+  // factor, drawn 1:1 with no resampling. On a slow link ("Quality: Auto" or
+  // "Fast") the session is made smaller, which needs less data.
+  var rtc = __RTC__;
+  var WIN_SCALES = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+  function snapScale(pct) {
+    var c = Math.max(100, Math.min(500, pct || 100)), best = 100, diff = 1e9;
+    for (var i = 0; i < WIN_SCALES.length; i++) {
+      var d = Math.abs(WIN_SCALES[i] - c);
+      if (d < diff) { diff = d; best = WIN_SCALES[i]; }
+    }
+    return best;
+  }
   var phone = matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 900;
-  var fitWindow = pref("fit", phone), quality = prefText("quality", "auto"), slowLink = false, askedSize = null;
+  // "fit" is stored only when the user explicitly toggles Fit, so existing
+  // users who kept the default move to native resolution automatically while
+  // explicit choices are preserved.
+  var FIT_PREF = "fit";
+  var fitWindow = pref(FIT_PREF, phone || !rtc.fixed), quality = prefText("quality", "auto"), slowLink = false, askedSize = null;
   function prefText(name, fallback) { try { return localStorage.getItem("portal." + name) || fallback; } catch (e) { return fallback; } }
   function setPrefText(name, v) { try { localStorage.setItem("portal." + name, v); } catch (e) {} }
   function wantedSize() {
-    var w, h;
+    var dpr = window.devicePixelRatio || 1;
+    var availW = Math.max(200, window.innerWidth - (typeof barW === "number" ? barW : 0));
+    var availH = Math.max(200, window.innerHeight - barH);
+    var w, h, sc = 100;
     if (fitWindow) {
-      // Phones get a desktop-sized session (at least 1280 wide in landscape), not a tiny one.
-      var k = phone ? Math.max(1, Math.min(2, 1280 / Math.max(window.innerWidth, window.innerHeight))) : 1;
-      w = window.innerWidth * k; h = (window.innerHeight - barH) * k;
-    } else if (rtc.fixed) { w = rtc.fixed[0]; h = rtc.fixed[1]; }
-    else { w = window.innerWidth; h = window.innerHeight; }
-    if (quality === "fast" || (quality === "auto" && slowLink)) { w *= 0.67; h *= 0.67; }
-    return { w: Math.round(w), h: Math.round(h) };
+      var pw = availW * dpr, ph = availH * dpr;
+      if (phone) {
+        // Phones: keep sharp native pixels and ensure at least 1280 logical
+        // width on the long edge so desktop programs stay usable.
+        var longSide = Math.max(pw, ph);
+        if (longSide < 1280) {
+          var boost = 1280 / Math.max(1, longSide);
+          w = pw * boost; h = ph * boost; sc = 100;
+        } else {
+          w = pw; h = ph; sc = Math.min(dpr * 100, (longSide / 1280) * 100);
+        }
+      } else {
+        w = pw; h = ph; sc = dpr * 100;
+      }
+    } else if (rtc.fixed) {
+      w = rtc.fixed[0]; h = rtc.fixed[1]; sc = 100;
+    } else {
+      w = 1920; h = 1080; sc = 100;
+    }
+    if (quality === "fast" || (quality === "auto" && slowLink)) { w *= 0.67; h *= 0.67; sc *= 0.67; }
+    // Keep within protocol and H.264 Level 5.2 limits (4096x2400 and <= 36,864
+    // macroblocks), preserving aspect ratio and physical UI size.
+    var maxW = 4096, maxH = 2400, maxMbs = 36864, maxArea = maxMbs * 256, cap = 1;
+    if (w > maxW) cap = Math.min(cap, maxW / w);
+    if (h > maxH) cap = Math.min(cap, maxH / h);
+    if (w * h * cap * cap > maxArea) cap = Math.min(cap, Math.sqrt(maxArea / (w * h)));
+    if (cap < 1) { w *= cap; h *= cap; sc *= cap; }
+    w = Math.max(320, Math.round(w) & ~3);
+    h = Math.max(320, Math.round(h) & ~1);
+    while (Math.ceil(w / 16) * Math.ceil(h / 16) > maxMbs) {
+      var mbScale = Math.sqrt(maxMbs / (Math.ceil(w / 16) * Math.ceil(h / 16)));
+      var nw = Math.max(320, Math.floor(w * mbScale) & ~3);
+      var nh = Math.max(320, Math.floor(h * mbScale) & ~1);
+      if (nw === w && nh === h) { if (w >= h && w > 320) nw -= 4; else if (h > 320) nh -= 2; else break; }
+      w = nw; h = nh; sc *= mbScale;
+    }
+    return { w: w, h: h, sc: snapScale(sc) };
   }
   function applySize() {
     if (screen2) { sendScreens(); return; }
     var s = wantedSize();
-    if (askedSize && askedSize.w === s.w && askedSize.h === s.h) return;
+    if (askedSize && askedSize.w === s.w && askedSize.h === s.h && askedSize.sc === s.sc) return;
     askedSize = s;
-    send({ t: "resize", w: s.w, h: s.h });
+    send({ t: "resize", w: s.w, h: s.h, sc: s.sc });
   }
   var resizeTimer = null;
-  window.addEventListener("resize", function () {
+  function scheduleResize(delay) {
     fit();
     clearTimeout(resizeTimer);
-    if (fitWindow) resizeTimer = setTimeout(applySize, 350);
-  });
+    if (fitWindow) resizeTimer = setTimeout(applySize, delay || 350);
+  }
+  window.addEventListener("resize", function () { scheduleResize(350); });
+  // Detect moving the window to another monitor or changing browser zoom (DPR change).
+  var dprMedia = null;
+  function watchDpr() {
+    if (!window.matchMedia) return;
+    if (dprMedia) {
+      if (dprMedia.removeEventListener) dprMedia.removeEventListener("change", onDprChange);
+      else if (dprMedia.removeListener) dprMedia.removeListener(onDprChange);
+    }
+    dprMedia = window.matchMedia("(resolution: " + (window.devicePixelRatio || 1) + "dppx)");
+    if (dprMedia.addEventListener) dprMedia.addEventListener("change", onDprChange);
+    else if (dprMedia.addListener) dprMedia.addListener(onDprChange);
+  }
+  function onDprChange() { watchDpr(); scheduleResize(250); }
+  watchDpr();
 
   function showEnd(title, detail) {
     closed = true;
@@ -483,10 +561,9 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   // ---- link to the portal: a direct peer-to-peer channel when possible, else a WebSocket ----
-  var rtc = __RTC__;
   var firstSize = wantedSize();
   askedSize = firstSize;
-  var query = "?w=" + firstSize.w + "&h=" + firstSize.h + "&sz=1";
+  var query = "?w=" + firstSize.w + "&h=" + firstSize.h + "&sc=" + firstSize.sc + "&sz=1";
   var link = null;                       // { send(string), kind }
   function send(obj) {
     if (obj.t === "rel") clearMods();    // Windows lets go of Ctrl, Alt, Shift and Win too
@@ -504,25 +581,104 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   // ---- H.264 motion layer: moving areas arrive as video, decoded per block ----
+  // Offscreen backing canvas for the tile + motion-hybrid paths: multi-batch
+  // frames are assembled off screen and presented whole, so the visible canvas
+  // never tears strip-by-strip.
+  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tileRepairTimer = null, tileRepairWaitBatch = false, tileRepairDelay = 1200, lastTileSeq = 0, tilePresented = false, tileArrival = 0;
+  function clearTileRepairTimer() {
+    if (tileRepairTimer !== null) { clearTimeout(tileRepairTimer); tileRepairTimer = null; }
+  }
+  function armTileRepairTimer() {
+    clearTileRepairTimer();
+    if (!tileDamaged || !tileRepairWaitBatch) return;
+    tileRepairTimer = setTimeout(function () {
+      tileRepairTimer = null;
+      if (tileDamaged && tileRepairWaitBatch && (typeof link === "undefined" || (link && !closed))) {
+        send({ t: "ack", n: lastTileSeq, bad: 1 });
+        tileRepairDelay = Math.min(tileRepairDelay * 2, 10000);
+        armTileRepairTimer();
+      }
+    }, tileRepairDelay);
+  }
+  function requestTileRepair(seq) {
+    lastTileSeq = seq;
+    if (!tileRepairSent) {
+      tileRepairSent = true;
+      tileRepairWaitBatch = true;
+      tileRepairDelay = 1200;
+      send({ t: "ack", n: seq, bad: 1 });
+      armTileRepairTimer();
+    } else {
+      // Repair already requested: acknowledge normally without sending another
+      // bad:1 so slow links never enter a repair loop.
+      send({ t: "ack", n: seq });
+    }
+  }
+  function clearTileCache() {
+    for (var k in tileCache) { if (tileCache[k] && tileCache[k].close) tileCache[k].close(); }
+    tileCache = {};
+  }
+  function tileSurface() {
+    if (!tileSurf || tileSurf.w !== canvas.width || tileSurf.h !== canvas.height) {
+      var c = document.createElement("canvas");
+      c.width = canvas.width; c.height = canvas.height;
+      tileSurf = { w: canvas.width, h: canvas.height, canvas: c, ctx: c.getContext("2d", { alpha: false }) };
+    }
+    return tileSurf;
+  }
+  function tilePresent() {
+    if (!tileSurf) return;
+    ctx.drawImage(tileSurf.canvas, 0, 0);
+  }
+  // ---- H.264 motion layer (legacy fallback path only): moving areas arrive as video per block ----
   var VCODEC = "avc1.42E01E";
-  var decoders = {};                     // block index -> decoder state
+  var decoders = {}; // block index -> decoder state
   function vstop(b) {
     var d = decoders[b];
-    if (d) { try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {} delete decoders[b]; }
+    if (d) {
+      d.closed = true;
+      if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} d.pendingFrame = null; }
+      try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
+      delete decoders[b];
+    }
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
-    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null };
+    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, pendingFrame: null, drawScheduled: false };
     try {
       d.dec = new VideoDecoder({
         output: function (frame) {
-          try {
-            ctx.drawImage(frame, d.x, d.y);
-            if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
-          } catch (e) {}
-          frame.close();
+          if (d.closed || decoders[b] !== d) { frame.close(); return; }
+          // Keep at most one decoded frame waiting on `draw` so slow image decodes
+          // never let video frames pile up in memory while preserving strict order
+          // behind any earlier tile batches (including FMT_COPY).
+          if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} }
+          d.pendingFrame = frame;
+          if (!d.drawScheduled) {
+            d.drawScheduled = true;
+            draw = draw.then(function () {
+              d.drawScheduled = false;
+              var f = d.pendingFrame;
+              d.pendingFrame = null;
+              if (!f) return;
+              if (d.closed || decoders[b] !== d) { f.close(); return; }
+              try {
+                var surf = tileSurface();
+                surf.ctx.drawImage(f, d.x, d.y);
+                if (tilePresented && !tileDamaged) {
+                  // Present only this video block's rectangle so an unfinished
+                  // multi-batch tile sweep elsewhere on tileSurf never tears.
+                  ctx.drawImage(surf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
+                  gstats.frames++;
+                  painted();
+                  if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+                }
+              } catch (e) {}
+              f.close();
+            });
+          }
         },
-        error: function () { vstop(b); }      // decode failed; the next crisp tile repaints
+        error: function () { vstop(b); } // decode failed; the next crisp tile repaints
       });
       d.dec.configure({ codec: VCODEC, optimizeForLatency: true, hardwareAcceleration: "prefer-hardware" });
     } catch (e) { d.dec = null; }
@@ -535,7 +691,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (!d || !d.dec || d.gen !== gen) return; // no decoder, or a stale packet from a previous run
     if (seq < d.next) return;                 // already delivered (channel is reliable)
     d.buf[seq] = { key: key, data: new Uint8Array(buf.slice(12, 12 + len)) };
-    // The channel is unordered, so release frames to the decoder in order.
+    // Release frames to the decoder in sequence order.
     while (d.buf[d.next]) {
       var f = d.buf[d.next]; delete d.buf[d.next];
       if (d.started || f.key) {                // a decoder must start on a keyframe
@@ -551,13 +707,23 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     for (var b in decoders) out.push({ b: +b, next: decoders[b].next, started: decoders[b].started, x: decoders[b].x, y: decoders[b].y });
     return out;
   };
-  // When a crisp tile lands inside a block we are decoding, the server has demoted
-  // that block back to tiles; drop the decoder so the sharp pixels are authoritative.
-  function tilePaintedAt(x, y, w, h) {
+  // When a crisp tile sent AFTER vstart lands inside a block we are decoding,
+  // the server has demoted that block back to tiles; drop the decoder so sharp
+  // pixels are authoritative. Ignore tiles from batches that arrived before vstart.
+  function tilePaintedAt(x, y, w, h, arrival) {
     for (var b in decoders) {
       var d = decoders[b];
+      if (arrival <= d.afterArrival) continue;
       if (x < d.x + d.w && x + w > d.x && y < d.y + d.h && y + h > d.y) vstop(b);
     }
+  }
+  function copyTouchesVideo(x, y, w, h, arrival) {
+    for (var b in decoders) {
+      var d = decoders[b];
+      if (arrival <= d.afterArrival) continue;
+      if (x < d.x + d.w && x + w > d.x && y < d.y + d.h && y + h > d.y) return true;
+    }
+    return false;
   }
 
   // ---- Windows' graphics pipeline: its own H.264 and drawing commands, applied in order ----
@@ -565,53 +731,94 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // previous one finished, so the canvas always matches what Windows drew.
   var GCODEC = "avc1.640034";            // H.264 High; what Windows sends
   var GHW = /[?&]gsw=1/.test(location.search) ? "prefer-software" : /[?&]ghw=1/.test(location.search) ? "prefer-hardware" : "no-preference";
-  var gq = Promise.resolve(), gts = 0;
-  var gsurf = {}, gcache = {}, gdec = {};
+  var gq = Promise.resolve(), gts = 0, ggen = 0;
+  var gsurf = {}, gcache = {}, gdec = {}, gfxNeedFull = true, gfxFullCount = 0;
   // Read-only counters for tests and diagnostics.
   var gstats = { frames: 0, pictures: 0, drawn: 0, timeouts: 0, errors: 0, lastFrameAt: 0, decodeMs: 0, queueMs: 0, queued: 0, decoderQueue: 0, maxDecoderQueue: 0, ops: {} };
   window.__gstats = gstats;
   function gqueue(fn) {
     gq = gq.then(fn).catch(function (e) { if (window.console) console.warn("gfx", e); });
   }
+  function gcloseDec(sid) {
+    var d = gdec[sid];
+    if (!d) return;
+    delete gdec[sid];
+    d.waiting.forEach(function (w) { w.done(null); });
+    d.waiting = [];
+    try { d.dec.close(); } catch (e) {}
+  }
   function gsurface(id, w, h) {
     var c = document.createElement("canvas");
     c.width = w; c.height = h;
-    return { w: w, h: h, canvas: c, ctx: c.getContext("2d", { alpha: false }), mapped: false, x: 0, y: 0 };
+    return { w: w, h: h, canvas: c, ctx: c.getContext("2d", { alpha: false }), mapped: false, x: 0, y: 0, dirty: null };
+  }
+  function markGfxDirty(s, x, y, w, h) {
+    if (!s || w <= 0 || h <= 0) return;
+    var x0 = Math.max(0, Math.floor(x)), y0 = Math.max(0, Math.floor(y));
+    var x1 = Math.min(s.w, Math.ceil(x + w)), y1 = Math.min(s.h, Math.ceil(y + h));
+    if (x1 <= x0 || y1 <= y0) return;
+    if (!s.dirty) s.dirty = [x0, y0, x1, y1];
+    else {
+      if (x0 < s.dirty[0]) s.dirty[0] = x0;
+      if (y0 < s.dirty[1]) s.dirty[1] = y0;
+      if (x1 > s.dirty[2]) s.dirty[2] = x1;
+      if (y1 > s.dirty[3]) s.dirty[3] = y1;
+    }
+  }
+  function gdrawVideoFrame(sid, w, frame) {
+    var s = gsurf[sid];
+    if (w && w.draw && s && w.rects.length) {
+      // One draw per picture, clipped to the changed rectangles: every drawImage
+      // of a video frame converts the whole picture, so drawing each rectangle
+      // separately would convert it dozens of times.
+      var c = s.ctx;
+      c.save();
+      c.beginPath();
+      for (var i = 0; i < w.rects.length; i++) {
+        var r = w.rects[i];
+        if (r[2] > 0 && r[3] > 0) {
+          c.rect(r[0], r[1], r[2], r[3]);
+          markGfxDirty(s, r[0], r[1], r[2], r[3]);
+        }
+      }
+      c.clip();
+      c.drawImage(frame, 0, 0);
+      c.restore();
+    }
+    frame.close();
   }
   function gdecoder(sid) {
     var d = gdec[sid];
     if (d && d.dec.state !== "closed") return d;
+    var myGen = ggen;
     d = { waiting: [], started: false, dec: null };
     d.dec = new VideoDecoder({
       output: function (frame) {
-        var w = d.waiting.shift(), s = gsurf[sid];
+        if (myGen !== ggen) { frame.close(); return; }
+        var w = d.waiting.shift();
         gstats.pictures++;
         if (w) gstats.decodeMs += performance.now() - w.at;
         if (w && w.draw) gstats.drawn++;
-        if (w && w.draw && s && w.rects.length) {
-          // One draw per picture, clipped to the changed rectangles: every drawImage
-          // of a video frame converts the whole picture, so drawing each rectangle
-          // separately would convert it dozens of times.
-          var c = s.ctx;
-          c.save();
-          c.beginPath();
-          for (var i = 0; i < w.rects.length; i++) {
-            var r = w.rects[i];
-            if (r[2] > 0 && r[3] > 0) c.rect(r[0], r[1], r[2], r[3]);
-          }
-          c.clip();
-          c.drawImage(frame, 0, 0);
-          c.restore();
+        if (!w || !w.draw) {
+          frame.close();
+          if (w) w.done(null);
+          return;
         }
-        frame.close();
-        // A picture that came after its frame was shown: show it now.
-        if (w && w.late && w.draw) gpresent();
-        if (w) w.done();
+        if (w.late) {
+          // A picture that came after its frame's watchdog fired: draw in order and show now.
+          gqueue(function () {
+            if (myGen !== ggen) { frame.close(); return; }
+            gdrawVideoFrame(sid, w, frame);
+            gpresent();
+          });
+          return;
+        }
+        w.done(frame);
       },
       error: function (e) {
         if (window.console) console.warn("gfx decoder", e);
         gstats.errors++;
-        d.waiting.forEach(function (w) { w.done(); });
+        d.waiting.forEach(function (w) { w.done(null); });
         d.waiting = [];
         if (gdec[sid] === d) delete gdec[sid];
       }
@@ -620,29 +827,62 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     gdec[sid] = d;
     return d;
   }
+  function gfinishFrame(id) {
+    gpresent();
+    send({ t: "fa", id: id });
+    gstats.frames++; gstats.lastFrameAt = performance.now();
+    if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+  }
   function gvideo(buf) {
-    var v = new DataView(buf), sid = v.getUint16(1, true), flags = v.getUint8(3), n = v.getUint16(4, true), off = 6, rects = [];
+    var v = new DataView(buf), sid = v.getUint16(1, true), flags = v.getUint8(3), n = v.getUint16(4, true);
+    var endFrame = (flags & 4) !== 0 ? v.getUint32(6, true) : null;
+    var off = endFrame !== null ? 10 : 6, rects = [];
     for (var i = 0; i < n; i++, off += 8) rects.push([v.getUint16(off, true), v.getUint16(off + 2, true), v.getUint16(off + 4, true), v.getUint16(off + 6, true)]);
     var data = new Uint8Array(buf, off), key = (flags & 2) !== 0, draw = (flags & 1) !== 0, arrived = performance.now();
+    // Submit to VideoDecoder immediately without blocking on prior output, so
+    // decoders that buffer one frame stay at full frame rate while surface draws
+    // and EndFrame stay strictly ordered on `gq`.
+    var myGen = ggen, d = gdecoder(sid);
+    if (!d.started && !key) {
+      if (endFrame !== null) gqueue(function () { if (myGen === ggen) gfinishFrame(endFrame); });
+      return;                           // a decoder must begin at a keyframe
+    }
+    d.started = true;
+    gstats.maxDecoderQueue = Math.max(gstats.maxDecoderQueue, d.dec.decodeQueueSize, d.waiting.length);
+    var entry = { draw: draw, rects: rects, late: false, done: function () {}, at: performance.now() };
+    var ready = null;
+    if (draw) {
+      ready = new Promise(function (resolve) {
+        var settled = false, wd = null;
+        entry.done = function (frame) {
+          if (settled) { if (frame) frame.close(); return; }
+          settled = true; clearTimeout(wd); resolve(frame);
+        };
+        wd = setTimeout(function () {
+          if (!settled) { gstats.timeouts++; entry.late = true; entry.done(null); }
+        }, 120);
+      });
+    }
+    d.waiting.push(entry);
+    try {
+      d.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: (gts += 16667), data: data }));
+    } catch (e) {
+      var idx = d.waiting.indexOf(entry);
+      if (idx >= 0) d.waiting.splice(idx, 1);
+      entry.done(null);
+      if (endFrame !== null) gqueue(function () { if (myGen === ggen) gfinishFrame(endFrame); });
+      return;
+    }
     gqueue(function () {
       gstats.queueMs += performance.now() - arrived; gstats.queued++;
-      var d = gdecoder(sid);
-      if (!d.started && !key) return;     // a decoder must begin at a keyframe
-      d.started = true;
-      // Decoders may hold a picture back until the next one arrives. Pictures that
-      // are not drawn (AVC444 auxiliary views) never hold the queue; a drawn one
-      // holds it briefly so later commands paint over it in the right order.
-      gstats.maxDecoderQueue = Math.max(gstats.maxDecoderQueue, d.dec.decodeQueueSize, d.waiting.length);
-      var entry = { draw: draw, rects: rects, done: function () {}, at: performance.now() };
-      d.waiting.push(entry);
-      try {
-        d.dec.decode(new EncodedVideoChunk({ type: key ? "key" : "delta", timestamp: (gts += 16667), data: data }));
-      } catch (e) { d.waiting.splice(d.waiting.indexOf(entry), 1); return; }
-      if (!draw) return;
-      return new Promise(function (resolve) {
-        var settled = false;
-        entry.done = function () { if (!settled) { settled = true; resolve(); } };
-        setTimeout(function () { if (!settled) { gstats.timeouts++; entry.late = true; entry.done(); } }, 40);
+      if (!ready) {
+        if (endFrame !== null && myGen === ggen) gfinishFrame(endFrame);
+        return;
+      }
+      return ready.then(function (frame) {
+        if (myGen !== ggen) { if (frame) frame.close(); return; }
+        if (frame) gdrawVideoFrame(sid, entry, frame);
+        if (endFrame !== null) gfinishFrame(endFrame);
       });
     });
   }
@@ -651,38 +891,72 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var blob = new Blob([new Uint8Array(buf, 11)], { type: "image/png" });
     var bmp = createImageBitmap(blob);   // decode starts now, drawing waits its turn
     gqueue(function () {
-      return bmp.then(function (b) { var s = gsurf[sid]; if (s) s.ctx.drawImage(b, x, y); if (b.close) b.close(); });
+      return bmp.then(function (b) {
+        var s = gsurf[sid];
+        if (s) { s.ctx.drawImage(b, x, y); markGfxDirty(s, x, y, b.width, b.height); }
+        if (b.close) b.close();
+      });
     });
   }
-  // Show the finished frame: copy every mapped surface to the visible canvas.
-  function gpresent() {
-    for (var id in gsurf) { var s = gsurf[id]; if (s.mapped) ctx.drawImage(s.canvas, s.x, s.y); }
+  // Show the finished frame: copy mapped surfaces to the visible canvas.
+  // When a single unscaled surface is mapped (the standard desktop case), copy
+  // only its dirty bounding box to avoid redundant full-4K GPU blits, with a
+  // full present after size/reset/context loss and periodically.
+  function gpresent(full) {
+    if (gfxNeedFull || (++gfxFullCount >= 120)) { full = true; gfxNeedFull = false; gfxFullCount = 0; }
+    var mappedCount = 0;
+    for (var id in gsurf) { if (gsurf[id].mapped) mappedCount++; }
+    var useDirty = !full && mappedCount === 1;
+    for (var sid in gsurf) {
+      var s = gsurf[sid];
+      if (!s.mapped) continue;
+      if (s.tw && s.th && (s.tw !== s.w || s.th !== s.h)) {
+        ctx.drawImage(s.canvas, 0, 0, s.w, s.h, s.x, s.y, s.tw, s.th);
+      } else if (useDirty) {
+        if (s.dirty) {
+          var d = s.dirty, dw = d[2] - d[0], dh = d[3] - d[1];
+          if (dw > 0 && dh > 0) ctx.drawImage(s.canvas, d[0], d[1], dw, dh, s.x + d[0], s.y + d[1], dw, dh);
+        }
+      } else {
+        ctx.drawImage(s.canvas, s.x, s.y);
+      }
+      s.dirty = null;
+    }
     painted();
   }
+  canvas.addEventListener("contextrestored", function () {
+    gfxNeedFull = true;
+    if (tileSurf && tilePresented && !tileDamaged) tilePresent();
+    else if (Object.keys(gsurf).length) gpresent(true);
+  });
   function gop(o) {
     var s;
     switch (o.o) {
       case "reset":
-        canvas.width = o.w; canvas.height = o.h; gsurf = {};
-        for (var k in gdec) { try { gdec[k].dec.close(); } catch (e) {} }
-        gdec = {}; cellSeq = {}; fit();
+        canvas.width = o.w; canvas.height = o.h; gsurf = {}; gfxNeedFull = true;
+        cellSeq = {}; fit();
         return;
       case "cs": gsurf[o.id] = gsurface(o.id, o.w, o.h); return;
-      case "ds": delete gsurf[o.id]; if (gdec[o.id]) { try { gdec[o.id].dec.close(); } catch (e) {} delete gdec[o.id]; } return;
+      case "ds": delete gsurf[o.id]; gcloseDec(o.id); gfxNeedFull = true; return;
       case "ms":
         // Surfaces are drawn off screen and shown whole at the end of each frame
         // (see gpresent), so a half-drawn frame is never on screen.
         s = gsurf[o.id]; if (!s) return;
-        s.mapped = true; s.x = o.x; s.y = o.y;
+        s.mapped = true; s.x = o.x; s.y = o.y; s.tw = o.tw || 0; s.th = o.th || 0;
+        gfxNeedFull = true;
+        markGfxDirty(s, 0, 0, s.w, s.h);
         return;
       case "fill":
         s = gsurf[o.s]; if (!s) return;
         s.ctx.fillStyle = "rgb(" + o.c[0] + "," + o.c[1] + "," + o.c[2] + ")";
-        o.r.forEach(function (r) { s.ctx.fillRect(r[0], r[1], r[2], r[3]); });
+        o.r.forEach(function (r) { s.ctx.fillRect(r[0], r[1], r[2], r[3]); markGfxDirty(s, r[0], r[1], r[2], r[3]); });
         return;
       case "copy":
         var src = gsurf[o.f]; s = gsurf[o.s]; if (!src || !s || !o.r[2] || !o.r[3]) return;
-        o.p.forEach(function (p) { s.ctx.drawImage(src.canvas, o.r[0], o.r[1], o.r[2], o.r[3], p[0], p[1], o.r[2], o.r[3]); });
+        o.p.forEach(function (p) {
+          s.ctx.drawImage(src.canvas, o.r[0], o.r[1], o.r[2], o.r[3], p[0], p[1], o.r[2], o.r[3]);
+          markGfxDirty(s, p[0], p[1], o.r[2], o.r[3]);
+        });
         return;
       case "tc":
         s = gsurf[o.s]; if (!s || !o.r[2] || !o.r[3]) return;
@@ -692,17 +966,14 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         });
       case "fc":
         s = gsurf[o.s]; var b = gcache[o.slot]; if (!s || !b) return;
-        o.p.forEach(function (p) { s.ctx.drawImage(b, p[0], p[1]); });
+        o.p.forEach(function (p) { s.ctx.drawImage(b, p[0], p[1]); markGfxDirty(s, p[0], p[1], b.width, b.height); });
         return;
       case "ev":
         if (gcache[o.slot] && gcache[o.slot].close) gcache[o.slot].close();
         delete gcache[o.slot];
         return;
       case "ef":
-        gpresent();
-        send({ t: "fa", id: o.id });
-        gstats.frames++; gstats.lastFrameAt = performance.now();
-        if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+        gfinishFrame(o.id);
         return;
     }
   }
@@ -710,19 +981,22 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   function onText(text) {
     bytesIn += text.length;
     var m = JSON.parse(text);
-    if (m.t === "g") { m.ops.forEach(function (o) { gqueue(function () {
-      var t = performance.now(), r = gop(o), rec = gstats.ops[o.o] || (gstats.ops[o.o] = { n: 0, ms: 0 });
-      rec.n++;
-      return Promise.resolve(r).then(function () { rec.ms += performance.now() - t; });
-    }); }); return; }
+    if (m.t === "g") { m.ops.forEach(function (o) {
+      if (o.o === "reset") { ggen++; Object.keys(gdec).forEach(gcloseDec); }
+      else if (o.o === "ds") { gcloseDec(o.id); }
+      gqueue(function () {
+        var t = performance.now(), r = gop(o), rec = gstats.ops[o.o] || (gstats.ops[o.o] = { n: 0, ms: 0 });
+        rec.n++;
+        return Promise.resolve(r).then(function () { rec.ms += performance.now() - t; });
+      });
+    }); return; }
     if (m.t === "size") {
+      for (var vb in decoders) vstop(vb);
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
-        sized = true; canvas.width = m.w; canvas.height = m.h; cellSeq = {}; fit(); });
+        sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tileRepairWaitBatch = false; clearTileRepairTimer(); tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
     } else if (m.t === "cur") {
-      if (m.k === "png") canvas.style.cursor = "url(data:image/png;base64," + m.d + ") " + m.x + " " + m.y + ", default";
-      else canvas.style.cursor = m.k;
-      setPointerShape(m);
+      applyCursor(m);
     } else if (m.t === "clip") {
       remoteCopied(m.s);
     } else if (m.t === "vstart") {
@@ -756,10 +1030,8 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     }
   }
 
-  // The direct channel is unordered, so a tile can arrive after a newer update to
-  // the same area (e.g. the earlier one was lost and resent). cellSeq remembers the
-  // highest batch drawn into each 256px cell, so a late older tile is skipped where
-  // fresher pixels already exist. window.__cells is exposed only for tests.
+  // cellSeq remembers the highest batch drawn into each 256px cell so a stale
+  // tile never overwrites fresher pixels. window.__cells is exposed only for tests.
   var CELL = 256, cellSeq = {};
   function cellsOf(x, y, w, h) {
     var out = [];
@@ -777,39 +1049,141 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (kind === 8) { remoteImage(buf); return; }   // a picture copied in the session
     if (kind === 5) { gvideo(buf); return; }        // Windows' H.264 picture
     if (kind === 6) { gpixels(buf); return; }       // pixels the portal decoded
-    if (kind === 3) { videoPacket(buf); return; }   // one H.264 frame for a block
+    if (kind === 3) { videoPacket(buf); return; }   // one H.264 frame for a single block (legacy fallback)
     if (kind !== 2) return;
-    // A batch of changed tiles: decode them all, then paint them together so a
-    // partly updated screen is never shown, then tell the server we are ready for more.
+    // A tile batch arrived since bad:1 was sent: cancel silence-based retry.
+    if (tileRepairSent) {
+      tileRepairWaitBatch = false;
+      clearTileRepairTimer();
+    }
+    // A batch of changed tiles: decode them all, draw onto the offscreen surface,
+    // and present the finished frame whole when the batch marks the frame complete.
+    // Formats: 0 = PNG, 1 = JPEG, 2 = solid RGB fill, 3 = PNG + store in cache slot,
+    // 4 = draw from cache slot, 5 = exact surface copy.
     var view = new DataView(buf);
-    var seq = view.getUint32(1, true), count = view.getUint16(5, true), off = 7, jobs = [];
+    var seq = view.getUint32(1, true), count = view.getUint16(5, true), flags = view.getUint8(7), off = 8, jobs = [];
+    var present = (flags & 1) !== 0, repair = (flags & 2) !== 0;
     for (var i = 0; i < count; i++) {
       var x = view.getUint16(off, true), y = view.getUint16(off + 2, true), fmt = view.getUint8(off + 4), len = view.getUint32(off + 5, true);
-      var blob = new Blob([new Uint8Array(buf, off + 9, len)], { type: fmt === 1 ? "image/jpeg" : "image/png" });
-      jobs.push({ x: x, y: y, bmp: createImageBitmap(blob) });
+      var pOff = off + 9;
+      if (fmt === 5 && len >= 8) {
+        jobs.push({
+          x: x, y: y, fmt: 5,
+          sx: view.getUint16(pOff, true), sy: view.getUint16(pOff + 2, true),
+          w: view.getUint16(pOff + 4, true), h: view.getUint16(pOff + 6, true)
+        });
+      } else if (fmt === 2 && len >= 7) {
+        jobs.push({
+          x: x, y: y, fmt: 2,
+          w: view.getUint16(pOff, true), h: view.getUint16(pOff + 2, true),
+          rgb: "rgb(" + view.getUint8(pOff + 4) + "," + view.getUint8(pOff + 5) + "," + view.getUint8(pOff + 6) + ")"
+        });
+      } else if (fmt === 4 && len >= 2) {
+        jobs.push({ x: x, y: y, fmt: 4, slot: view.getUint16(pOff, true) });
+      } else if (fmt === 3 && len > 2) {
+        var slot = view.getUint16(pOff, true);
+        var blob3 = new Blob([new Uint8Array(buf, pOff + 2, len - 2)], { type: "image/png" });
+        jobs.push({ x: x, y: y, fmt: 3, slot: slot, bmp: createImageBitmap(blob3) });
+      } else {
+        var blob = new Blob([new Uint8Array(buf, pOff, len)], { type: fmt === 1 ? "image/jpeg" : "image/png" });
+        jobs.push({ x: x, y: y, fmt: fmt, bmp: createImageBitmap(blob) });
+      }
       off += 9 + len;
     }
-    var arrived = performance.now();
+    var arrived = performance.now(), arrival = ++tileArrival;
     draw = draw.then(function () {
-      return Promise.all(jobs.map(function (j) { return j.bmp.catch(function () { return null; }); }));
+      return Promise.all(jobs.map(function (j) { return j.bmp ? j.bmp.catch(function () { return null; }) : null; }));
     }).then(function (bitmaps) {
-      lat.decodeMs += performance.now() - arrived; lat.batches++;
-      bitmaps.forEach(function (bmp, i) {
-        if (!bmp) return;
-        var cs = cellsOf(jobs[i].x, jobs[i].y, bmp.width, bmp.height);
+      var decodedAt = performance.now();
+      lat.decodeMs += decodedAt - arrived; lat.batches++;
+      if (repair) { clearTileCache(); tileDamaged = false; tileRepairSent = false; tileRepairWaitBatch = false; clearTileRepairTimer(); }
+      var surf = tileSurface(), bad = false;
+      jobs.forEach(function (j, i) {
+        if (j.fmt === 5) {
+          if (tileDamaged || copyTouchesVideo(j.sx, j.sy, j.w, j.h, arrival) || copyTouchesVideo(j.x, j.y, j.w, j.h, arrival)) { bad = true; tileDamaged = true; return; }
+          var cs5 = cellsOf(j.x, j.y, j.w, j.h);
+          if (!cs5.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
+            tilePaintedAt(j.x, j.y, j.w, j.h, arrival);
+            var overlap = j.x < j.sx + j.w && j.x + j.w > j.sx && j.y < j.sy + j.h && j.y + j.h > j.sy;
+            if (overlap) {
+              if (!copySurf || copySurf.w < j.w || copySurf.h < j.h) {
+                var cc = document.createElement("canvas");
+                cc.width = Math.max(j.w, copySurf ? copySurf.w : 0);
+                cc.height = Math.max(j.h, copySurf ? copySurf.h : 0);
+                copySurf = { w: cc.width, h: cc.height, canvas: cc, ctx: cc.getContext("2d", { alpha: false }) };
+              }
+              copySurf.ctx.drawImage(surf.canvas, j.sx, j.sy, j.w, j.h, 0, 0, j.w, j.h);
+              surf.ctx.drawImage(copySurf.canvas, 0, 0, j.w, j.h, j.x, j.y, j.w, j.h);
+            } else {
+              surf.ctx.drawImage(surf.canvas, j.sx, j.sy, j.w, j.h, j.x, j.y, j.w, j.h);
+            }
+            cs5.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
+          }
+          return;
+        }
+        if (j.fmt === 2) {
+          var cs2 = cellsOf(j.x, j.y, j.w, j.h);
+          if (!cs2.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
+            tilePaintedAt(j.x, j.y, j.w, j.h, arrival);
+            surf.ctx.fillStyle = j.rgb;
+            surf.ctx.fillRect(j.x, j.y, j.w, j.h);
+            cs2.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
+          }
+          return;
+        }
+        if (j.fmt === 4) {
+          var cached = tileCache[j.slot];
+          if (!cached) { bad = true; tileDamaged = true; return; }
+          var cs4 = cellsOf(j.x, j.y, cached.width, cached.height);
+          if (!cs4.every(function (c) { return (cellSeq[c] || 0) > seq; })) {
+            tilePaintedAt(j.x, j.y, cached.width, cached.height, arrival);
+            surf.ctx.drawImage(cached, j.x, j.y);
+            cs4.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
+          }
+          return;
+        }
+        var bmp = bitmaps[i];
+        if (!bmp) {
+          if (j.fmt === 3) {
+            if (tileCache[j.slot] && tileCache[j.slot].close) tileCache[j.slot].close();
+            delete tileCache[j.slot];
+          }
+          bad = true; tileDamaged = true; return;
+        }
+        if (j.fmt === 3) {
+          if (tileCache[j.slot] && tileCache[j.slot].close) tileCache[j.slot].close();
+          tileCache[j.slot] = bmp;
+        }
+        var cs = cellsOf(j.x, j.y, bmp.width, bmp.height);
         var stale = cs.every(function (c) { return (cellSeq[c] || 0) > seq; });
         if (!stale) {
-          tilePaintedAt(jobs[i].x, jobs[i].y, bmp.width, bmp.height);
-          ctx.drawImage(bmp, jobs[i].x, jobs[i].y);
+          tilePaintedAt(j.x, j.y, bmp.width, bmp.height, arrival);
+          surf.ctx.drawImage(bmp, j.x, j.y);
           cs.forEach(function (c) { if ((cellSeq[c] || 0) < seq) cellSeq[c] = seq; });
         }
-        if (bmp.close) bmp.close();
+        if (j.fmt !== 3 && bmp.close) bmp.close();
       });
-      send({ t: "ack", n: seq });
-      gstats.frames++;
-      painted();
-      if (!gotFrame) { gotFrame = true; overlay.classList.add("hidden"); canvas.focus(); }
-    }).catch(function () { send({ t: "ack", n: seq }); });
+      if (bad) {
+        clearTileCache();
+        requestTileRepair(seq);
+        return;
+      }
+      if (present && !tileDamaged) {
+        tilePresent();
+        tilePresented = true;
+        gstats.frames++;
+        painted();
+        if (!gotFrame) { gotFrame = true; overlay.classList.add("hidden"); canvas.focus(); }
+      }
+      if (tileDamaged) {
+        requestTileRepair(seq);
+      } else {
+        send({ t: "ack", n: seq });
+      }
+    }).catch(function () {
+      tileDamaged = true; clearTileCache();
+      requestTileRepair(seq);
+    });
   }
 
   // When the link drops (network change, a proxy restarting), reconnect on our
@@ -830,26 +1204,32 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     $("actions").innerHTML = "";
     overlay.classList.remove("hidden");
     gotFrame = false;
+    tileDamaged = false; tileRepairSent = false; tileRepairWaitBatch = false; clearTileRepairTimer(); tilePresented = false;
+    clearTileCache();
+    cursorCache = {};
     Object.keys(decoders).forEach(function (b) { vstop(+b); });
     setTimeout(function () { if (!closed) startLink(); }, wait);
   }
 
   function startWebSocket() {
     var mine = ++linkGen;
-    var proto = location.protocol === "https:" ? "wss" : "ws";
-    var ws = new WebSocket(proto + "://" + location.host + "/ws/" + encodeURIComponent(key) + query);
-    ws.binaryType = "arraybuffer";
-    ws.onopen = function () {
-      link = {
-        kind: "relayed",
-        send: function (s) { if (ws.readyState === 1) ws.send(s); },
-        sendBin: function (b) { if (ws.readyState === 1 && ws.bufferedAmount < 4e6) ws.send(b); }
+    capsReady.then(function () {
+      if (closed || mine !== linkGen) return;
+      var proto = location.protocol === "https:" ? "wss" : "ws";
+      var ws = new WebSocket(proto + "://" + location.host + "/ws/" + encodeURIComponent(key) + query);
+      ws.binaryType = "arraybuffer";
+      ws.onopen = function () {
+        link = {
+          kind: "relayed",
+          send: function (s) { if (ws.readyState === 1) ws.send(s); },
+          sendBin: function (b) { if (ws.readyState === 1 && ws.bufferedAmount < 4e6) ws.send(b); }
+        };
+        showLink();
       };
-      showLink();
-    };
-    ws.onmessage = function (ev) { if (typeof ev.data === "string") onText(ev.data); else onBinary(ev.data); };
-    ws.onclose = function () { lost(mine); };
-    closeLink = function () { ws.onclose = null; try { ws.close(); } catch (e) {} };
+      ws.onmessage = function (ev) { if (typeof ev.data === "string") onText(ev.data); else onBinary(ev.data); };
+      ws.onclose = function () { lost(mine); };
+      closeLink = function () { ws.onclose = null; try { ws.close(); } catch (e) {} };
+    });
   }
 
   // Data channel messages are chunked: one flag byte (1 = last chunk, 2 = text) then the payload.
@@ -917,20 +1297,47 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     };
     dc.onclose = function () { if (settled && link && link.kind === "direct") lost(mine); else giveUp(); };
     closeLink = function () { linkGen++; try { dc.close(); } catch (e) {} try { pc.close(); } catch (e) {} };
-    pc.onconnectionstatechange = function () {
-      if (pc.connectionState === "failed") {
+    var onFail = function () {
+      if (pc.connectionState === "failed" || pc.iceConnectionState === "failed") {
         if (link && link.kind === "direct") { try { pc.close(); } catch (e) {} lost(mine); } else giveUp();
       }
     };
+    pc.onconnectionstatechange = onFail;
+    pc.oniceconnectionstatechange = onFail;
 
-    pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer); }).then(function () {
-      // Wait briefly for the browser to list its own addresses, then send the offer.
+    // Overlap ICE candidate gathering with WebCodecs capability probing.
+    // Wait for gathering to complete, or until expected STUN/TURN candidate
+    // types have arrived plus a 400 ms quiet window (2500 ms hard cap), so
+    // slow mobile STUN and TURN allocations are not cut off.
+    var iceUrls = [];
+    (rtc.iceServers || []).forEach(function (s) {
+      var u = s && s.urls;
+      if (typeof u === "string") iceUrls.push(u);
+      else if (Array.isArray(u)) iceUrls = iceUrls.concat(u);
+    });
+    var needStun = iceUrls.some(function (u) { return /^(stuns?|turns?):/i.test(u); });
+    var needTurn = iceUrls.some(function (u) { return /^turns?:/i.test(u); });
+    var iceReady = pc.createOffer().then(function (offer) { return pc.setLocalDescription(offer); }).then(function () {
       return new Promise(function (resolve) {
         if (pc.iceGatheringState === "complete") return resolve();
-        var t = setTimeout(resolve, 1500);
-        pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") { clearTimeout(t); resolve(); } };
+        var done = false, quiet = null, gotSrflx = false, gotRelay = false;
+        var finish = function () { if (!done) { done = true; clearTimeout(hard); clearTimeout(quiet); resolve(); } };
+        var hard = setTimeout(finish, 2500);
+        pc.onicegatheringstatechange = function () { if (pc.iceGatheringState === "complete") finish(); };
+        pc.onicecandidate = function (ev) {
+          if (!ev || !ev.candidate) { finish(); return; }
+          var c = ev.candidate.candidate || "";
+          if (/\btyp srflx\b/.test(c)) gotSrflx = true;
+          if (/\btyp relay\b/.test(c)) gotRelay = true;
+          if ((!needStun || gotSrflx) && (!needTurn || gotRelay)) {
+            clearTimeout(quiet);
+            quiet = setTimeout(finish, 400);
+          }
+        };
       });
-    }).then(function () {
+    });
+    Promise.all([iceReady, capsReady]).then(function () {
+      if (settled || mine !== linkGen) throw new Error("aborted");
       return fetch("/rtc/" + encodeURIComponent(key) + query, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
@@ -944,6 +1351,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
 
   function showLink() {
     clearMods();
+    lastPong = performance.now(); poorSince = 0; poorStreak = 0; goodSince = 0;
     if (!soundOn) send({ t: "snd", on: false });
     var b = document.getElementById("filesBtn"), d = document.getElementById("linkDot");
     b.title = (link.kind === "direct" ? "Connected directly (peer-to-peer)" : "Connected through the portal server") + ". Shared files and print jobs.";
@@ -952,27 +1360,24 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   }
 
   function startLink() { if (rtc.p2p && window.RTCPeerConnection) startDirect(); else startWebSocket(); }
-  // Tell the server (?ad=aac) when this browser can decode AAC sound.
+  // Probe audio and video decoder support in parallel, overlapped with WebRTC
+  // offer/ICE gathering so connection setup never blocks on serial codec checks.
   var audioCheck = (window.AudioDecoder && AudioDecoder.isConfigSupported)
     ? AudioDecoder.isConfigSupported({ codec: "mp4a.40.2", sampleRate: 44100, numberOfChannels: 2 })
         .then(function (s) { if (s && s.supported) query += "&ad=aac"; }).catch(function () {})
     : Promise.resolve();
-  // Tell the server (via ?vd=1) only if this browser can actually decode the video,
-  // so one that can't simply gets the tile stream.
-  if (window.VideoDecoder && VideoDecoder.isConfigSupported) {
-    // vd=2: can decode Windows' own H.264 (High profile); vd=1: the portal's.
-    VideoDecoder.isConfigSupported({ codec: GCODEC, optimizeForLatency: true })
-      .then(function (s) {
-        if (s && s.supported) { query += "&vd=2"; return; }
-        return VideoDecoder.isConfigSupported({ codec: VCODEC, optimizeForLatency: true })
-          .then(function (t) { if (t && t.supported) query += "&vd=1"; });
+  // vd=2: can decode Windows' own H.264 (High profile); vd=1: the portal's.
+  var videoCheck = (window.VideoDecoder && VideoDecoder.isConfigSupported)
+    ? Promise.all([
+        VideoDecoder.isConfigSupported({ codec: GCODEC, optimizeForLatency: true }).catch(function () { return null; }),
+        VideoDecoder.isConfigSupported({ codec: VCODEC, optimizeForLatency: true }).catch(function () { return null; })
+      ]).then(function (res) {
+        if (res[0] && res[0].supported) query += "&vd=2";
+        else if (res[1] && res[1].supported) query += "&vd=1";
       })
-      .catch(function () {})
-      .then(function () { return audioCheck; })
-      .then(startLink);
-  } else {
-    audioCheck.then(startLink);
-  }
+    : Promise.resolve();
+  var capsReady = Promise.all([videoCheck, audioCheck]);
+  startLink();
 
 
   // ---- clipboard (text) ----
@@ -1166,8 +1571,24 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // picture (or scroll it when nothing is hidden), three fingers always scroll,
   // three-finger tap middle-clicks.
   var padMode = pref("mouse", true), ARROW = "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="28"><path d="M1 1v22l5.5-5 3.6 8.5 3.2-1.4-3.6-8.3H17z" fill="#fff" stroke="#000" stroke-width="1.4"/></svg>');
-  var cursorImg = document.getElementById("cursorImg");
+  var cursorImg = document.getElementById("cursorImg"), cursorCache = {};
   cursorImg.src = ARROW;
+  function applyCursor(m) {
+    if (m.k === "png") {
+      var entry = { css: "url(data:image/png;base64," + m.d + ") " + m.x + " " + m.y + ", default", src: "data:image/png;base64," + m.d, x: m.x, y: m.y };
+      if (typeof m.id === "number") cursorCache[m.id] = entry;
+      canvas.style.cursor = entry.css;
+      setPointerShape(m);
+    } else if (m.k === "ref") {
+      var cached = cursorCache[m.id];
+      if (!cached) return;
+      canvas.style.cursor = cached.css;
+      cursorImg.src = cached.src; cursorImg.style.left = -cached.x + "px"; cursorImg.style.top = -cached.y + "px"; cursorImg.style.visibility = "visible";
+    } else {
+      canvas.style.cursor = m.k;
+      setPointerShape(m);
+    }
+  }
   function setPointerShape(m) {
     if (m.k === "png") { cursorImg.src = "data:image/png;base64," + m.d; cursorImg.style.left = -m.x + "px"; cursorImg.style.top = -m.y + "px"; cursorImg.style.visibility = "visible"; }
     else if (m.k === "none") { cursorImg.style.visibility = "hidden"; }
@@ -1849,7 +2270,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     } else if (act === "cam") {
       camAllowed = !camAllowed; setPref("cam", camAllowed); if (!camAllowed) camStop(); showPrefs();
     } else if (act === "fit") {
-      fitWindow = !fitWindow; setPref("fit", fitWindow); showPrefs(); applySize();
+      fitWindow = !fitWindow; setPref(FIT_PREF, fitWindow); showPrefs(); fit(); applySize();
     } else if (act === "quality") {
       quality = { auto: "sharp", sharp: "fast", fast: "auto" }[quality] || "auto";
       setPrefText("quality", quality); showPrefs(); applySize();
@@ -1881,6 +2302,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (on && !touchUi) say("Windows key, Alt+Tab and other shortcuts now go to the session. Hold Esc to leave full screen.");
     // keys held across the switch would stay down on the host
     send({ t: "rel" }); synced = false; held = 0;
+    scheduleResize(150);
   }
   document.addEventListener("fullscreenchange", onFullscreen);
   document.addEventListener("webkitfullscreenchange", onFullscreen);
@@ -2239,11 +2661,25 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   var screen2 = null, screen2Timer = null;
   function sendScreens() {
     if (!screen2 || screen2.closed) return;
-    var a = wantedSize(), d = screen2.document.documentElement;
-    var b = { w: Math.round(d.clientWidth), h: Math.round(d.clientHeight) };
+    var a = wantedSize(), d = screen2.document.documentElement, dpr2 = screen2.devicePixelRatio || 1;
+    var bw = Math.max(320, Math.round(d.clientWidth * dpr2) & ~3), bh = Math.max(320, Math.round(d.clientHeight * dpr2) & ~1);
+    var bsc = dpr2 * 100, cap = 1;
+    if (bw > 4096) cap = Math.min(cap, 4096 / bw);
+    if (bh > 2400) cap = Math.min(cap, 2400 / bh);
+    if (bw * bh * cap * cap > 36864 * 256) cap = Math.min(cap, Math.sqrt((36864 * 256) / (bw * bh)));
+    if (cap < 1) { bw = Math.max(320, Math.round(bw * cap) & ~3); bh = Math.max(320, Math.round(bh * cap) & ~1); bsc *= cap; }
+    var b = { w: bw, h: bh, sc: snapScale(bsc) };
+    // Keep combined multi-monitor desktop within server memory/protocol caps.
+    var totW = a.w + b.w, totH = Math.max(a.h, b.h), maxTotW = 8192, maxTotArea = 2 * 36864 * 256, tc = 1;
+    if (totW > maxTotW) tc = Math.min(tc, maxTotW / totW);
+    if (totW * totH * tc * tc > maxTotArea) tc = Math.min(tc, Math.sqrt(maxTotArea / (totW * totH)));
+    if (tc < 1) {
+      a = { w: Math.max(320, Math.floor(a.w * tc) & ~3), h: Math.max(320, Math.floor(a.h * tc) & ~1), sc: snapScale(a.sc * tc) };
+      b = { w: Math.max(320, Math.floor(b.w * tc) & ~3), h: Math.max(320, Math.floor(b.h * tc) & ~1), sc: snapScale(b.sc * tc) };
+    }
     screens = [a, b];
     askedSize = null;
-    send({ t: "monitors", m: [[a.w, a.h], [b.w, b.h]] });
+    send({ t: "monitors", m: [[a.w, a.h], [b.w, b.h]], sc: [a.sc, b.sc] });
     fit();
   }
   function openScreen2() {
@@ -2305,7 +2741,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (screen2 && !screen2.closed) screen2.close();
     screen2 = null; screens = null; askedSize = null;
     var s = wantedSize();
-    send({ t: "monitors", m: [[s.w, s.h]] });
+    send({ t: "monitors", m: [[s.w, s.h]], sc: [s.sc] });
     askedSize = s;
     fit(); showPrefs();
   }
@@ -2313,40 +2749,53 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
 
   // ---- connection quality ----
   // A ping every 2 s measures the round trip; frames and bytes are counted too.
-  // On "Quality: Auto", 10 s of a slow link lowers the resolution, and a minute
-  // of a good one brings it back.
-  var rtt = null, lastPong = performance.now(), bytesIn = 0, poorSince = 0, goodSince = 0, lastFrames = 0, fps = 0;
+  // On "Quality: Auto", only sustained severe congestion (over 350 ms or no
+  // replies for 10 s while the tab is visible and already connected) lowers
+  // the resolution, and a minute of a healthy link brings it back.
+  var rtt = null, lastPong = performance.now(), bytesIn = 0, poorSince = 0, poorStreak = 0, goodSince = 0, lastFrames = 0, fps = 0;
   function pong(n) {
     var r = performance.now() - n;
     rtt = rtt === null ? r : rtt * 0.7 + r * 0.3;
     lastPong = performance.now();
   }
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) {
+      // Returning from a hidden tab where timers were throttled must not look like a dead link.
+      lastPong = performance.now(); poorSince = 0; poorStreak = 0;
+      fit();
+      // Repaint the visible canvas from the authoritative offscreen surface so no stale pixels linger.
+      if (tileSurf && tilePresented && !tileDamaged) tilePresent();
+      else if (Object.keys(gsurf).length) gpresent(true);
+    }
+  });
   setInterval(function () {
     if (closed || !link) return;
     var now = performance.now();
     send({ t: "ping", n: now });
     fps = Math.round((gstats.frames - lastFrames) / 2); lastFrames = gstats.frames;
     var kbps = Math.round(bytesIn * 8 / 2 / 1000); bytesIn = 0;
-    var silent = now - lastPong > 6000;
-    var level = silent || rtt === null ? "poor" : rtt < 80 ? "good" : rtt < 200 ? "ok" : "poor";
+    var silent = gotFrame && !document.hidden && (now - lastPong > 10000);
+    var level = silent ? "poor" : rtt === null ? "" : rtt < 80 ? "good" : rtt < 200 ? "ok" : "poor";
     var el = $("sig");
     el.className = level;
     $("sigText").textContent = silent ? "no reply" : rtt === null ? "…" : Math.round(rtt) + " ms";
-    el.title = "Connection: " + (silent ? "no reply for " + Math.round((now - lastPong) / 1000) + " s" : Math.round(rtt || 0) + " ms round trip") +
+    el.title = "Connection: " + (silent ? "no reply for " + Math.round((now - lastPong) / 1000) + " s" : rtt === null ? "measuring" : Math.round(rtt) + " ms round trip") +
       " · " + fps + " frames/s · " + (kbps > 1000 ? (kbps / 1000).toFixed(1) + " Mbit/s" : kbps + " kbit/s") +
       " · " + (link.kind === "direct" ? "direct link" : "through the portal") + (slowLink ? " · lower resolution while slow" : "");
     $("tSig").textContent = $("sigText").textContent;
     $("fab").classList.toggle("poor", level === "poor");
     window.__sig = { rtt: rtt, level: level, fps: fps, kbps: kbps, slow: slowLink };   // for tests
-    if (quality !== "auto") return;
-    if (level === "poor") {
-      goodSince = 0; poorSince = poorSince || now;
-      if (!slowLink && now - poorSince > 10000) {
+    // Never downgrade before first frame, while tab is hidden, or before a pong arrives.
+    if (quality !== "auto" || !gotFrame || document.hidden || (rtt === null && !silent)) return;
+    var congested = silent || (rtt !== null && rtt > 350);
+    if (congested) {
+      goodSince = 0; poorStreak++; poorSince = poorSince || now;
+      if (!slowLink && poorStreak >= 8 && now - poorSince >= 15000) {
         slowLink = true; applySize();
         say("The connection is slow: lowering the resolution to keep things responsive.");
       }
     } else {
-      poorSince = 0; goodSince = goodSince || now;
+      poorSince = 0; poorStreak = 0; goodSince = goodSince || now;
       if (slowLink && now - goodSince > 60000) { slowLink = false; applySize(); }
     }
   }, 2000);

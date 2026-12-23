@@ -547,8 +547,10 @@ struct ViewportQuery {
     /// "aac" when the browser can decode AAC sound.
     ad: Option<String>,
     /// 1: open the session at the size in `w` and `h` (the page chose it: the
-    /// window's size, or smaller on a slow link) instead of the fixed size.
+    /// window's native size, or smaller on a slow link) instead of a fixed size.
     sz: Option<u8>,
+    /// Windows desktop scale factor in percent (100..=500, e.g. 125, 150, 200).
+    sc: Option<u32>,
 }
 
 /// WebSocket endpoint behind the built-in RDP client page.
@@ -874,12 +876,30 @@ async fn session_target(
     };
 
     let password = auth::decrypt_at_rest(&state.config.portal_secret, &user.win_password)?;
-    // A fixed size (the default, 1920x1080) is scaled to fit by the browser;
-    // otherwise the session takes the size of the browser window.
-    let (width, height) = match (state.config.session_size, viewport.sz) {
-        (Some((w, h)), None) => rdp::sane_size(u32::from(w), u32::from(h)),
-        _ => rdp::sane_size(viewport.w.unwrap_or(1280), viewport.h.unwrap_or(800)),
+    // Default is native resolution from the viewer (SESSION_SIZE=auto).
+    // An explicit SESSION_SIZE=WxH still applies unless the page overrides it
+    // (Fit to window or Quality).
+    let (width, height, scale) = match (state.config.session_size, viewport.sz) {
+        (Some((w, h)), None) => {
+            let (w, h) = rdp::sane_size(u32::from(w), u32::from(h));
+            (w, h, Some(100))
+        }
+        _ => rdp::sane_size_and_scale(
+            viewport.w.unwrap_or(1920),
+            viewport.h.unwrap_or(1080),
+            viewport.sc,
+        ),
     };
+    let full_desktop = host::desktop_mode_cached(&user.win_username)
+        .await
+        .is_ok_and(|m| m == "full");
+    let (egfx, egfx_lossless, video_ok) = select_stream_mode(
+        state.config.egfx_mode,
+        state.config.egfx_lossless,
+        full_desktop,
+        viewport.vd,
+        state.config.video,
+    );
     let target = rdp::Target {
         host: app.hostname.clone(),
         port: app.port.parse().unwrap_or(3389),
@@ -887,17 +907,21 @@ async fn session_target(
         password,
         width,
         height,
+        scale,
         // Only admins are shown why a connection failed; everyone else gets a
         // generic message and the detail goes to the log.
         show_errors: user.is_admin(),
         // The page asks for a new size when the window changes (with "Fit to
         // window" on) or the link gets slow or fast again.
         resizable: true,
-        // The browser advertises H.264 decode support with ?vd=1.
-        video_ok: state.config.video && matches!(viewport.vd, Some(1 | 2)),
+        // The browser advertises H.264 decode support with ?vd=1 or ?vd=2.
+        video_ok,
         files_dir: user_files_dir(state, user).await.ok(),
         // The browser advertises it can decode Windows' H.264 (High profile) with ?vd=2.
-        egfx: state.config.egfx && viewport.vd == Some(2),
+        egfx,
+        egfx_lossless,
+        full_desktop,
+        vd_high: viewport.vd == Some(2),
         // Set by the caller once it knows which link the session uses.
         lan: false,
         kick: None,
@@ -912,6 +936,44 @@ async fn session_target(
         sound_aac: viewport.ad.as_deref() == Some("aac"),
     };
     Ok(Ok(target))
+}
+
+/// Choose `(egfx_h264, egfx_lossless, video_ok)` for one connection based on
+/// the account's desktop mode (`full_desktop`), browser H.264 capability (`vd`),
+/// and config switches (`EGFX`, `EGFX_LOSSLESS`, `VIDEO`).
+///
+/// - Restricted one-program accounts (`!full_desktop`) use exact lossless mode
+///   when `EGFX_LOSSLESS=on` and `EGFX` is not forced `on`.
+/// - Full desktop accounts (`full_desktop`) use Windows' H.264 path (`egfx`)
+///   when `?vd=2`, and keep `main`'s `openh264` motion-video fallback when
+///   `?vd=1` or `EGFX=off` (while `egfx` is active, `rdp.rs` keeps openh264 off).
+fn select_stream_mode(
+    egfx_mode: crate::config::EgfxMode,
+    egfx_lossless_cfg: bool,
+    full_desktop: bool,
+    vd: Option<u8>,
+    video_cfg: bool,
+) -> (bool, bool, bool) {
+    use crate::config::EgfxMode;
+    let vd_high = vd == Some(2);
+    let vd_any = matches!(vd, Some(1 | 2));
+    match egfx_mode {
+        EgfxMode::ForceOn => (vd_high, false, video_cfg && vd_any),
+        EgfxMode::ForceOff => (
+            false,
+            !full_desktop && egfx_lossless_cfg,
+            video_cfg && vd_any,
+        ),
+        EgfxMode::Auto => {
+            if full_desktop {
+                (vd_high, false, video_cfg && vd_any)
+            } else if egfx_lossless_cfg {
+                (false, true, video_cfg && vd_any)
+            } else {
+                (vd_high, false, video_cfg && vd_any)
+            }
+        }
+    }
 }
 
 /// True unless the request names an `Origin` other than the portal itself.
@@ -1240,5 +1302,27 @@ mod program_tests {
         assert_eq!(connect(true, true, None, false).await, (false, true, false));
         // None installed: nothing of ours to refuse for.
         assert_eq!(connect(true, false, None, false).await, (false, true, true));
+    }
+
+    #[test]
+    fn stream_mode_chooses_exact_for_app_and_h264_for_full_desktop() {
+        use super::select_stream_mode;
+        use crate::config::EgfxMode;
+        // Default (EGFX=auto, EGFX_LOSSLESS=on):
+        // - Restricted account -> exact lossless mode (not Windows H.264).
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, false, Some(2), true), (false, true, true));
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, false, Some(2), false), (false, true, false));
+        // - Full desktop account -> Windows H.264 when vd=2 (rdp.rs disables openh264
+        //   while egfx is active), and keeps main's openh264 fallback when vd=1 or EGFX=off.
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(2), true), (true, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(1), true), (false, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(1), false), (false, false, false));
+        // - EGFX_LOSSLESS=off -> restricted account falls back to main's H.264 path cleanly.
+        assert_eq!(select_stream_mode(EgfxMode::Auto, false, false, Some(2), true), (true, false, true));
+        // - Explicit EGFX=on / EGFX=off overrides.
+        assert_eq!(select_stream_mode(EgfxMode::ForceOn, true, false, Some(2), true), (true, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::ForceOn, true, true, Some(1), true), (false, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::ForceOff, true, true, Some(2), true), (false, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::ForceOff, true, false, Some(2), true), (false, true, true));
     }
 }
