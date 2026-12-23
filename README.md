@@ -126,16 +126,11 @@ By default (`SESSION_SIZE=auto`), sessions match the viewer's native pixel area
 
 ### Motion hybrid (`src/video.rs`)
 
-On internet links, 512-pixel photographic blocks that stay busy promote to
-parallel `openh264` H.264 streams (decoded by WebCodecs `VideoDecoder`; a
-browser without WebCodecs H.264 simply gets the tile stream). Each packet
-carries the block, a generation (so stale packets from an earlier run are
-ignored), and a sequence number. Multi-block frames are grouped (`kind 10`) and
-presented per block without exposing unpresented tiles between them (incomplete
-groups are discarded rather than half-shown, and completed frames are merged per
-block behind the browser's draw chain so one block never drops another). When
-motion stops, the block stops and tiles repaint it bit-exact. Set `VIDEO=off` to
-disable it.
+Legacy fallback only (when neither Windows H.264 nor exact lossless mode is
+used, on internet links): busy 512-pixel blocks promote to `openh264` H.264
+streams (`kind 3`) decoded by WebCodecs `VideoDecoder`, and tiles repaint them
+crisply when motion stops. Exact lossless mode never runs `openh264` blocks.
+Set `VIDEO=off` to disable the fallback encoder too.
 
 ### Peer-to-peer link (`src/transport.rs`)
 

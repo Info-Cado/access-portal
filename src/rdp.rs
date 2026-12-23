@@ -55,7 +55,7 @@ use serde_json::json;
 use crate::activity::Actor;
 use crate::tiles::Tiles;
 use crate::transport::{Incoming, Transport};
-use crate::video::{packet_message_grouped, Video, VideoEvent};
+use crate::video::{packet_message, Video, VideoEvent};
 use tokio::net::TcpStream;
 
 type TlsFramed = MovableTokioFramed<ironrdp_tls::TlsStream<TcpStream>>;
@@ -352,9 +352,6 @@ enum ClientMsg {
     /// the browser has drawn graphics-pipeline frame `id`
     #[serde(rename = "fa")]
     FrameAck { id: u32 },
-    /// a motion-hybrid video block decoder failed at runtime; stop it and repaint crisp tiles
-    #[serde(rename = "vfail")]
-    VFail { b: u8, g: Option<u8> },
     /// the user chose "Sign out of Windows" (closes their apps)
     #[serde(rename = "signout")]
     SignOut,
@@ -914,7 +911,7 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
                     clip_rx,
                     target.resizable,
                     initial_scale,
-                    target.video_ok && !target.egfx,
+                    target.video_ok && !target.egfx && !egfx_lossless,
                     target.lan,
                     gfx,
                     start_guard,
@@ -1653,9 +1650,10 @@ async fn session(
                     Some((image.data(), image.stride(), image.bytes_per_pixel()))
                 };
                 if let Some((fb_data, fb_stride, fb_bpp)) = fb_opt {
-                    let vid_events = match video.as_mut() {
-                        Some(vid) => vid.step(fb_data, fb_stride, fb_bpp, link.rate),
-                        None => Vec::new(),
+                    let vid_events = if !gfx_lossless {
+                        video.as_mut().map_or_else(Vec::new, |vid| vid.step(&image))
+                    } else {
+                        Vec::new()
                     };
                     for event in &vid_events {
                         if let VideoEvent::Stop { rect, .. } = event {
@@ -1665,8 +1663,12 @@ async fn session(
                             }
                         }
                     }
-                    let skip = video.as_ref().map_or_else(Vec::new, |v| v.active_rects());
-                    let tile_batch = if can_send || !vid_events.is_empty() && sendable!() {
+                    let skip = if !gfx_lossless {
+                        video.as_ref().map_or_else(Vec::new, |v| v.active_rects())
+                    } else {
+                        Vec::new()
+                    };
+                    let tile_batch = if can_send || (!vid_events.is_empty() && sendable!()) {
                         let budget = if refine { LAN_REFINE_BYTES.min(batch_bytes) } else { batch_bytes };
                         tiles.as_mut().and_then(|t| {
                             t.next_batch(
@@ -1682,17 +1684,6 @@ async fn session(
                     } else {
                         None
                     };
-                    if tile_batch.is_some() && video_ok {
-                        if let Some(t) = tiles.as_mut() {
-                            let lossy_rects = t.take_lossy_rects();
-                            if !lossy_rects.is_empty() {
-                                let v = video.get_or_insert_with(|| Video::new(fb_w, fb_h, true));
-                                for (r, bytes) in lossy_rects {
-                                    v.mark_lossy(&r, bytes);
-                                }
-                            }
-                        }
-                    }
                     (vid_events, tile_batch)
                 } else {
                     (Vec::new(), None)
@@ -1704,9 +1695,8 @@ async fn session(
                         tracing::debug!("video start block {block} gen {gen} at {x},{y} {w}x{h}");
                         send_json(io, json!({"t": "vstart", "b": block, "g": gen, "x": x, "y": y, "w": w, "h": h})).await?;
                     }
-                    VideoEvent::Packet { block, gen, keyframe, seq, group_id, group_count, data } => {
-                        io.send_binary(packet_message_grouped(block, gen, keyframe, seq, group_id, group_count, &data))
-                            .await?;
+                    VideoEvent::Packet { block, gen, keyframe, seq, data } => {
+                        io.send_binary(packet_message(block, gen, keyframe, seq, &data)).await?;
                     }
                     VideoEvent::Stop { block, .. } => {
                         send_json(io, json!({"t": "vstop", "b": block})).await?;
@@ -2093,18 +2083,6 @@ async fn session(
                         }
                         continue;
                     }
-                    Some(ClientMsg::VFail { b, g }) => {
-                        if let Some(rect) = video.as_mut().and_then(|v| v.stop_block(b, g)) {
-                            tracing::warn!("browser video decoder failed on block {b}; repainting crisp tiles");
-                            if let Some(t) = tiles.as_mut() {
-                                t.invalidate(&rect);
-                            }
-                            if sendable!() {
-                                flush_due = true;
-                            }
-                        }
-                        continue;
-                    }
                     Some(ClientMsg::Ack { n, bad }) => {
                         while let Some(&(seq, at, bytes, queued_bytes)) = in_flight.front() {
                             if seq.wrapping_sub(n) as i32 > 0 {
@@ -2442,7 +2420,7 @@ async fn session(
                     || !in_flight.is_empty()
                     || !unacked_gfx_ids.is_empty()
                     || tiles.as_ref().is_some_and(|t| t.has_dirty() || t.needs_present() || t.has_lossy())
-                    || video.as_ref().is_some_and(Video::has_active)
+                    || video.is_some()
                     || last_update.elapsed() < Duration::from_secs(2)
                     || last_input.elapsed() < Duration::from_secs(2);
                 next_tick = tokio::time::Instant::now()
@@ -2493,7 +2471,7 @@ async fn session(
                 }
                 if !in_frame
                     && strip_deadline.is_none()
-                    && (video.as_ref().is_some_and(Video::has_active) || sendable!())
+                    && (video.is_some() || sendable!())
                 {
                     send_pending!();
                 } else {
@@ -2609,11 +2587,10 @@ async fn session(
                         t
                     });
                     t.mark(&rect);
-                    // Keep active video blocks fed AND let photographic candidates
-                    // track real host frame cadence even while a slow link holds
-                    // back tile batches.
-                    if let Some(v) = video.as_mut() {
-                        v.mark_host_update(&rect);
+                    if video_ok && !gfx_lossless {
+                        video
+                            .get_or_insert_with(|| Video::new(image.width(), image.height(), true))
+                            .mark(&rect);
                     }
                     if !in_frame {
                         flush_due = true;
@@ -2821,7 +2798,6 @@ async fn session(
                                 fb_w = w;
                                 fb_h = h;
                                 tiles = None;
-                                video = None;
                                 (sent_seq, acked_seq) = (0, 0);
                                 in_flight.clear();
                                 force_flush_lossless_gfx_acks!();
@@ -2848,15 +2824,12 @@ async fn session(
                         }
                         for r in &frame.dirty {
                             t.mark(r);
-                            if let Some(v) = video.as_mut() {
-                                v.mark_host_update(r);
-                            }
                         }
                         unacked_gfx_ids.push_back(frame.id);
                     }
                     // Each `LosslessFrame` ended at a real Windows `EndFrame`
                     // boundary: send immediately without strip-coalescing timers.
-                    if sendable!() || video.as_ref().is_some_and(Video::has_active) {
+                    if sendable!() {
                         send_pending!();
                     } else {
                         flush_lossless_gfx_acks!();
@@ -3300,7 +3273,6 @@ fn input_events(db: &mut Database, msg: ClientMsg, width: u16, height: u16) -> V
         | ClientMsg::Clip { .. }
         | ClientMsg::Ack { .. }
         | ClientMsg::FrameAck { .. }
-        | ClientMsg::VFail { .. }
         | ClientMsg::SignOut
         | ClientMsg::Sound { .. }
         | ClientMsg::Ping { .. }
