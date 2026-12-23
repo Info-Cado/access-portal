@@ -683,16 +683,13 @@ impl Tiles {
         // cache hits (2 bytes each) never split a small UI update across batches
         // while keeping hashing and PNG/JPEG packing off the session thread.
         let allow_lossy = !self.lossless_link;
-        // Local/gigabit links use `fdeflate` (~15x less CPU); normal internet uses
-        // zlib `Level(2)` + `NoFilter` on indexed palettes (~3.8x less CPU than
-        // Balanced L6 for ~21% more bytes); slow links (< 2 Mbit/s) keep `Level(6)`
-        // for the smallest possible wire size.
+        // Local/gigabit links use `fdeflate` (~15x less CPU); internet links keep
+        // zlib `Level(6)` + `NoFilter` on indexed palettes because live 5 Mbit/s
+        // 80 ms Page Down was ~47 ms faster and ~12 KB smaller than `Level(2)`.
         let comp = if self.lan || self.lossless_link {
             png::DeflateCompression::FdeflateUltraFast
-        } else if self.slow_link {
-            png::DeflateCompression::Level(6)
         } else {
-            png::DeflateCompression::Level(2)
+            png::DeflateCompression::Level(6)
         };
 
         let total = self.dirty.len();
