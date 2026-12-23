@@ -60,18 +60,23 @@ per connection based on the Windows account's mode:
   with `FrameAcknowledge` backpressure. If Windows still sends lossy codecs, the
   portal reconnects once and then falls back to `main`'s path.
 - **Full desktop accounts — Windows H.264:** Use Windows' AVC444 H.264 graphics
-  pipeline directly over the internet (no openh264), and classic lossless
-  bitmaps on the local network. Switching Full desktop on or off for an account
-  takes effect on the next connection.
+  pipeline over the internet when the browser supports High profile (`?vd=2`),
+  fall back to tiles + `openh264` motion video on Baseline-only browsers (`?vd=1`)
+  or under `EGFX=off` (as on `main`), and use classic lossless bitmaps on the
+  local network. Switching Full desktop on or off for an account takes effect on
+  the next connection.
 - **Temporary `ImageQuality = 1` gate & crash recovery:** `ImageQuality` is NOT
   kept set permanently. Before an exact connection starts, the portal records
   `HKLM\SOFTWARE\Access Portal\ImageQualityManaged = 1` first, sets
   `ImageQuality = 1` if absent, and removes both as soon as Windows confirms
-  graphics capabilities (or on connect failure/timeout). Concurrent exact starts
-  share the gate; a Full desktop H.264 start waits until `ImageQuality` is gone.
-  An existing administrator or Group Policy `ImageQuality` value is never
-  overwritten or deleted. On portal startup, any leftover portal-managed
-  `ImageQuality = 1` from an unclean exit is removed automatically. Setting
+  graphics capabilities, or on connect failure or the bounded 10 s hold timeout
+  (which covers both RDP connect/sign-in and graphics confirmation). Concurrent
+  exact starts share the gate; a Full desktop H.264 start waits up to 12 s until
+  `ImageQuality` is gone and fails cleanly to retry if the gate times out rather
+  than connecting while `ImageQuality = 1` may still be set. An existing
+  administrator or Group Policy `ImageQuality` value is never overwritten or
+  deleted. On portal startup, any leftover portal-managed `ImageQuality = 1`
+  from an unclean exit is removed before accepting connections. Setting
   `EGFX_LOSSLESS=off` disables exact mode for all accounts.
 - **Host graphics & sign-in defaults:** On start (`tune_remote_desktop` in
   `src/host.rs`), the app configures Windows for GPU session rendering, H.264
@@ -84,8 +89,10 @@ per connection based on the Windows account's mode:
   host, so input and acknowledgements never queue behind screen data. An idle
   screen sends nothing.
 - **Manual overrides:** `EGFX=on` forces Windows H.264 for all accounts;
-  `EGFX=off` disables Windows H.264 passthrough (tiles only). Browsers that
-  cannot decode H.264 High profile (`?vd=2` is not sent) stay on tiles.
+  `EGFX=off` disables Windows H.264 passthrough (restricted accounts still use
+  the exact lossless pipeline when `EGFX_LOSSLESS=on`; Full desktop accounts use
+  tiles + motion video). Browsers that cannot decode H.264 High profile
+  (`?vd=2` is not sent) do not use Windows H.264.
 
 ### Local network mode
 
@@ -106,8 +113,9 @@ fresher pixels:
 - **Solid regions:** 16-byte fill command (`FMT_SOLID`).
 - **Scrolled lists and dragged windows:** exact, byte-for-byte verified 17-byte
   surface copy (`FMT_COPY`), seeded by EGFX `SurfaceToSurface` copy hints.
-- **Text and UI (≤ 256 colours):** lossless indexed palette PNG (`Fast` on LAN
-  and normal internet; `Balanced` on slow links under 2 Mbit/s).
+- **Text and UI (≤ 256 colours):** lossless indexed palette PNG (`fdeflate`
+  UltraFast on LAN or lossless links above 320 Mbit/s; zlib `Level(6)` with
+  `NoFilter` on internet links).
 - **Repeated lossless tiles:** 192-slot 128-bit content-addressed browser cache
   (2-byte reference on hit); pointer shapes use a 32-slot SHA-256 cache.
 - **Moving photos (> 256 colours):** temporary JPEG (4:4:4 Q90 on normal links;
@@ -126,11 +134,13 @@ By default (`SESSION_SIZE=auto`), sessions match the viewer's native pixel area
 
 ### Motion hybrid (`src/video.rs`)
 
-Legacy fallback only (when neither Windows H.264 nor exact lossless mode is
-used, on internet links): busy 512-pixel blocks promote to `openh264` H.264
-streams (`kind 3`) decoded by WebCodecs `VideoDecoder`, and tiles repaint them
-crisply when motion stops. Exact lossless mode never runs `openh264` blocks.
-Set `VIDEO=off` to disable the fallback encoder too.
+Active on internet links whenever neither Windows H.264 nor exact lossless mode
+is used (for example Full desktop accounts on Baseline-only `?vd=1` browsers or
+`EGFX=off`, and restricted-account fallbacks): busy 512-pixel blocks promote to
+`openh264` H.264 streams (`kind 3`) decoded by WebCodecs `VideoDecoder`, and
+tiles repaint them crisply when motion stops. Exact lossless mode and active
+Windows H.264 sessions never run `openh264` blocks. Set `VIDEO=off` to disable
+it.
 
 ### Peer-to-peer link (`src/transport.rs`)
 

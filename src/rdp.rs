@@ -793,6 +793,35 @@ async fn connect(
     Ok((result, framed, clip_rx, gfx_shared, sound_rx, devices))
 }
 
+/// Run `fut` bounded by the remaining `ImageQuality` gate hold duration when a
+/// gate guard is held, so a hanging TLS/CredSSP/RDP connect always drops the
+/// guard and removes `ImageQuality = 1` within `GATE_HOLD_TIMEOUT`.
+async fn run_under_gate_hold<T, F>(
+    remaining: Option<Duration>,
+    username: &str,
+    fut: F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    match remaining {
+        Some(limit) => match tokio::time::timeout(limit, fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                tracing::warn!(
+                    "rdp connect for {username} exceeded {} s mode gate hold limit; aborting connect and releasing gate",
+                    GATE_HOLD_TIMEOUT.as_secs()
+                );
+                Err(anyhow!(
+                    "Remote Desktop sign-in took longer than {} s. Please try again.",
+                    GATE_HOLD_TIMEOUT.as_secs()
+                ))
+            }
+        },
+        None => fut.await,
+    }
+}
+
 /// Run one RDP session for one browser tab. Returns when either side closes,
 /// with what the user was told about why it ended, and whether it failed
 /// (could not be opened or broke) rather than ended normally.
@@ -802,10 +831,6 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
         // exact lossless frames (zero tearing), while Full desktop accounts use
         // classic lossless bitmaps just like `main`.
         target.egfx = false;
-        target.video_ok = false;
-    }
-    if target.full_desktop {
-        // Full desktop accounts never run openh264 (matching `main`).
         target.video_ok = false;
     }
 
@@ -868,10 +893,13 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
                 }
                 None => {
                     tracing::warn!(
-                        "mode gate (h264) timed out for {} after {} s; connecting anyway",
+                        "mode gate (h264) timed out for {} after {} s; refusing to connect while ImageQuality=1 may still be set",
                         target.username,
                         GATE_WAIT_TIMEOUT.as_secs()
                     );
+                    break Err(anyhow!(
+                        "Another session is still starting; please try again in a moment."
+                    ));
                 }
             }
         }
@@ -885,7 +913,15 @@ pub async fn run(mut target: Target, mut io: Box<dyn Transport>) -> (String, Opt
             egfx_lossless
         );
         let prints = target.files_dir.as_deref().map(crate::print::Connection::new);
-        let connected = connect(&target, egfx_lossless, prints.as_ref()).await;
+        let connect_limit = start_guard
+            .as_ref()
+            .map(|g| GATE_HOLD_TIMEOUT.saturating_sub(g.hold_elapsed()));
+        let connected = run_under_gate_hold(
+            connect_limit,
+            &target.username,
+            connect(&target, egfx_lossless, prints.as_ref()),
+        )
+        .await;
         let connected = connected.map(|(result, framed, clip_rx, gfx, sound, devices)| {
             let extras = Extras {
                 prints,
@@ -1075,7 +1111,14 @@ async fn send_gfx_ops(io: &mut dyn Transport, ops: Vec<crate::gfx::Op>) -> anyho
                     continue;
                 }
                 let Some(image) = crate::tiles::encode_lossless_png(&rgb, usize::from(w), usize::from(h)) else {
-                    continue;
+                    tracing::warn!(
+                        "graphics Op::Pixels PNG encode failed for surface {surface} ({w}x{h}, {} bytes)",
+                        rgb.len()
+                    );
+                    anyhow::bail!(
+                        "graphics pixel update had invalid dimensions ({w}x{h}, {} bytes)",
+                        rgb.len()
+                    );
                 };
                 let mut msg = Vec::with_capacity(11 + image.len());
                 msg.push(6);
@@ -1410,7 +1453,10 @@ async fn session(
     mut extras: Extras,
     io: &mut dyn Transport,
 ) -> anyhow::Result<SessionEnd> {
-    let start_guard_deadline = std::time::Instant::now() + GATE_HOLD_TIMEOUT;
+    let start_guard_deadline = std::time::Instant::now()
+        + start_guard
+            .as_ref()
+            .map_or(GATE_HOLD_TIMEOUT, |g| GATE_HOLD_TIMEOUT.saturating_sub(g.hold_elapsed()));
     let mut current_scale = initial_scale;
     // If a resize arrives before Display Control capabilities are received from
     // Windows, remember it and apply it as soon as the channel is ready.
@@ -2020,6 +2066,8 @@ async fn session(
                                 in_flight.len()
                             );
                             if act.clear_in_flight {
+                                let cleared_bytes: usize = in_flight.iter().map(|x| x.2).sum();
+                                stall_wd.note_cleared_bytes(now, cleared_bytes, sent_seq, link.rate, false);
                                 in_flight.clear();
                                 acked_seq = sent_seq;
                             }
@@ -2113,14 +2161,23 @@ async fn session(
                                 // wire by actual serialization time rather than RTT +
                                 // queueing behind earlier batches (which otherwise
                                 // misclassifies a 5 Mbit/s 80 ms link as < 2 Mbit/s).
-                                wan_rtt_s = Some(match wan_rtt_s {
-                                    None => secs,
-                                    Some(r) if secs < r => secs,
-                                    Some(r) if bytes < 8 * 1024 => r * 0.9 + secs * 0.1,
-                                    Some(r) => r,
-                                });
+                                // Never initialize `wan_rtt_s` from a large batch (>= 8 KB),
+                                // or its serialization time gets subtracted as RTT and
+                                // overestimates a 0.5 Mbit/s link by ~6x.
+                                if bytes < 8 * 1024 {
+                                    wan_rtt_s = Some(match wan_rtt_s {
+                                        None => secs,
+                                        Some(r) if secs < r => secs,
+                                        Some(r) => r * 0.9 + secs * 0.1,
+                                    });
+                                } else if let Some(r) = wan_rtt_s {
+                                    if secs < r {
+                                        wan_rtt_s = Some(secs);
+                                    }
+                                }
                                 if bytes >= WAN_RATE_SAMPLE_BYTES {
-                                    let wire_s = (secs - wan_rtt_s.unwrap_or(0.0) * 0.85).max(0.005);
+                                    let rtt_sub = wan_rtt_s.unwrap_or(0.0).min(secs * 0.5);
+                                    let wire_s = (secs - rtt_sub * 0.85).max(0.005);
                                     let sample = queued_bytes as f64 / wire_s;
                                     let rate = link.rate.map_or(sample, |r| r * 0.7 + sample * 0.3);
                                     link.rate = Some(rate);
@@ -2144,17 +2201,27 @@ async fn session(
                         let ack_now = std::time::Instant::now();
                         if n <= sent_seq && n > acked_seq {
                             acked_seq = n;
-                            stall_wd.note_progress(ack_now);
-                        } else if in_flight.is_empty() {
-                            stall_wd.note_progress(ack_now);
+                            stall_wd.note_progress(ack_now, acked_seq, in_flight.is_empty());
+                        } else if bad == 0 && in_flight.is_empty() {
+                            stall_wd.note_progress(ack_now, acked_seq, true);
                         }
                         if bad != 0 {
-                            tracing::warn!("browser reported tile decode/cache error on batch {n}; resetting cache and repainting");
-                            // Make sure a stale in_flight window cannot block the repair batch.
-                            in_flight.clear();
-                            acked_seq = sent_seq;
-                            if let Some(t) = tiles.as_mut() {
-                                t.reset_cache_and_repaint();
+                            let cleared_bytes: usize = in_flight.iter().map(|x| x.2).sum();
+                            if stall_wd.accept_bad_ack(ack_now, n, cleared_bytes, sent_seq, link.rate) {
+                                tracing::warn!(
+                                    "browser reported tile decode/cache error on batch {n}; resetting cache and repainting"
+                                );
+                                // Make sure a stale in_flight window cannot block the repair batch.
+                                in_flight.clear();
+                                acked_seq = sent_seq;
+                                if let Some(t) = tiles.as_mut() {
+                                    t.reset_cache_and_repaint();
+                                }
+                            } else {
+                                tracing::debug!(
+                                    "ignoring duplicate pre-repair bad:1 for batch {n} (repair already sent after seq {})",
+                                    stall_wd.recovery_seq
+                                );
                             }
                         }
                         // Room for another batch: send what has been waiting.
@@ -2448,6 +2515,8 @@ async fn session(
                             in_flight.len()
                         );
                         if act.clear_in_flight {
+                            let cleared_bytes: usize = in_flight.iter().map(|x| x.2).sum();
+                            stall_wd.note_cleared_bytes(now, cleared_bytes, sent_seq, link.rate, false);
                             in_flight.clear();
                             acked_seq = sent_seq;
                         }
@@ -3055,13 +3124,15 @@ impl Default for TileStats {
 }
 
 /// Minimum threshold on fast links after which an unacknowledged `in_flight`
-/// batch is treated as stalled. On slower links the effective threshold scales
-/// up from measured link rate, RTT, and queued bytes so a healthy slow link
-/// never triggers a false repair.
-const STALL_MIN: Duration = Duration::from_millis(1800);
-const STALL_MAX: Duration = Duration::from_secs(15);
+/// batch is treated as stalled. Set high enough (4 s) that brief multi-user
+/// Wi-Fi/Tailscale congestion bursts never false-trigger a full-screen cache
+/// reset, while a 15 s browser freeze still triggers early and recovers within
+/// < 2 s of unblocking. On slower links the effective threshold scales up from
+/// measured link rate, RTT, and queued + orphaned wire bytes.
+const STALL_MIN: Duration = Duration::from_secs(4);
+const STALL_MAX: Duration = Duration::from_secs(30);
 const STALL_COOLDOWN_INIT: Duration = Duration::from_secs(4);
-const STALL_COOLDOWN_MAX: Duration = Duration::from_secs(16);
+const STALL_COOLDOWN_MAX: Duration = Duration::from_secs(30);
 /// Conservative default link rate (0.5 Mbit/s = 62.5 KB/s) used before the
 /// first large batch has been measured, so even an initial full-screen paint on
 /// a 0.5 Mbit/s link is never misclassified as stalled.
@@ -3077,13 +3148,24 @@ struct RecoveryAction {
 
 /// Watchdog ensuring a session can never stay frozen on an old picture after a
 /// 15 s browser main-thread freeze, missed ack, or held `FrameAcknowledge`,
-/// while emitting zero false repairs on slow healthy links (1 Mbit/s / 0.5 Mbit/s).
+/// while emitting zero false repairs or repair loops on slow healthy links
+/// (1 Mbit/s / 0.5 Mbit/s) or multi-user Wi-Fi bursts.
 #[derive(Debug)]
 struct StallWatchdog {
     last_recover: Option<std::time::Instant>,
     last_progress: Option<std::time::Instant>,
     cooldown: Duration,
     stalled: bool,
+    /// True after a watchdog recovery or `bad:1` repair until a batch sent
+    /// AFTER `recovery_seq` is acknowledged. Prevents repeated resets while
+    /// earlier cleared bytes and the repair batch are still draining on the wire.
+    awaiting_recovery_ack: bool,
+    recovery_seq: u32,
+    /// Estimated bytes of cleared `in_flight` batches still queued on the
+    /// transport; drains at the measured link rate and zeroes once a post-
+    /// recovery batch is acknowledged (FIFO proof of delivery).
+    wire_backlog_bytes: f64,
+    wire_backlog_at: Option<std::time::Instant>,
 }
 
 impl Default for StallWatchdog {
@@ -3093,17 +3175,77 @@ impl Default for StallWatchdog {
             last_progress: None,
             cooldown: STALL_COOLDOWN_INIT,
             stalled: false,
+            awaiting_recovery_ack: false,
+            recovery_seq: 0,
+            wire_backlog_bytes: 0.0,
+            wire_backlog_at: None,
         }
     }
 }
 
 impl StallWatchdog {
+    fn effective_rate(link_rate_bps: Option<f64>) -> f64 {
+        link_rate_bps
+            .unwrap_or(STALL_DEFAULT_RATE_BPS)
+            .clamp(32_000.0, 50_000_000.0)
+    }
+
+    /// Drain estimated orphaned wire bytes from cleared `in_flight` batches at
+    /// the measured link rate and return the remaining bytes still on the wire.
+    fn drain_backlog(&mut self, now: std::time::Instant, link_rate_bps: Option<f64>) -> f64 {
+        if let Some(prev) = self.wire_backlog_at {
+            let dt = now.saturating_duration_since(prev).as_secs_f64();
+            if dt > 0.0 && self.wire_backlog_bytes > 0.0 {
+                let drained = dt * Self::effective_rate(link_rate_bps);
+                self.wire_backlog_bytes = (self.wire_backlog_bytes - drained).max(0.0);
+            }
+        }
+        self.wire_backlog_at = Some(now);
+        self.wire_backlog_bytes
+    }
+
+    /// Record bytes from batches removed by `in_flight.clear()` so subsequent
+    /// `stall_limit` checks still account for their wire serialization time.
+    fn note_cleared_bytes(
+        &mut self,
+        now: std::time::Instant,
+        cleared_bytes: usize,
+        recovery_seq: u32,
+        link_rate_bps: Option<f64>,
+        set_recover_time: bool,
+    ) {
+        self.drain_backlog(now, link_rate_bps);
+        self.wire_backlog_bytes += cleared_bytes as f64;
+        self.awaiting_recovery_ack = true;
+        self.recovery_seq = recovery_seq;
+        if set_recover_time {
+            self.last_recover = Some(now);
+        }
+    }
+
+    /// Decide whether a browser `bad:1` repair request should trigger a cache
+    /// reset and full repaint. Ignores duplicate `bad:1` requests for batches
+    /// sent at or before an already-dispatched repair (`ack_n <= recovery_seq`).
+    fn accept_bad_ack(
+        &mut self,
+        now: std::time::Instant,
+        ack_n: u32,
+        cleared_bytes: usize,
+        sent_seq: u32,
+        link_rate_bps: Option<f64>,
+    ) -> bool {
+        if self.awaiting_recovery_ack && (ack_n.wrapping_sub(self.recovery_seq) as i32) <= 0 {
+            return false;
+        }
+        self.note_cleared_bytes(now, cleared_bytes, sent_seq, link_rate_bps, true);
+        self.stalled = false;
+        true
+    }
+
     /// Compute the link- and byte-aware silence limit before treating an
     /// unacknowledged batch as stalled.
     fn stall_limit(queued_bytes: usize, link_rate_bps: Option<f64>, rtt: Duration) -> Duration {
-        let rate = link_rate_bps
-            .unwrap_or(STALL_DEFAULT_RATE_BPS)
-            .clamp(32_000.0, 50_000_000.0);
+        let rate = Self::effective_rate(link_rate_bps);
         let wire_s = queued_bytes as f64 / rate;
         // Generous headroom: 2x wire serialization + 2x RTT + 1.5 s slow-decode cushion.
         let secs = (wire_s * 2.0 + rtt.as_secs_f64() * 2.0 + 1.5)
@@ -3123,12 +3265,14 @@ impl StallWatchdog {
         last_host_frame: std::time::Instant,
         browser_just_spoke: bool,
     ) -> Option<RecoveryAction> {
+        let backlog = self.drain_backlog(now, link_rate_bps) as usize;
         let (inflight_aged, limit) = match oldest_in_flight {
             Some((sent_at, queued_bytes)) => {
                 // Any recent ack progress resets the silence clock so a steady
                 // stream of slow batches never accumulates into a false stall.
                 let ref_at = self.last_progress.map_or(sent_at, |p| p.max(sent_at));
-                let lim = Self::stall_limit(queued_bytes, link_rate_bps, rtt);
+                let total_queued = queued_bytes.saturating_add(backlog);
+                let lim = Self::stall_limit(total_queued, link_rate_bps, rtt);
                 (now.saturating_duration_since(ref_at) >= lim, lim)
             }
             None => (false, STALL_MIN),
@@ -3139,15 +3283,21 @@ impl StallWatchdog {
         if !self.stalled && !inflight_aged {
             return None;
         }
-        if !browser_just_spoke && !inflight_aged {
-            return None;
-        }
-        // When the browser speaks again AFTER a genuine stall (e.g. unblocking
-        // from a 15 s freeze), bypass backoff cooldown (past 200 ms) so
-        // recovery completes well within 2 s.
-        let effective_cooldown = if browser_just_spoke {
+        // While a post-recovery repair batch is still unacknowledged, NEVER let
+        // browser input bypass cooldown or trigger an early second recovery.
+        // Only allow another recovery once the full link+backlog `stall_limit`
+        // AND exponential backoff cooldown have both elapsed.
+        let effective_cooldown = if self.awaiting_recovery_ack {
+            if !inflight_aged {
+                return None;
+            }
+            self.cooldown
+        } else if browser_just_spoke && self.stalled {
             Duration::from_millis(200)
         } else {
+            if !inflight_aged {
+                return None;
+            }
             self.cooldown
         };
         if self
@@ -3157,11 +3307,8 @@ impl StallWatchdog {
             return None;
         }
         self.last_recover = Some(now);
-        self.cooldown = if browser_just_spoke {
-            STALL_COOLDOWN_INIT
-        } else {
-            (self.cooldown * 2).min(STALL_COOLDOWN_MAX)
-        };
+        // Never reset cooldown on browser input; only genuine ack progress resets it.
+        self.cooldown = (self.cooldown * 2).min(STALL_COOLDOWN_MAX);
         self.stalled = false;
         Some(RecoveryAction {
             clear_in_flight: true,
@@ -3171,10 +3318,19 @@ impl StallWatchdog {
         })
     }
 
-    fn note_progress(&mut self, now: std::time::Instant) {
+    fn note_progress(&mut self, now: std::time::Instant, acked_seq: u32, in_flight_empty: bool) {
         self.last_progress = Some(now);
         self.stalled = false;
         self.cooldown = STALL_COOLDOWN_INIT;
+        if self.awaiting_recovery_ack
+            && ((acked_seq.wrapping_sub(self.recovery_seq) as i32) > 0
+                || (in_flight_empty && acked_seq != self.recovery_seq))
+        {
+            // FIFO delivery guarantees every cleared pre-recovery byte has left the wire.
+            self.awaiting_recovery_ack = false;
+            self.wire_backlog_bytes = 0.0;
+            self.wire_backlog_at = Some(now);
+        }
     }
 }
 
@@ -3670,20 +3826,21 @@ mod tests {
     }
 
     #[test]
-    fn stall_watchdog_recovers_within_2s_and_after_15s_browser_freeze() {
+    fn stall_watchdog_recovers_after_freeze_without_input_storm() {
         let mut wd = StallWatchdog::default();
         let t0 = std::time::Instant::now();
         let lan_rate = Some(20_000_000.0); // 160 Mbit/s LAN
         let lan_rtt = Duration::from_millis(10);
 
-        // Normal LAN ack latencies (< 1.8 s) never trigger recovery.
+        // Brief Wi-Fi/multi-user bursts (< 4 s) never false-trigger recovery.
         assert_eq!(wd.check(t0 + Duration::from_millis(500), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false), None);
-        assert_eq!(wd.check(t0 + Duration::from_millis(1700), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, true), None);
+        assert_eq!(wd.check(t0 + Duration::from_millis(3900), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, true), None);
 
-        // At 1.85 s (< 2 s) on LAN with stalled in_flight: triggers full recovery.
+        // At 4.05 s on LAN with stalled in_flight: triggers first recovery.
+        let t1 = t0 + Duration::from_millis(4050);
         let act = wd
-            .check(t0 + Duration::from_millis(1850), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false)
-            .expect("must recover under 2 s on LAN");
+            .check(t1, Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false)
+            .expect("must recover after STALL_MIN on LAN");
         assert_eq!(
             act,
             RecoveryAction {
@@ -3693,24 +3850,31 @@ mod tests {
                 request_host_redraw: true,
             }
         );
+        wd.note_cleared_bytes(t1, 60_000, 10, lan_rate, false);
 
-        // During a 15 s browser freeze, cooldown backs off (4 s -> 8 s -> 16 s; no repair flood).
-        // First recovery ran at t=1850ms and doubled cooldown to 8 s, so t=6000ms is still quiet.
-        assert_eq!(wd.check(t0 + Duration::from_millis(6000), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false), None);
-        // Past 8 s cooldown (t=10000ms) it fires once and doubles cooldown to 16 s.
-        assert!(wd.check(t0 + Duration::from_millis(10000), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false).is_some());
-        assert_eq!(wd.check(t0 + Duration::from_millis(14500), Some((t0, 60_000)), lan_rate, lan_rtt, true, true, t0, false), None);
+        // Browser input while awaiting post-recovery ack NEVER bypasses or resets cooldown.
+        assert_eq!(
+            wd.check(t1 + Duration::from_secs(2), Some((t1, 60_000)), lan_rate, lan_rtt, true, true, t0, true),
+            None
+        );
+        assert_eq!(
+            wd.check(t1 + Duration::from_secs(5), Some((t1, 60_000)), lan_rate, lan_rtt, true, true, t0, true),
+            None
+        );
 
-        // At t = 15 s the browser unblocks and speaks: immediate recovery (< 2 s).
-        let resume = t0 + Duration::from_secs(15);
-        let resume_act = wd
-            .check(resume, Some((t0 + Duration::from_secs(6), 60_000)), lan_rate, lan_rtt, true, true, t0, true)
-            .expect("must recover immediately when browser resumes after 15 s freeze");
-        assert!(resume_act.clear_in_flight && resume_act.reset_cache_and_repaint && resume_act.flush_gfx_acks);
+        // Only after full exponential backoff (8 s) AND inflight_aged does a second recovery fire.
+        let t2 = t1 + Duration::from_secs(8);
+        assert!(wd.check(t2, Some((t1, 60_000)), lan_rate, lan_rtt, true, true, t0, true).is_some());
+        wd.note_cleared_bytes(t2, 60_000, 11, lan_rate, false);
+        assert_eq!(wd.cooldown, Duration::from_secs(16));
 
-        // Normal ack progress clears stalled state and resets cooldown.
-        wd.note_progress(resume);
-        assert_eq!(wd.check(resume + Duration::from_millis(500), None, lan_rate, lan_rtt, false, false, resume, true), None);
+        // Duplicate pre-repair bad:1 (n <= 11) is ignored; post-repair ack (n = 12) clears backlog.
+        assert!(!wd.accept_bad_ack(t2 + Duration::from_secs(1), 10, 60_000, 12, lan_rate));
+        assert!(!wd.accept_bad_ack(t2 + Duration::from_secs(1), 11, 60_000, 12, lan_rate));
+        wd.note_progress(t2 + Duration::from_secs(2), 12, true);
+        assert!(!wd.awaiting_recovery_ack);
+        assert_eq!(wd.wire_backlog_bytes, 0.0);
+        assert_eq!(wd.cooldown, STALL_COOLDOWN_INIT);
     }
 
     #[test]
@@ -3763,9 +3927,382 @@ mod tests {
                         repairs += 1;
                     }
                 }
-                wd.note_progress(sent + Duration::from_millis(2900));
+                wd.note_progress(sent + Duration::from_millis(2900), (wave + 1) as u32, true);
             }
             assert_eq!(repairs, 0, "steady slow progress must have 0 false repairs");
         }
+    }
+
+    #[test]
+    fn stall_watchdog_slow_link_freeze_and_damage_have_no_repair_loop() {
+        // Discrete-time model of slow links (0.5 Mbit/s 300 ms and 1 Mbit/s 200 ms)
+        // with continuous mouse moves (50 ms), typing/scrolling, a 15 s browser
+        // main-thread block, and damaged-tile repair requests (regression test for F1).
+        struct SimCase {
+            name: &'static str,
+            rate_bps: f64,
+            rtt_s: f64,
+            change_every: f64,
+            change_bytes: f64,
+            full_bytes: f64,
+            blocked: Option<(f64, f64)>,
+            damage_at: Option<f64>,
+            max_wd_repairs: usize,
+            max_queue_kb: f64,
+        }
+        let cases = [
+            SimCase {
+                name: "0.5M_300ms_block15s_typing",
+                rate_bps: 62_500.0,
+                rtt_s: 0.30,
+                change_every: 0.25,
+                change_bytes: 2_000.0,
+                full_bytes: 280_000.0,
+                blocked: Some((15.0, 30.0)),
+                damage_at: None,
+                max_wd_repairs: 2,
+                max_queue_kb: 950.0,
+            },
+            SimCase {
+                name: "0.5M_300ms_damage_typing",
+                rate_bps: 62_500.0,
+                rtt_s: 0.30,
+                change_every: 0.25,
+                change_bytes: 2_000.0,
+                full_bytes: 280_000.0,
+                blocked: None,
+                damage_at: Some(25.0),
+                max_wd_repairs: 0,
+                max_queue_kb: 950.0,
+            },
+            SimCase {
+                name: "1M_200ms_damage_scrolling",
+                rate_bps: 125_000.0,
+                rtt_s: 0.20,
+                change_every: 0.20,
+                change_bytes: 14_000.0,
+                full_bytes: 280_000.0,
+                blocked: None,
+                damage_at: Some(25.0),
+                max_wd_repairs: 0,
+                max_queue_kb: 950.0,
+            },
+        ];
+
+        for c in cases {
+            let base = std::time::Instant::now();
+            let at = |s: f64| base + Duration::from_secs_f64(s);
+            let dt = 0.005;
+            let one_way = c.rtt_s / 2.0;
+
+            let mut sent_seq: u32 = 0;
+            let mut acked_seq: u32 = 0;
+            let mut in_flight: std::collections::VecDeque<(u32, std::time::Instant, usize, usize)> =
+                std::collections::VecDeque::new();
+            let mut wd = StallWatchdog::default();
+            let mut link = LinkMeter::default();
+            let mut wan_rtt_s: Option<f64> = None;
+            let mut slow_wan = false;
+            let mut batch_bytes = BATCH_BYTES as f64;
+            let mut pending = c.full_bytes;
+            let mut repaint = true;
+            let mut repair_flag = false;
+            let mut stamp_full = 0.0f64;
+            let mut last_update = at(0.0);
+            let mut next_tick = 0.0;
+
+            struct B { seq: u32, repair: bool, stamp: f64 }
+            let mut wire: std::collections::VecDeque<(f64, B)> = std::collections::VecDeque::new();
+            let mut delay_line: std::collections::VecDeque<(f64, B)> = std::collections::VecDeque::new();
+            let mut page_q: std::collections::VecDeque<B> = std::collections::VecDeque::new();
+            let mut up: std::collections::VecDeque<(f64, u32, bool, bool)> = std::collections::VecDeque::new();
+
+            let mut shown_stamp = 0.0f64;
+            let mut damaged = false;
+            let mut repair_sent = false;
+            let mut repair_wait_batch = false;
+            let mut repair_timer: Option<f64> = None;
+            let mut repair_delay = 1.2;
+            let mut last_seq_seen = 0u32;
+            let mut next_change = 1.0;
+            let mut next_move = 0.0;
+            let mut wd_repairs = 0usize;
+            let mut max_q_kb = 0.0f64;
+            let mut latest_change = 0.0f64;
+
+            let mut t = 0.0f64;
+            while t < 60.0 {
+                let now = at(t);
+                if t >= next_change && t < 50.0 {
+                    pending = if repaint {
+                        (pending + c.change_bytes).min(c.full_bytes)
+                    } else {
+                        pending.max(c.change_bytes)
+                    };
+                    latest_change = t;
+                    last_update = now;
+                    next_change += c.change_every;
+                }
+                let can_send = |s: u32, a: u32, q: &std::collections::VecDeque<(u32, std::time::Instant, usize, usize)>, p: f64, rp: bool, sw: bool| {
+                    let inf = s.wrapping_sub(a);
+                    let inf_b: usize = q.iter().map(|x| x.2).sum();
+                    let lim = if rp || inf_b < 16 * 1024 { MAX_IN_FLIGHT } else if sw { 1 } else { 3 };
+                    inf < lim && p > 0.0
+                };
+                while can_send(sent_seq, acked_seq, &in_flight, pending, repaint, slow_wan) {
+                    let b = pending.min(batch_bytes);
+                    pending -= b;
+                    if pending <= 0.0 {
+                        pending = 0.0;
+                        stamp_full = t;
+                        repaint = false;
+                    }
+                    sent_seq = sent_seq.wrapping_add(1);
+                    let queued: usize = in_flight.iter().map(|x| x.2).sum::<usize>() + b as usize;
+                    in_flight.push_back((sent_seq, now, b as usize, queued));
+                    wire.push_back((b, B {
+                        seq: sent_seq,
+                        repair: std::mem::take(&mut repair_flag),
+                        stamp: if pending == 0.0 { t } else { stamp_full },
+                    }));
+                }
+                let mut budget = c.rate_bps * dt;
+                while budget > 0.0 {
+                    let Some(front) = wire.front_mut() else { break };
+                    let take = front.0.min(budget);
+                    front.0 -= take;
+                    budget -= take;
+                    if front.0 <= 0.0 {
+                        let (_, b) = wire.pop_front().unwrap();
+                        delay_line.push_back((t + one_way, b));
+                    }
+                }
+                let q_kb = wire.iter().map(|x| x.0).sum::<f64>() / 1024.0;
+                max_q_kb = max_q_kb.max(q_kb);
+                while delay_line.front().is_some_and(|x| x.0 <= t) {
+                    page_q.push_back(delay_line.pop_front().unwrap().1);
+                }
+
+                let is_blocked = c.blocked.is_some_and(|(a, b)| t >= a && t < b);
+                if !is_blocked {
+                    if let Some(b) = page_q.pop_front() {
+                        if repair_sent {
+                            repair_wait_batch = false;
+                            repair_timer = None;
+                        }
+                        last_seq_seen = b.seq;
+                        if b.repair {
+                            damaged = false;
+                            repair_sent = false;
+                            repair_wait_batch = false;
+                            repair_timer = None;
+                        }
+                        if !damaged {
+                            shown_stamp = shown_stamp.max(b.stamp);
+                            up.push_back((t + one_way, b.seq, false, true));
+                        } else if !repair_sent {
+                            repair_sent = true;
+                            repair_wait_batch = true;
+                            repair_delay = 1.2;
+                            repair_timer = Some(t + repair_delay);
+                            up.push_back((t + one_way, b.seq, true, true));
+                        } else {
+                            up.push_back((t + one_way, b.seq, false, true));
+                        }
+                    }
+                    if let Some(da) = c.damage_at {
+                        if t >= da && t < da + dt * 1.5 {
+                            damaged = true;
+                            repair_sent = true;
+                            repair_wait_batch = true;
+                            repair_delay = 1.2;
+                            repair_timer = Some(t + repair_delay);
+                            up.push_back((t + one_way, last_seq_seen, true, true));
+                        }
+                    }
+                    if repair_timer.is_some_and(|x| t >= x) && damaged && repair_wait_batch {
+                        up.push_back((t + one_way, last_seq_seen, true, true));
+                        repair_delay = (repair_delay * 2.0).min(10.0);
+                        repair_timer = Some(t + repair_delay);
+                    }
+                    if t >= next_move {
+                        up.push_back((t + one_way, 0, false, false));
+                        next_move = t + 0.05;
+                    }
+                } else {
+                    next_move = next_move.max(t);
+                    if let Some(x) = repair_timer.as_mut() {
+                        *x = x.max(t);
+                    }
+                }
+
+                while up.front().is_some_and(|x| x.0 <= t) {
+                    let (_, n, bad, is_ack) = up.pop_front().unwrap();
+                    if is_ack {
+                        while let Some(&(seq, sent_at, bytes, queued)) = in_flight.front() {
+                            if (seq.wrapping_sub(n) as i32) > 0 { break; }
+                            in_flight.pop_front();
+                            let secs = now.saturating_duration_since(sent_at).as_secs_f64();
+                            if secs > 0.0 {
+                                if bytes < 8 * 1024 {
+                                    wan_rtt_s = Some(match wan_rtt_s {
+                                        None => secs,
+                                        Some(x) if secs < x => secs,
+                                        Some(x) => x * 0.9 + secs * 0.1,
+                                    });
+                                } else if let Some(x) = wan_rtt_s {
+                                    if secs < x {
+                                        wan_rtt_s = Some(secs);
+                                    }
+                                }
+                                if bytes >= WAN_RATE_SAMPLE_BYTES {
+                                    let rtt_sub = wan_rtt_s.unwrap_or(0.0).min(secs * 0.5);
+                                    let wire_s = (secs - rtt_sub * 0.85).max(0.005);
+                                    let sample = queued as f64 / wire_s;
+                                    let rate = link.rate.map_or(sample, |x| x * 0.7 + sample * 0.3);
+                                    link.rate = Some(rate);
+                                    slow_wan = if slow_wan { rate < SLOW_OFF_RATE } else { rate < SLOW_ON_RATE };
+                                    batch_bytes = if slow_wan { SLOW_BATCH_BYTES } else { BATCH_BYTES } as f64;
+                                }
+                            }
+                        }
+                        if n <= sent_seq && n > acked_seq {
+                            acked_seq = n;
+                            wd.note_progress(now, acked_seq, in_flight.is_empty());
+                        } else if !bad && in_flight.is_empty() {
+                            wd.note_progress(now, acked_seq, true);
+                        }
+                        if bad {
+                            let cleared: usize = in_flight.iter().map(|x| x.2).sum();
+                            if wd.accept_bad_ack(now, n, cleared, sent_seq, link.rate) {
+                                in_flight.clear();
+                                acked_seq = sent_seq;
+                                pending = c.full_bytes;
+                                repaint = true;
+                                repair_flag = true;
+                            }
+                        }
+                    } else {
+                        let blocked_now = !can_send(sent_seq, acked_seq, &in_flight, pending, repaint, slow_wan) && !in_flight.is_empty();
+                        let rtt = Duration::from_secs_f64(wan_rtt_s.unwrap_or(0.30));
+                        if let Some(act) = wd.check(now, in_flight.front().map(|x| (x.1, x.3)), link.rate, rtt, blocked_now, true, last_update, true) {
+                            wd_repairs += 1;
+                            if act.clear_in_flight {
+                                let cleared: usize = in_flight.iter().map(|x| x.2).sum();
+                                wd.note_cleared_bytes(now, cleared, sent_seq, link.rate, false);
+                                in_flight.clear();
+                                acked_seq = sent_seq;
+                            }
+                            if act.reset_cache_and_repaint {
+                                pending = c.full_bytes;
+                                repaint = true;
+                                repair_flag = true;
+                            }
+                        }
+                    }
+                }
+                if t >= next_tick {
+                    next_tick = t + 0.05;
+                    if !in_flight.is_empty() {
+                        let blocked_now = !can_send(sent_seq, acked_seq, &in_flight, pending, repaint, slow_wan);
+                        let rtt = Duration::from_secs_f64(wan_rtt_s.unwrap_or(0.30));
+                        if let Some(act) = wd.check(now, in_flight.front().map(|x| (x.1, x.3)), link.rate, rtt, blocked_now, true, last_update, false) {
+                            wd_repairs += 1;
+                            if act.clear_in_flight {
+                                let cleared: usize = in_flight.iter().map(|x| x.2).sum();
+                                wd.note_cleared_bytes(now, cleared, sent_seq, link.rate, false);
+                                in_flight.clear();
+                                acked_seq = sent_seq;
+                            }
+                            if act.reset_cache_and_repaint {
+                                pending = c.full_bytes;
+                                repaint = true;
+                                repair_flag = true;
+                            }
+                        }
+                    }
+                }
+                t += dt;
+            }
+            assert!(
+                wd_repairs <= c.max_wd_repairs,
+                "{}: expected <= {} watchdog repairs, got {wd_repairs} (max_q_kb={max_q_kb:.1})",
+                c.name,
+                c.max_wd_repairs
+            );
+            assert!(
+                max_q_kb <= c.max_queue_kb,
+                "{}: expected max queue <= {:.0} KB, got {max_q_kb:.1} KB",
+                c.name,
+                c.max_queue_kb
+            );
+            assert!(
+                shown_stamp >= latest_change,
+                "{}: latest change at {latest_change:.2}s was still unshown at 60s (shown_stamp={shown_stamp:.2}s)",
+                c.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn gate_hold_bounds_hanging_connect_and_releases_guard() {
+        use std::sync::Mutex;
+        struct MemStore(Mutex<(Option<u32>, bool)>);
+        impl crate::host::ImageQualityStore for MemStore {
+            fn read(&self) -> (Option<u32>, bool) { *self.0.lock().unwrap() }
+            fn write_managed_lossless(&self) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = (Some(1), true);
+                Ok(())
+            }
+            fn delete_managed_lossless(&self) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = (None, false);
+                Ok(())
+            }
+            fn clear_marker_only(&self) {
+                self.0.lock().unwrap().1 = false;
+            }
+        }
+        let store = MemStore(Mutex::new((None, false)));
+        let gate = crate::host::ImageQualityGate::new(store);
+        let guard = gate.enter_exact(Duration::from_secs(1)).await.expect("exact enters");
+        assert!(guard.exact_enabled);
+
+        // Simulate a hanging connect bounded by a short gate hold limit.
+        let res: anyhow::Result<()> = run_under_gate_hold(
+            Some(Duration::from_millis(60)),
+            "testuser",
+            std::future::pending(),
+        )
+        .await;
+        assert!(res.is_err(), "hanging connect must fail once hold limit expires");
+        drop(guard);
+
+        // Once the aborted exact connect drops its guard, H.264 enters immediately.
+        let h264 = gate.enter_h264(Duration::from_millis(200)).await;
+        assert!(h264.is_some(), "H.264 must enter cleanly once hanging exact guard drops");
+    }
+
+    #[tokio::test]
+    async fn h264_gate_timeout_returns_none_while_exact_holds_gate() {
+        use std::sync::Mutex;
+        struct MemStore(Mutex<(Option<u32>, bool)>);
+        impl crate::host::ImageQualityStore for MemStore {
+            fn read(&self) -> (Option<u32>, bool) { *self.0.lock().unwrap() }
+            fn write_managed_lossless(&self) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = (Some(1), true);
+                Ok(())
+            }
+            fn delete_managed_lossless(&self) -> anyhow::Result<()> {
+                *self.0.lock().unwrap() = (None, false);
+                Ok(())
+            }
+            fn clear_marker_only(&self) {
+                self.0.lock().unwrap().1 = false;
+            }
+        }
+        let gate = crate::host::ImageQualityGate::new(MemStore(Mutex::new((None, false))));
+        let _exact = gate.enter_exact(Duration::from_secs(1)).await.expect("exact enters");
+        let h264 = gate.enter_h264(Duration::from_millis(60)).await;
+        assert!(h264.is_none(), "H.264 must time out cleanly rather than entering while exact holds ImageQuality=1");
     }
 }

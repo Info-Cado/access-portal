@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // Permanent test for tile freeze recovery in src/session.html:
-// 1. Missed repair ack (bad: 1) during ongoing batches retries within ~1 s and
-//    recovers immediately once the server's repair batch arrives.
-// 2. Missed repair ack when the screen goes still retries via the 1.2 s timer
-//    and stops cleanly once repaired.
-// 3. A synchronous main-thread freeze during continuous drag (default 1500 ms,
+// 1. After a decode failure (bad: 1), normal batches still in flight on a slow
+//    link do NOT trigger repeated bad: 1 storms, and the page recovers cleanly
+//    once the server's repair batch arrives.
+// 2. When ZERO batches arrive after bad: 1, the silence timer retries bad: 1
+//    with backoff and stops cleanly once repaired.
+// 3. A synchronous main-thread freeze during continuous drag (default 500 ms,
 //    or FREEZE_MS=15000 for the full 15 s proof) recovers and paints the newest
 //    frame within 2 s of unblocking.
 "use strict";
@@ -118,7 +119,7 @@ function makeBatch(seq, color, flags = 1, fmt = 0) {
 }
 
 (async () => {
-  // Test 1: Missed bad:1 ack during ongoing batches retries and recovers on repair.
+  // Test 1: Pre-repair batches arriving after bad:1 do NOT trigger a bad:1 storm.
   {
     const c = makeEnv();
     c.page.onBinary(makeBatch(1, 10, 1, 0));
@@ -131,14 +132,15 @@ function makeBatch(seq, color, flags = 1, fmt = 0) {
     assert.strictEqual(c.page.state().tileDamaged, true);
     assert.strictEqual(c.acks.filter(a => a.m.bad).length, 1);
 
-    // Subsequent normal batches arrive without repair flag over ~1.4 s.
+    // Subsequent pre-repair batches arrive over ~1.4 s while the repair batch is in flight.
     for (let s = 3; s <= 9; s++) {
       await new Promise(r => setTimeout(r, 200));
       c.page.onBinary(makeBatch(s, s * 10, 1, 0));
       await c.page.draw();
     }
-    const retries = c.acks.filter(a => a.m.bad).length;
-    assert(retries >= 2, `expected bad:1 retries while damaged, got ${retries}`);
+    const badCount = c.acks.filter(a => a.m.bad).length;
+    assert.strictEqual(badCount, 1, `expected exactly 1 bad:1 while batches keep arriving, got ${badCount}`);
+    assert.strictEqual(c.page.state().hasTimer, false);
 
     // Repair batch arrives (BATCH_FLAG_PRESENT | BATCH_FLAG_REPAIR = 3).
     c.page.onBinary(makeBatch(10, 222, 3, 0));
@@ -146,7 +148,7 @@ function makeBatch(seq, color, flags = 1, fmt = 0) {
     assert.strictEqual(c.page.state().tileDamaged, false);
     assert.strictEqual(c.page.state().hasTimer, false);
     assert.strictEqual(c.canvas.data[0], 222);
-    console.log(`PASS test1_missed_repair_batches (bad_acks=${retries}, px0=222)`);
+    console.log(`PASS test1_no_repair_storm_while_batches_flow (bad_acks=${badCount}, px0=222)`);
   }
 
   // Test 2: Missed bad:1 ack when screen goes completely still retries via timer.

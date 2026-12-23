@@ -584,33 +584,35 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
   // Offscreen backing canvas for the tile + motion-hybrid paths: multi-batch
   // frames are assembled off screen and presented whole, so the visible canvas
   // never tears strip-by-strip.
-  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tileRepairAt = 0, tileRepairTimer = null, lastTileSeq = 0, tilePresented = false, tileArrival = 0;
+  var tileSurf = null, copySurf = null, tileCache = {}, tileDamaged = false, tileRepairSent = false, tileRepairTimer = null, tileRepairWaitBatch = false, tileRepairDelay = 1200, lastTileSeq = 0, tilePresented = false, tileArrival = 0;
   function clearTileRepairTimer() {
     if (tileRepairTimer !== null) { clearTimeout(tileRepairTimer); tileRepairTimer = null; }
   }
+  function armTileRepairTimer() {
+    clearTileRepairTimer();
+    if (!tileDamaged || !tileRepairWaitBatch) return;
+    tileRepairTimer = setTimeout(function () {
+      tileRepairTimer = null;
+      if (tileDamaged && tileRepairWaitBatch && (typeof link === "undefined" || (link && !closed))) {
+        send({ t: "ack", n: lastTileSeq, bad: 1 });
+        tileRepairDelay = Math.min(tileRepairDelay * 2, 10000);
+        armTileRepairTimer();
+      }
+    }, tileRepairDelay);
+  }
   function requestTileRepair(seq) {
     lastTileSeq = seq;
-    var nowMs = performance.now();
-    if (!tileRepairSent || nowMs - tileRepairAt >= 1000) {
+    if (!tileRepairSent) {
       tileRepairSent = true;
-      tileRepairAt = nowMs;
+      tileRepairWaitBatch = true;
+      tileRepairDelay = 1200;
       send({ t: "ack", n: seq, bad: 1 });
+      armTileRepairTimer();
     } else {
+      // Repair already requested: acknowledge normally without sending another
+      // bad:1 so slow links never enter a repair loop.
       send({ t: "ack", n: seq });
     }
-    clearTileRepairTimer();
-    function onRepairTimer() {
-      tileRepairTimer = null;
-      if (tileDamaged && (typeof link === "undefined" || (link && !closed))) {
-        tileRepairSent = true;
-        tileRepairAt = performance.now();
-        send({ t: "ack", n: lastTileSeq, bad: 1 });
-        if (tileDamaged) {
-          tileRepairTimer = setTimeout(onRepairTimer, 1200);
-        }
-      }
-    }
-    tileRepairTimer = setTimeout(onRepairTimer, 1200);
   }
   function clearTileCache() {
     for (var k in tileCache) { if (tileCache[k] && tileCache[k].close) tileCache[k].close(); }
@@ -635,24 +637,46 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     var d = decoders[b];
     if (d) {
       d.closed = true;
+      if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} d.pendingFrame = null; }
       try { if (d.dec && d.dec.state !== "closed") d.dec.close(); } catch (e) {}
       delete decoders[b];
     }
   }
   function vstart(b, g, x, y, w, h) {
     vstop(b);
-    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival };
+    var d = { gen: g, x: x, y: y, w: w, h: h, next: 0, buf: {}, started: false, dec: null, closed: false, afterArrival: tileArrival, pendingFrame: null, drawScheduled: false };
     try {
       d.dec = new VideoDecoder({
         output: function (frame) {
           if (d.closed || decoders[b] !== d) { frame.close(); return; }
-          try {
-            var surf = tileSurface();
-            surf.ctx.drawImage(frame, d.x, d.y);
-            ctx.drawImage(surf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
-            if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
-          } catch (e) {}
-          frame.close();
+          // Keep at most one decoded frame waiting on `draw` so slow image decodes
+          // never let video frames pile up in memory while preserving strict order
+          // behind any earlier tile batches (including FMT_COPY).
+          if (d.pendingFrame) { try { d.pendingFrame.close(); } catch (e) {} }
+          d.pendingFrame = frame;
+          if (!d.drawScheduled) {
+            d.drawScheduled = true;
+            draw = draw.then(function () {
+              d.drawScheduled = false;
+              var f = d.pendingFrame;
+              d.pendingFrame = null;
+              if (!f) return;
+              if (d.closed || decoders[b] !== d) { f.close(); return; }
+              try {
+                var surf = tileSurface();
+                surf.ctx.drawImage(f, d.x, d.y);
+                if (tilePresented && !tileDamaged) {
+                  // Present only this video block's rectangle so an unfinished
+                  // multi-batch tile sweep elsewhere on tileSurf never tears.
+                  ctx.drawImage(surf.canvas, d.x, d.y, d.w, d.h, d.x, d.y, d.w, d.h);
+                  gstats.frames++;
+                  painted();
+                  if (!gotFrame) { gotFrame = true; retries = 0; overlay.classList.add("hidden"); canvas.focus(); }
+                }
+              } catch (e) {}
+              f.close();
+            });
+          }
         },
         error: function () { vstop(b); } // decode failed; the next crisp tile repaints
       });
@@ -913,12 +937,13 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
         cellSeq = {}; fit();
         return;
       case "cs": gsurf[o.id] = gsurface(o.id, o.w, o.h); return;
-      case "ds": delete gsurf[o.id]; gcloseDec(o.id); return;
+      case "ds": delete gsurf[o.id]; gcloseDec(o.id); gfxNeedFull = true; return;
       case "ms":
         // Surfaces are drawn off screen and shown whole at the end of each frame
         // (see gpresent), so a half-drawn frame is never on screen.
         s = gsurf[o.id]; if (!s) return;
         s.mapped = true; s.x = o.x; s.y = o.y; s.tw = o.tw || 0; s.th = o.th || 0;
+        gfxNeedFull = true;
         markGfxDirty(s, 0, 0, s.w, s.h);
         return;
       case "fill":
@@ -969,7 +994,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
       for (var vb in decoders) vstop(vb);
       draw = draw.then(function () { // The pointer keeps its place on the desktop (the middle, the first time).
         cur = sized ? { x: cur.x * m.w / canvas.width, y: cur.y * m.h / canvas.height } : { x: m.w / 2, y: m.h / 2 };
-        sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tileRepairAt = 0; clearTileRepairTimer(); tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
+        sized = true; canvas.width = m.w; canvas.height = m.h; gfxNeedFull = true; tileSurf = null; copySurf = null; tileDamaged = false; tileRepairSent = false; tileRepairWaitBatch = false; clearTileRepairTimer(); tilePresented = false; clearTileCache(); cellSeq = {}; fit(); });
     } else if (m.t === "cur") {
       applyCursor(m);
     } else if (m.t === "clip") {
@@ -1026,6 +1051,11 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     if (kind === 6) { gpixels(buf); return; }       // pixels the portal decoded
     if (kind === 3) { videoPacket(buf); return; }   // one H.264 frame for a single block (legacy fallback)
     if (kind !== 2) return;
+    // A tile batch arrived since bad:1 was sent: cancel silence-based retry.
+    if (tileRepairSent) {
+      tileRepairWaitBatch = false;
+      clearTileRepairTimer();
+    }
     // A batch of changed tiles: decode them all, draw onto the offscreen surface,
     // and present the finished frame whole when the batch marks the frame complete.
     // Formats: 0 = PNG, 1 = JPEG, 2 = solid RGB fill, 3 = PNG + store in cache slot,
@@ -1066,7 +1096,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     }).then(function (bitmaps) {
       var decodedAt = performance.now();
       lat.decodeMs += decodedAt - arrived; lat.batches++;
-      if (repair) { clearTileCache(); tileDamaged = false; tileRepairSent = false; tileRepairAt = 0; clearTileRepairTimer(); }
+      if (repair) { clearTileCache(); tileDamaged = false; tileRepairSent = false; tileRepairWaitBatch = false; clearTileRepairTimer(); }
       var surf = tileSurface(), bad = false;
       jobs.forEach(function (j, i) {
         if (j.fmt === 5) {
@@ -1174,7 +1204,7 @@ html.touch #toast{width:max-content;max-width:calc(100% - 32px);box-sizing:borde
     $("actions").innerHTML = "";
     overlay.classList.remove("hidden");
     gotFrame = false;
-    tileDamaged = false; tileRepairSent = false; tileRepairAt = 0; clearTileRepairTimer(); tilePresented = false;
+    tileDamaged = false; tileRepairSent = false; tileRepairWaitBatch = false; clearTileRepairTimer(); tilePresented = false;
     clearTileCache();
     cursorCache = {};
     Object.keys(decoders).forEach(function (b) { vstop(+b); });

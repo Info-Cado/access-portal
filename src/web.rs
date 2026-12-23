@@ -874,7 +874,8 @@ async fn session_target(
 /// - Restricted one-program accounts (`!full_desktop`) use exact lossless mode
 ///   when `EGFX_LOSSLESS=on` and `EGFX` is not forced `on`.
 /// - Full desktop accounts (`full_desktop`) use Windows' H.264 path (`egfx`)
-///   exactly as on `main` (no openh264 `video_ok`).
+///   when `?vd=2`, and keep `main`'s `openh264` motion-video fallback when
+///   `?vd=1` or `EGFX=off` (while `egfx` is active, `rdp.rs` keeps openh264 off).
 fn select_stream_mode(
     egfx_mode: crate::config::EgfxMode,
     egfx_lossless_cfg: bool,
@@ -886,15 +887,15 @@ fn select_stream_mode(
     let vd_high = vd == Some(2);
     let vd_any = matches!(vd, Some(1 | 2));
     match egfx_mode {
-        EgfxMode::ForceOn => (vd_high, false, !full_desktop && video_cfg && vd_any),
+        EgfxMode::ForceOn => (vd_high, false, video_cfg && vd_any),
         EgfxMode::ForceOff => (
             false,
             !full_desktop && egfx_lossless_cfg,
-            !full_desktop && video_cfg && vd_any,
+            video_cfg && vd_any,
         ),
         EgfxMode::Auto => {
             if full_desktop {
-                (vd_high, false, false)
+                (vd_high, false, video_cfg && vd_any)
             } else if egfx_lossless_cfg {
                 (false, true, video_cfg && vd_any)
             } else {
@@ -1240,13 +1241,17 @@ mod program_tests {
         // - Restricted account -> exact lossless mode (not Windows H.264).
         assert_eq!(select_stream_mode(EgfxMode::Auto, true, false, Some(2), true), (false, true, true));
         assert_eq!(select_stream_mode(EgfxMode::Auto, true, false, Some(2), false), (false, true, false));
-        // - Full desktop account -> Windows H.264 (main path), NO openh264 (video_ok=false).
-        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(2), true), (true, false, false));
-        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(1), true), (false, false, false));
+        // - Full desktop account -> Windows H.264 when vd=2 (rdp.rs disables openh264
+        //   while egfx is active), and keeps main's openh264 fallback when vd=1 or EGFX=off.
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(2), true), (true, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(1), true), (false, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::Auto, true, true, Some(1), false), (false, false, false));
         // - EGFX_LOSSLESS=off -> restricted account falls back to main's H.264 path cleanly.
         assert_eq!(select_stream_mode(EgfxMode::Auto, false, false, Some(2), true), (true, false, true));
         // - Explicit EGFX=on / EGFX=off overrides.
         assert_eq!(select_stream_mode(EgfxMode::ForceOn, true, false, Some(2), true), (true, false, true));
-        assert_eq!(select_stream_mode(EgfxMode::ForceOff, true, true, Some(2), true), (false, false, false));
+        assert_eq!(select_stream_mode(EgfxMode::ForceOn, true, true, Some(1), true), (false, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::ForceOff, true, true, Some(2), true), (false, false, true));
+        assert_eq!(select_stream_mode(EgfxMode::ForceOff, true, false, Some(2), true), (false, true, true));
     }
 }
