@@ -2196,7 +2196,8 @@ mod imp {
 /// Remote Desktop settings the portal's sessions are tuned for, applied to this
 /// machine on start (needs administrator rights; skipped otherwise):
 ///
-/// - encode Windows' H.264 on the graphics card when there is one;
+/// - encode Windows' H.264 in software: on the graphics card, every connection left
+///   about 149 MB in the Remote Desktop service, and pictures came more slowly;
 /// - render sessions on the graphics card instead of in software;
 /// - let sessions run at 60 frames a second (Windows' default is 30);
 /// - skip the privacy-settings screen a new account sees at its first sign-in;
@@ -2208,7 +2209,7 @@ pub fn tune_remote_desktop() {
     #[cfg(windows)]
     {
         let settings = [
-            (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "AVCHardwareEncodePreferred", 1u32),
+            (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "AVCHardwareEncodePreferred", 0u32),
             (r"SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services", "bEnumerateHWBeforeSW", 1),
             (r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations", "DWMFRAMEINTERVAL", 15),
             // New accounts would otherwise start with Windows' privacy-settings screen.

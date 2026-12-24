@@ -111,7 +111,7 @@ function HasAce($sid) {
 }
 function PolicyValue($path, $name) { (Get-ItemProperty $path -ErrorAction SilentlyContinue).$name }
 $wanted = @(
-  @($policies, 'AVCHardwareEncodePreferred', 1),
+  @($policies, 'AVCHardwareEncodePreferred', 0),
   @($policies, 'bEnumerateHWBeforeSW', 1),
   @("$ts\WinStations", 'DWMFRAMEINTERVAL', 15),
   @('HKLM:\SOFTWARE\Policies\Microsoft\Windows\OOBE', 'DisablePrivacyExperience', 1),

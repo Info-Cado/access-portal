@@ -82,7 +82,9 @@ per connection based on the Windows account's mode:
   `EGFX_LOSSLESS=off` disables exact mode for all accounts.
 - **Host graphics & sign-in defaults:** On start (`tune_remote_desktop` in
   `src/host.rs`), the app configures Windows for GPU session rendering, H.264
-  encoding, and 60 frames a second (`DWMFRAMEINTERVAL`, applies after a reboot).
+  encoding in software (`AVCHardwareEncodePreferred = 0`: on the graphics card,
+  each connection left about 149 MB in the Remote Desktop service), and 60 frames
+  a second (`DWMFRAMEINTERVAL`, applies after a reboot).
   It also turns off Windows' "Don't display last signed-in" setting, so after a
   restart the sign-in screen shows the last account that signed in instead of an
   empty "Other user" box asking for a name (no automatic sign-in, and no
