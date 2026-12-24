@@ -1,0 +1,3 @@
+# The app fingerprints these files byte for byte, and an installed copy does not
+# start when one differs from what it was set up with: never convert line endings.
+migrations/*.sql -text

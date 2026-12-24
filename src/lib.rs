@@ -515,3 +515,27 @@ fn default_settings() -> String {
         auth::random_token()
     )
 }
+
+#[cfg(test)]
+mod tests {
+    /// Installed copies refuse to start when a database file they already
+    /// applied has changed by even one byte, line endings included. These are
+    /// the files as published up to 0.2.21: never change them, add a new one.
+    #[test]
+    fn published_database_files_are_unchanged() {
+        let published = [
+            "dd9c132cb1d912572e1a5e6d",
+            "20b02c0a9bab77e4258f88be",
+            "32522ba2d9d815eed79452d5",
+            "0faed24fd768fe16fcd5ed98",
+            "f08d0dc7610760886b59f03b",
+            "3cc8f985e6d95ec19f57a82e",
+            "ecbee1fd4b26ec6361447756",
+        ];
+        let migrations = sqlx::migrate!("./migrations");
+        for (migration, start) in migrations.iter().zip(published) {
+            let sum: String = migration.checksum.iter().map(|b| format!("{b:02x}")).collect();
+            assert!(sum.starts_with(start), "migration {} is not as published", migration.version);
+        }
+    }
+}
