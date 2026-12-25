@@ -1528,6 +1528,19 @@ mod imp {
         Ok(Program { program, args, dir, profile })
     }
 
+    /// The folders a program needs: the one it is in and the one it starts in.
+    pub fn program_folders(launch: &Launch) -> Result<Vec<String>> {
+        let program = resolve_launch(launch)?;
+        let home = std::path::Path::new(&program.program).parent().map(|p| p.display().to_string()).unwrap_or_default();
+        let mut folders = vec![home];
+        let same = |a: &str, b: &str| a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'));
+        if !same(&folders[0], &program.dir) {
+            folders.push(program.dir);
+        }
+        folders.retain(|f| !f.is_empty());
+        Ok(folders)
+    }
+
     /// Write the launcher's settings, all or none: a new program must never
     /// run with another one's arguments or folder.
     fn write_settings(key: &Key, values: &[(&str, &str)], set: impl Fn(&Key, &str, &str) -> Result<()>) -> Result<()> {
@@ -3598,6 +3611,7 @@ fn checked_folder(dir: &str) -> anyhow::Result<String> {
 #[cfg(windows)]
 fn folder_acl_blocking(user: &str, dir: &str, action: &str) -> anyhow::Result<String> {
     let full = checked_folder(dir)?;
+    let _one_at_a_time = FOLDER_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
     match action {
         "grant" => {
             // Inheritable rights on the folder itself, then stop it inheriting
@@ -3629,6 +3643,73 @@ fn folder_acl_blocking(user: &str, dir: &str, action: &str) -> anyhow::Result<St
         other => bail!("Unknown action {other}."),
     }
     Ok(full)
+}
+
+/// icacls reads a folder's permissions, changes them and writes them back: two
+/// at once on one folder would lose one of the changes.
+#[cfg(windows)]
+static FOLDER_CHANGES: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Let each account use the folder its program is in, where it can't. That
+/// happens when the program's own folder was chosen as somebody's data folder:
+/// [`grant_folder`] closes it to everyone else, and their program does not
+/// start. A company folder inside that is closed by itself stays closed.
+pub async fn open_program_folders(accounts: Vec<(String, Launch)>) {
+    #[cfg(windows)]
+    if let Err(e) = blocking(move || {
+        for (user, launch) in accounts {
+            match open_program_folder(&user, &launch) {
+                Ok(opened) => opened.iter().for_each(|dir| tracing::info!("gave {user} its program's folder {dir}")),
+                Err(e) => tracing::warn!("checking the program's folder for {user}: {e:#}"),
+            }
+        }
+    })
+    .await
+    {
+        tracing::warn!("checking the programs' folders: {e:#}");
+    }
+    #[cfg(not(windows))]
+    let _ = accounts;
+}
+
+/// [`open_program_folders`] for one account; the folders it was given.
+#[cfg(windows)]
+fn open_program_folder(user: &str, launch: &Launch) -> anyhow::Result<Vec<String>> {
+    const READ_AND_RUN: u32 = 0x12_00A9;
+    let Some(account) = crate::win::user_info(user)? else { return Ok(Vec::new()) };
+    let inside = |dir: &str, var: &str| {
+        let parent = std::env::var(var).unwrap_or_default().trim_end_matches('\\').to_lowercase();
+        !parent.is_empty() && dir.to_lowercase().starts_with(&format!("{parent}\\"))
+    };
+    let mut opened = Vec::new();
+    for dir in imp::program_folders(launch)? {
+        let path = std::path::Path::new(&dir);
+        let _one_at_a_time = FOLDER_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+        let rights = crate::win::effective_rights(&account.sid, &crate::win::owner_sid(path)?, &crate::win::dacl_sddl(path)?)?;
+        if rights & READ_AND_RUN == READ_AND_RUN {
+            continue;
+        }
+        let full = checked_folder(&dir)?;
+        if inside(&full, "SystemRoot") || full.to_lowercase().starts_with(&users_folder()) {
+            bail!("{full} is closed to it, and not a folder the portal may open.");
+        }
+        // What Windows gives everyone there: only reading in Program Files, and
+        // elsewhere writing too (Miracle does not start without it).
+        let may = if inside(&full, "ProgramFiles") || inside(&full, "ProgramFiles(x86)") { "RX" } else { "M" };
+        let code = icacls(&[&full, "/grant", &format!("*{}:(OI)(CI){may}", account.sid), "/C", "/Q"]);
+        if code != 0 {
+            bail!("Could not grant access to {full} (icacls {code}).");
+        }
+        opened.push(full);
+    }
+    Ok(opened)
+}
+
+/// Where the Windows profiles are, in lower case, with a backslash at the end.
+#[cfg(windows)]
+fn users_folder() -> String {
+    let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+    format!("{}\\users\\", drive.trim_end_matches('\\').to_lowercase())
 }
 
 /// The administrator accounts that keep full use of every locked data folder:
@@ -3665,6 +3746,7 @@ pub fn keep_admin_folder_access(dirs: Vec<String>) {
         if !seen.insert(full.to_lowercase()) {
             continue;
         }
+        let _one_at_a_time = FOLDER_CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         let Some(access) = crate::win::folder_access(std::path::Path::new(&full)) else { continue };
         // Only folders that look locked by the portal: no inherited permissions,
         // and the administrators group and SYSTEM already in full control.
@@ -4145,6 +4227,71 @@ mod install_tests {
         install_into(&dir, b"new", |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"new");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod program_folder_tests {
+    use super::*;
+
+    /// Two temporary Windows accounts, so it needs an administrator:
+    /// cargo test --lib program_folder -- --ignored
+    #[test]
+    #[ignore]
+    fn a_program_folder_closed_for_one_account_opens_for_the_next() {
+        struct Clean(Vec<String>, std::path::PathBuf);
+        impl Drop for Clean {
+            fn drop(&mut self) {
+                self.0.iter().for_each(|n| drop(crate::win::delete_user(n)));
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let id = std::process::id();
+        let drive = std::env::var("SystemDrive").unwrap();
+        let root = std::path::PathBuf::from(format!(r"{drive}\ap-program-folder-{id}"));
+        let names = [format!("ap_pf_a{id}"), format!("ap_pf_b{id}")];
+        let _clean = Clean(names.to_vec(), root.clone());
+        let sids = names.each_ref().map(|name| {
+            crate::win::add_user(name, &format!("Aa1!{}", crate::auth::random_windows_password()), "temporary test").unwrap();
+            crate::win::add_to_group(&crate::win::name_of_sid("S-1-5-32-545").unwrap(), name).unwrap();
+            crate::win::user_info(name).unwrap().unwrap().sid
+        });
+        let (home, company) = (root.join("MIRACLE9070"), root.join("MIRACLE9070").join("CMP-A"));
+        std::fs::create_dir_all(&company).unwrap();
+        let exe = home.join("miracle.exe");
+        std::fs::copy(format!(r"{}\System32\hostname.exe", std::env::var("SystemRoot").unwrap()), &exe).unwrap();
+        let launch = Launch { program: exe.display().to_string(), ..Default::default() };
+        let rights = |who: usize, path: &std::path::Path| {
+            let owner = crate::win::owner_sid(path).unwrap();
+            crate::win::effective_rights(&sids[who], &owner, &crate::win::dacl_sddl(path).unwrap()).unwrap()
+        };
+        const MODIFY: u32 = 0x13_01BF;
+        let list = || crate::win::dacl_sddl(&home).unwrap();
+
+        // As Windows makes it, there is nothing to do.
+        let before = list();
+        assert!(open_program_folder(&names[1], &launch).unwrap().is_empty());
+        assert_eq!(list(), before);
+
+        // The company folder is the first account's; so is, by mistake, the program's.
+        folder_acl_blocking(&names[0], &company.display().to_string(), "grant").unwrap();
+        folder_acl_blocking(&names[0], &format!(r"{}\", home.display()), "grant").unwrap();
+        assert_eq!((rights(1, &home), rights(1, &exe)), (0, 0));
+
+        assert_eq!(open_program_folder(&names[1], &launch).unwrap().len(), 1);
+        assert_eq!((rights(1, &home) & MODIFY, rights(1, &exe) & MODIFY), (MODIFY, MODIFY));
+        assert_eq!(rights(0, &home) & MODIFY, MODIFY);
+        assert_eq!(rights(1, &company), 0, "the other account's company folder was opened");
+        let after = list();
+        assert!(open_program_folder(&names[1], &launch).unwrap().is_empty());
+        assert_eq!(list(), after);
+    }
+
+    #[test]
+    fn a_program_and_its_start_folder_are_named_once() {
+        let windows = std::env::var("SystemRoot").unwrap();
+        let launch = Launch { program: format!(r"{windows}\System32\charmap.exe"), ..Default::default() };
+        assert_eq!(imp::program_folders(&launch).unwrap(), [format!(r"{windows}\System32")]);
     }
 }
 

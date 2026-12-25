@@ -577,6 +577,7 @@ async fn set_desktop_mode(
             if let Err(e) = crate::host::grant_folder(&user.win_username, dir).await {
                 tracing::warn!("could not scope folder {dir} for {}: {e:#}", user.win_username);
             }
+            open_program_folders(&state.pool).await;
         }
     }
     tracing::info!(
@@ -775,6 +776,7 @@ async fn set_account_desktop_mode(
             if let Err(e) = crate::host::grant_folder(&name, dir).await {
                 tracing::warn!("could not scope folder {dir} for {name}: {e:#}");
             }
+            open_program_folders(&state.pool).await;
         }
     }
     Ok(Json(json!({ "mode": mode })))
@@ -1422,9 +1424,29 @@ async fn find_backup_folder(_: Admin, Json(input): Json<FindBackup>) -> ApiResul
     Ok(Json(json!({ "folders": folders, "ask": cfg!(windows) && folders.is_empty() })))
 }
 
-/// Give and take away access to Miracle's backup folders after a change. Where
+/// Make sure every user's Windows account can use the folder its program is in:
+/// a change for one user may have closed it to the others.
+pub(crate) async fn open_program_folders(pool: &sqlx::SqlitePool) {
+    let accounts = async {
+        let mut accounts = Vec::new();
+        for user in db::list_users(pool).await? {
+            if let Some(launch) = pick_launch(db::apps_for_user(pool, user.id).await?) {
+                accounts.push((user.win_username, launch));
+            }
+        }
+        anyhow::Ok(accounts)
+    };
+    match accounts.await {
+        Ok(accounts) => host::open_program_folders(accounts).await,
+        Err(e) => tracing::warn!("listing the programs' folders: {e:#}"),
+    }
+}
+
+/// Give and take away access to Miracle's backup folders after a change, and
+/// see to the programs' own folders ([`open_program_folders`]). Where
 /// the change itself already happened, a failure here is only logged.
 async fn sync_backups(state: &AppState) {
+    open_program_folders(&state.pool).await;
     if let Err(e) = miracle_backup::sync(&state.pool, true).await {
         tracing::warn!("setting up the Miracle backup folders: {e:#}");
     }
@@ -1432,6 +1454,7 @@ async fn sync_backups(state: &AppState) {
 
 /// The same, telling the administrator when it failed.
 async fn sync_backups_or_say(state: &AppState) -> Result<(), ApiError> {
+    open_program_folders(&state.pool).await;
     miracle_backup::sync(&state.pool, true).await.map_err(|e| {
         fail(StatusCode::BAD_GATEWAY, &format!("Saved, but Miracle's backup folder couldn't be set up: {e:#}"))
     })
