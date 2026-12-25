@@ -199,9 +199,10 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         Err(e) => tracing::warn!("listing the apps' data folders: {e:#}"),
     }
 
-    // Miracle apps: the backup folders are set up (or repaired) at every start,
-    // kept in step with new Windows accounts every 5 minutes, and cleared of
-    // left-over test files every 10 seconds.
+    // The programs' own folders and Miracle's backup folders are set up (or
+    // repaired) at every start and kept in step with new Windows accounts every
+    // 5 minutes; the backup folders are cleared of left-over test files every
+    // 10 seconds.
     let backups = pool.clone();
     tokio::spawn(async move {
         let mut every = tokio::time::interval(std::time::Duration::from_secs(10));
@@ -210,6 +211,7 @@ pub async fn start(data_dir: &Path) -> anyhow::Result<Portal> {
         for tick in 0u64.. {
             every.tick().await;
             if tick % 30 == 0 {
+                api::open_program_folders(&backups).await;
                 if let Err(e) = miracle_backup::sync(&backups, tick == 0).await {
                     tracing::warn!("setting up the Miracle backup folders: {e:#}");
                 }
