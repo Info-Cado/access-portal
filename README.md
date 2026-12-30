@@ -843,7 +843,8 @@ the portal host.
 
 Build it on Windows: `cd client-app && npm ci && npx tauri build --no-bundle`
 (`src-tauri/target/release/access-portal-client.exe`). The Access Portal
-app's build does this by itself (`admin-app/scripts/build-client.mjs`).
+app's build does this by itself (`admin-app/scripts/build-client.mjs`), also on
+Linux with `cargo-xwin`.
 
 ## Security notes (read before exposing it)
 

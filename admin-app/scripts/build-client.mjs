@@ -10,7 +10,11 @@ import { fileURLToPath } from "node:url"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const client = path.join(here, "..", "..", "client-app")
-const built = path.join(client, "src-tauri", "target", "release", "access-portal-client.exe")
+// On another system it is compiled for Windows with cargo-xwin, as the app is.
+const cross = process.platform !== "win32"
+const triple = "x86_64-pc-windows-msvc"
+const output = process.env.CARGO_TARGET_DIR ? path.resolve(process.env.CARGO_TARGET_DIR) : path.join(client, "src-tauri", "target")
+const built = path.join(output, cross ? triple : "", "release", "access-portal-client.exe")
 const target = path.join(here, "..", "src-tauri", "resources", "AccessPortalClient.exe")
 
 // The newest change among the client app's sources.
@@ -25,9 +29,9 @@ function newest(p) {
 if (existsSync(target) && statSync(target).mtimeMs >= newest(client)) process.exit(0)
 
 console.log("Building the Windows app for Remote Desktop…")
-const run = (cmd) => execSync(cmd, { cwd: client, stdio: "inherit" })
+const run = (cmd) => execSync(cmd, { cwd: client, stdio: "inherit", env: { ...process.env, CARGO_TARGET_DIR: output } })
 if (!existsSync(path.join(client, "node_modules"))) run("npm ci")
-run("npx tauri build --no-bundle")
+run(`npx tauri build --no-bundle${cross ? ` --runner cargo-xwin --target ${triple}` : ""}`)
 mkdirSync(path.dirname(target), { recursive: true })
 copyFileSync(built, target)
 console.log(`Windows app ready (${(statSync(target).size / 1048576).toFixed(1)} MB)`)
