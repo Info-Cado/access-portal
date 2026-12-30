@@ -24,6 +24,7 @@ use crate::{access, activity, auth, db, host, rdp, settings, transport, AppState
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(dashboard))
+        .route("/assets/geist.woff2", get(font))
         .route("/login", get(login_form).post(login_submit))
         .route("/login/totp", get(totp_form).post(totp_submit))
         .route("/logout", post(logout))
@@ -165,40 +166,91 @@ fn esc(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Colours and controls shared by the portal's plain pages. Blue is the app
+/// icon's; everything else is a neutral grey.
 const STYLE: &str = r#"
+@font-face{font-family:Geist;src:url(/assets/geist.woff2) format("woff2");font-weight:100 900;font-display:swap}
+:root{--paper:#fff;--ink:#17202b;--quiet:#5b6776;--line:#c9d1db;--soft:#eef2f6;--blue:#0f5fdc;--blue-down:#0b4db5;--ring:#0f5fdc;--error:#b42318;--error-soft:#fdeeec;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--paper:#15181c;--ink:#eceff3;--quiet:#a1abb7;--line:#3a424c;--soft:#22272d;--ring:#5b9bff;--error:#ff8f80;--error-soft:#3a1f1c;color-scheme:dark}}
 *{box-sizing:border-box}
-body{font-family:system-ui,-apple-system,Segoe UI,sans-serif;margin:0;background:#0e1220;color:#e8ecf6}
-.wrap{max-width:860px;margin:0 auto;padding:32px 20px 64px}
-a{color:#7c9bff}
-h1,h2{font-weight:700;letter-spacing:-.01em}
-.card{background:#171c2e;border:1px solid #2a3149;border-radius:12px;padding:20px;margin:16px 0}
-.app{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
-.btn{display:inline-block;background:#2453d6;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:.95rem;cursor:pointer;text-decoration:none}
-.btn.sec{background:#2a3149}
-.btn.danger{background:#b3261e}
-input,select{width:100%;padding:9px 11px;border-radius:8px;border:1px solid #2a3149;background:#0e1220;color:#e8ecf6;font-size:.95rem}
-label{display:block;margin:10px 0 4px;font-size:.85rem;color:#9aa3ba}
-.row{display:flex;gap:12px;flex-wrap:wrap}
-.row>div{flex:1;min-width:160px}
-.err{background:#351a1a;color:#ff8a80;border:1px solid #b3261e;border-radius:8px;padding:10px 12px;margin:12px 0}
-.ok{background:#132a22;color:#5fd39a;border:1px solid #137a4b;border-radius:8px;padding:10px 12px;margin:12px 0}
-table{width:100%;border-collapse:collapse}
-td,th{text-align:left;padding:8px;border-bottom:1px solid #2a3149;font-size:.9rem}
-.muted{color:#9aa3ba;font-size:.85rem}
-code{background:#0e1220;border:1px solid #2a3149;border-radius:5px;padding:1px 5px}
+body{font:16px/1.45 Geist,"Segoe UI",system-ui,-apple-system,sans-serif;margin:0;background:var(--paper);color:var(--ink);-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
+h1{font-size:30px;line-height:1.15;font-weight:650;letter-spacing:-.02em;margin:0}
+.wrap{padding:32px clamp(20px,5vw,72px) 64px}
 .top{display:flex;justify-content:space-between;align-items:center;gap:12px}
-@media (pointer:coarse){.btn,input,select{min-height:44px}}
+.card{background:var(--soft);border-radius:12px;padding:16px 20px;margin:12px 0}
+.app{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.muted{color:var(--quiet);margin:6px 0 20px}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:10px;min-height:48px;padding:0 20px;border:1px solid transparent;border-radius:8px;background:var(--blue);color:#fff;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
+.btn:hover{background:var(--blue-down)}
+.btn.sec{background:none;border-color:var(--line);color:var(--ink)}
+.btn.sec:hover{background:var(--soft)}
+.btn:focus-visible{outline:3px solid var(--ring);outline-offset:2px}
+.err{background:var(--error-soft);color:var(--error);border-radius:8px;padding:12px 14px;margin:20px 0}
 "#;
 
-fn page(title: &str, body: &str) -> Html<String> {
+/// The sign-in pages: the app icon's keyhole on its blue, beside the form
+/// (above it on a phone).
+const SIGN_IN_STYLE: &str = r#"
+.gate{min-height:100vh;min-height:100svh;display:grid;grid-template-columns:1fr 1fr}
+.brand{position:relative;overflow:hidden;background:var(--blue);color:#fff;padding:40px 48px;font-size:20px;font-weight:600;letter-spacing:-.01em}
+.brand svg{overflow:visible;position:absolute;left:50%;bottom:0;height:72%;transform:translateX(-50%);fill:var(--paper)}
+.side{display:flex;align-items:center;justify-content:center;padding:40px clamp(24px,6vw,96px)}
+.form{width:100%;max-width:clamp(440px,28vw,560px)}
+.form form{margin-top:28px}
+.form .err{margin:20px 0 -8px}
+.form .muted{margin:8px 0 0}
+label{display:block;margin:0 0 6px;font-size:15px;font-weight:500}
+input{display:block;width:100%;height:52px;margin:0 0 20px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:var(--paper);color:var(--ink);font:inherit;font-size:17px}
+input:focus{outline:2px solid var(--ring);outline-offset:-1px;border-color:transparent}
+.code{font-size:24px;letter-spacing:.2em;font-variant-numeric:tabular-nums}
+.form .btn{width:100%;min-height:52px}
+.form .get{margin-top:12px}
+@media (max-width:760px){
+.gate{grid-template-columns:1fr;grid-template-rows:auto 1fr}
+.brand{height:132px;padding:24px;font-size:18px}
+.brand svg{left:auto;right:28px;height:96px;transform:none}
+.side{align-items:flex-start;padding:32px 24px calc(32px + env(safe-area-inset-bottom))}
+}
+@media (max-width:950px) and (max-height:480px){.brand{padding:24px}.side{padding:20px 24px}.form form{margin-top:16px}input{margin-bottom:12px}}
+"#;
+
+/// The keyhole of the app icon, standing on the bottom edge of its box.
+const KEYHOLE: &str = "<svg viewBox=\"0 0 96 190\" aria-hidden=\"true\"><path d=\"M48 0a48 48 0 0 1 28 87L96 190H0L20 87A48 48 0 0 1 48 0Z\"/></svg>";
+
+const DOWNLOAD_ICON: &str = "<svg width=\"20\" height=\"20\" viewBox=\"0 0 20 20\" fill=\"none\" stroke=\"currentColor\" \
+stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M10 3v9m-4-3.5 4 4 4-4M3.5 16.5h13\"/></svg>";
+
+fn html(title: &str, style: &str, body: &str) -> Html<String> {
     Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\">\
-<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-<title>{}</title><style>{}</style></head><body><div class=\"wrap\">{}</div></body></html>",
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1,viewport-fit=cover\">\
+<link rel=\"preload\" href=\"/assets/geist.woff2\" as=\"font\" type=\"font/woff2\" crossorigin>\
+<title>{}</title><style>{STYLE}{style}</style></head><body>{body}</body></html>",
         esc(title),
-        STYLE,
-        body
     ))
+}
+
+fn page(title: &str, body: &str) -> Html<String> {
+    html(title, "", &format!("<div class=\"wrap\">{body}</div>"))
+}
+
+/// A step of signing in; `form` is what stands beside the keyhole.
+fn sign_in_page(title: &str, form: &str) -> Html<String> {
+    let body = format!(
+        "<div class=\"gate\"><div class=\"brand\">Access Portal{KEYHOLE}</div>\
+         <main class=\"side\"><div class=\"form\">{form}</div></main></div>"
+    );
+    html(title, SIGN_IN_STYLE, &body)
+}
+
+fn error_box(error: Option<&str>) -> String {
+    error.map(|e| format!("<div class=\"err\" role=\"alert\">{}</div>", esc(e))).unwrap_or_default()
+}
+
+/// The pages' font (Geist, SIL Open Font License: `assets/geist-LICENSE.txt`).
+async fn font() -> Response {
+    const FONT: &[u8] = include_bytes!("../assets/geist.woff2");
+    ([(header::CONTENT_TYPE, "font/woff2"), (header::CACHE_CONTROL, "public, max-age=31536000, immutable")], FONT).into_response()
 }
 
 /// Cookies are marked Secure (HTTPS only) whenever the browser came in over
@@ -330,28 +382,32 @@ struct LoginInput {
 }
 
 async fn login_form() -> Html<String> {
-    login_page(None)
+    login_page(None, "")
 }
 
-fn login_page(error: Option<&str>) -> Html<String> {
-    let err = error
-        .map(|e| format!("<div class=\"err\">{}</div>", esc(e)))
-        .unwrap_or_default();
-    let body = format!(
+/// `username` is what was typed before `error`, so only the password has to be
+/// typed again.
+fn login_page(error: Option<&str>, username: &str) -> Html<String> {
+    let (name_focus, password_focus) = if username.is_empty() { (" autofocus", "") } else { ("", " autofocus") };
+    // The Windows app opens the same apps in Windows' own Remote Desktop.
+    let app = if crate::client::client_exe().is_some() {
+        format!("<a class=\"btn sec get\" href=\"/client/download\">{DOWNLOAD_ICON}Download Windows app</a>")
+    } else {
+        String::new()
+    };
+    let form = format!(
         "<h1>Sign in</h1>{}\
-         <form method=\"post\" action=\"/login\" class=\"card\">\
-         <label>Username</label><input name=\"username\" autofocus autocomplete=\"username\">\
-         <label>Password</label><input name=\"password\" type=\"password\" autocomplete=\"current-password\">\
-         <div style=\"margin-top:16px\"><button class=\"btn\">Continue</button></div></form>{}",
-        err,
-        // The Windows app opens the same apps in Windows' own Remote Desktop.
-        if crate::client::client_exe().is_some() {
-            "<p class=\"muted\"><a href=\"/client/download\">Download the Windows app</a></p>"
-        } else {
-            ""
-        }
+         <form method=\"post\" action=\"/login\">\
+         <label for=\"username\">Username</label>\
+         <input id=\"username\" name=\"username\" value=\"{}\" required autocomplete=\"username\" autocapitalize=\"none\" \
+         autocorrect=\"off\" spellcheck=\"false\"{name_focus}>\
+         <label for=\"password\">Password</label>\
+         <input id=\"password\" name=\"password\" type=\"password\" required autocomplete=\"current-password\"{password_focus}>\
+         <button class=\"btn\">Sign in</button></form>{app}",
+        error_box(error),
+        esc(username),
     );
-    page("Sign in", &body)
+    sign_in_page("Sign in", &form)
 }
 
 async fn login_submit(
@@ -361,27 +417,25 @@ async fn login_submit(
     Form(input): Form<LoginInput>,
 ) -> Result<Response, AppError> {
     let address = client_address(&headers);
+    let typed = input.username.trim();
     if state.limiter.blocked(&address) {
-        return Ok(login_page(Some("Too many failed sign-ins from your network. Try again in 15 minutes.")).into_response());
+        return Ok(login_page(Some("Too many failed sign-ins from your network. Try again in 15 minutes."), typed).into_response());
     }
-    let user = db::user_by_username(&state.pool, input.username.trim()).await?;
+    let user = db::user_by_username(&state.pool, typed).await?;
 
     let Some(user) = user else {
         // Same message whether or not the user exists.
         state.limiter.failed(&address);
-        let typed: String = input.username.trim().chars().take(64).collect();
-        activity::log(&state.pool, None, &typed, "signin_failed", "Unknown username", &address).await;
-        return Ok(login_page(Some("Invalid username or password.")).into_response());
+        let short: String = typed.chars().take(64).collect();
+        activity::log(&state.pool, None, &short, "signin_failed", "Unknown username", &address).await;
+        return Ok(login_page(Some("Invalid username or password."), typed).into_response());
     };
     let actor = Actor::new(&state.pool, &user, &address);
 
     if let Some(until) = user.locked_until {
         if until > db::now() {
             actor.log("signin_failed", "Account locked after too many attempts").await;
-            return Ok(login_page(Some(
-                "Account temporarily locked after too many attempts. Try again later.",
-            ))
-            .into_response());
+            return Ok(login_page(Some("Account temporarily locked after too many attempts. Try again later."), typed).into_response());
         }
     }
 
@@ -389,14 +443,14 @@ async fn login_submit(
         state.limiter.failed(&address);
         db::note_failed_login(&state.pool, &state.config, user.id).await?;
         actor.log("signin_failed", "Wrong password").await;
-        return Ok(login_page(Some("Invalid username or password.")).into_response());
+        return Ok(login_page(Some("Invalid username or password."), typed).into_response());
     }
 
     db::reset_failed_login(&state.pool, user.id).await?;
 
     if let Err(why) = allowed(&user, &headers) {
         actor.log("signin_denied", &why).await;
-        return Ok(login_page(Some(&why)).into_response());
+        return Ok(login_page(Some(&why), typed).into_response());
     }
 
     if user.totp_enabled() {
@@ -435,18 +489,14 @@ async fn totp_form(
 }
 
 fn totp_page(error: Option<&str>) -> Html<String> {
-    let err = error
-        .map(|e| format!("<div class=\"err\">{}</div>", esc(e)))
-        .unwrap_or_default();
-    let body = format!(
-        "<h1>Two-step verification</h1>\
-         <p class=\"muted\">Enter the 6-digit code from your authenticator app.</p>{}\
-         <form method=\"post\" action=\"/login/totp\" class=\"card\">\
-         <label>Code</label><input name=\"code\" inputmode=\"numeric\" autocomplete=\"one-time-code\" autofocus>\
-         <div style=\"margin-top:16px\"><button class=\"btn\">Verify</button></div></form>",
-        err
+    let form = format!(
+        "<h1>Two-step code</h1><p class=\"muted\">Enter the 6 digits from your authenticator app.</p>{}\
+         <form method=\"post\" action=\"/login/totp\">\
+         <input class=\"code\" name=\"code\" aria-label=\"Two-step code\" required inputmode=\"numeric\" autocomplete=\"one-time-code\" autofocus>\
+         <button class=\"btn\">Verify</button></form>",
+        error_box(error)
     );
-    page("Two-step verification", &body)
+    sign_in_page("Two-step code", &form)
 }
 
 async fn totp_submit(

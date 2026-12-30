@@ -792,7 +792,7 @@ overwritten; a second `report.pdf` becomes `report (1).pdf`.
 
 **Access Portal Client** is a small Windows program (one file, no installer) for
 users who want Windows' own Remote Desktop Connection (mstsc) instead of the
-browser. The sign-in page offers it as **Download the Windows app**; the
+browser. The sign-in page offers it as **Download Windows app**; the
 Access Portal app ships it (`AccessPortalClient.exe` next to the app) and the
 portal serves it at `/client/download`.
 
