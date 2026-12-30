@@ -63,10 +63,7 @@ fn save_settings(settings: &Settings) {
 #[tauri::command]
 fn start() -> Value {
     let settings = load_settings();
-    #[cfg(windows)]
-    let downloaded_from = win::downloaded_from;
-    #[cfg(not(windows))]
-    let downloaded_from = || None::<String>;
+    let downloaded_from = || portal::address_in_name(std::env::current_exe().ok()?.file_name()?.to_str()?);
     let address = Some(settings.address.clone()).filter(|a| !a.is_empty()).or_else(downloaded_from).unwrap_or_default();
     json!({ "address": address, "username": settings.username })
 }

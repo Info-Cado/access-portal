@@ -41,7 +41,7 @@ use crate::activity::Actor;
 use crate::error::AppError;
 use crate::models::User;
 use crate::web::{
-    account_is_ready, allowed, allowed_app, client_address, full_desktop, program_can_start, watch_sign_in, DESKTOP_KEY,
+    behind_https, account_is_ready, allowed, allowed_app, client_address, full_desktop, program_can_start, watch_sign_in, DESKTOP_KEY,
 };
 use crate::{auth, db, host, presence, AppState};
 
@@ -191,7 +191,7 @@ async fn apps(State(state): State<AppState>, headers: HeaderMap, client: ClientU
 }
 
 /// What Remote Desktop needs to open app `key`: the Windows account and
-/// password, and the fingerprint of the host's certificate (SHA-256, hex).
+/// password, and the fingerprints of the host's certificate (hex).
 async fn open(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -225,17 +225,25 @@ async fn open(
         "name": app.name,
         "username": user.win_username,
         "password": password,
-        "cert": hex::encode(cert),
+        "cert": hex::encode(cert.sha256),
+        "cert_sha1": hex::encode(cert.sha1),
     }))
     .into_response())
 }
 
-/// The SHA-256 fingerprint of the certificate the Remote Desktop host at
-/// `host:port` presents, which is what Remote Desktop stores when told to trust
-/// a host ("Don't ask me again"). Asks the host for TLS the way Remote Desktop
+/// The fingerprints of a certificate. Remote Desktop stores one of them when told
+/// to trust a host ("Don't ask me again"): SHA-256 since Microsoft's update of
+/// July 2023, SHA-1 before it.
+struct Fingerprints {
+    sha256: [u8; 32],
+    sha1: [u8; 20],
+}
+
+/// The fingerprints of the certificate the Remote Desktop host at `host:port`
+/// presents. Asks the host for TLS the way Remote Desktop
 /// does (an X.224 connection request offering TLS and network-level sign-in),
 /// then reads the certificate from the TLS handshake.
-async fn host_certificate(host: &str, port: u16) -> anyhow::Result<[u8; 32]> {
+async fn host_certificate(host: &str, port: u16) -> anyhow::Result<Fingerprints> {
     use sha2::Digest as _;
     let work = async {
         let mut tcp = TcpStream::connect((host, port)).await?;
@@ -261,7 +269,7 @@ async fn host_certificate(host: &str, port: u16) -> anyhow::Result<[u8; 32]> {
             .peer_certificate()?
             .ok_or_else(|| anyhow::anyhow!("the host sent no certificate"))?
             .to_der()?;
-        Ok::<_, anyhow::Error>(sha2::Sha256::digest(&der).into())
+        Ok::<_, anyhow::Error>(Fingerprints { sha256: sha2::Sha256::digest(&der).into(), sha1: sha1::Sha1::digest(&der).into() })
     };
     tokio::time::timeout(Duration::from_secs(10), work)
         .await
@@ -424,7 +432,29 @@ pub fn client_exe() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
-async fn download() -> Result<Response, AppError> {
+/// The name the app is downloaded under. It carries the portal's address, which
+/// the app reads back to fill in its sign-in form: Windows deletes the browser's
+/// own note of where a file came from as soon as the file is opened. `:` can't be
+/// in a file name, so a port follows `_`. Without HTTPS (which the app needs), or
+/// with an address that doesn't fit, the name is plain.
+fn download_name(headers: &HeaderMap) -> String {
+    let host = ["x-forwarded-host", header::HOST.as_str()]
+        .iter()
+        .find_map(|name| headers.get(*name).and_then(|v| v.to_str().ok()).filter(|h| !h.is_empty()))
+        .unwrap_or("");
+    let (name, port) = host.split_once(':').map_or((host, None), |(n, p)| (n, Some(p)));
+    let fits = behind_https(headers)
+        && (1..=200).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && port.is_none_or(|p| p.parse::<u16>().is_ok());
+    match port {
+        _ if !fits => "Access Portal.exe".into(),
+        Some(port) => format!("Access Portal ({name}_{port}).exe"),
+        None => format!("Access Portal ({name}).exe"),
+    }
+}
+
+async fn download(headers: HeaderMap) -> Result<Response, AppError> {
     let Some(path) = client_exe() else {
         return Ok((StatusCode::NOT_FOUND, "The Windows app is not available on this portal.").into_response());
     };
@@ -433,9 +463,31 @@ async fn download() -> Result<Response, AppError> {
     let response = Response::builder()
         .header(header::CONTENT_TYPE, "application/vnd.microsoft.portable-executable")
         .header(header::CONTENT_LENGTH, len)
-        .header(header::CONTENT_DISPOSITION, "attachment; filename=\"Access Portal Client.exe\"")
+        .header(header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}\"", download_name(&headers)))
         .header("X-Content-Type-Options", "nosniff")
         .body(Body::from_stream(tokio_util::io::ReaderStream::new(file)))
         .map_err(|e| anyhow::anyhow!("building download response: {e}"))?;
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_download_is_named_after_the_portal() {
+        let name = |pairs: &[(&'static str, &str)]| {
+            download_name(&pairs.iter().map(|(k, v)| (header::HeaderName::from_static(k), v.parse().unwrap())).collect())
+        };
+        let https = ("x-forwarded-proto", "https");
+        assert_eq!(name(&[("host", "portal.example.com"), https]), "Access Portal (portal.example.com).exe");
+        assert_eq!(name(&[("host", "192.168.1.5:8443"), https]), "Access Portal (192.168.1.5_8443).exe");
+        assert_eq!(name(&[("host", "127.0.0.1:8088"), ("x-forwarded-host", "p.example.com"), https]), "Access Portal (p.example.com).exe");
+        // The app only speaks HTTPS, so an HTTP address would not help it.
+        assert_eq!(name(&[("host", "127.0.0.1:8088")]), "Access Portal.exe");
+        // Nothing from the request can end the name early or leave the folder.
+        for host in ["", "[::1]:8443", "a\"b.com", "a/../b", "a b", "p.example.com:99999", "p.example.com:80:80"] {
+            assert_eq!(name(&[("host", host), https]), "Access Portal.exe", "{host}");
+        }
+    }
 }

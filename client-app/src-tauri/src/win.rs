@@ -3,7 +3,7 @@
 //!
 //! - the Windows password, in Windows' credential store as `TERMSRV/<address>`
 //!   (a "domain password": Windows uses it to sign in but never shows it);
-//! - the host certificate's fingerprint (`CertHash`, SHA-256) under
+//! - the host certificate's fingerprint (`CertHash`) under
 //!   `HKCU\Software\Microsoft\Terminal Server Client\Servers\<address>`, which
 //!   is what Remote Desktop stores when told "Don't ask me again" about a host.
 //!
@@ -17,9 +17,10 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows_sys::Win32::Security::Credentials::{
     CredDeleteW, CredEnumerateW, CredFree, CredWriteW, CREDENTIALW, CRED_PERSIST_SESSION, CRED_TYPE_DOMAIN_PASSWORD,
 };
+use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE, REG_BINARY, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST};
 
@@ -83,9 +84,69 @@ pub fn delete_credential(address: &str) {
     unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0) };
 }
 
-/// Make Remote Desktop trust the host certificate with this SHA-256
-/// fingerprint for `address`.
-pub fn trust_certificate(address: &str, fingerprint: &[u8; 32]) -> Result<(), String> {
+pub fn system32() -> std::path::PathBuf {
+    std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| r"C:\Windows".into()).join("System32")
+}
+
+/// The version (build, revision) of this PC's Remote Desktop.
+fn remote_desktop_version() -> Option<(u32, u32)> {
+    let file = wide(system32().join("mstscax.dll").to_str()?);
+    let root = wide("\\");
+    // SAFETY: NUL-terminated strings; `data` is as large as Windows asked for and
+    // outlives `info`, which points into it.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(file.as_ptr(), std::ptr::null_mut());
+        let mut data = vec![0u64; (size as usize).div_ceil(8)];
+        if size == 0 || GetFileVersionInfoW(file.as_ptr(), 0, size, data.as_mut_ptr().cast()) == 0 {
+            return None;
+        }
+        let mut info: *mut VS_FIXEDFILEINFO = std::ptr::null_mut();
+        let mut len = 0u32;
+        if VerQueryValueW(data.as_ptr().cast(), root.as_ptr(), (&raw mut info).cast(), &mut len) == 0 || info.is_null() {
+            return None;
+        }
+        let version = (*info).dwFileVersionLS;
+        Some((version >> 16, version & 0xffff))
+    }
+}
+
+/// Whether Remote Desktop of this version stores SHA-256 fingerprints. It does
+/// since Microsoft's update of 11 July 2023, on every Windows that still got it;
+/// before that it stored SHA-1. With the other kind, it asks the user whether to
+/// trust the host. (Read from the `mstscax.dll` of each Windows version.)
+fn stores_sha256((build, revision): (u32, u32)) -> bool {
+    match build {
+        10240 => revision >= 20000,
+        14393 => revision >= 6000,
+        17763 => revision >= 4644,
+        19041 => revision >= 3208,
+        20348 => revision >= 1800,
+        22000 => revision >= 2125,
+        22621 => revision >= 1992,
+        _ => build > 22621,
+    }
+}
+
+/// Whether the host with this certificate is this PC itself.
+pub fn is_this_pc(sha1: &[u8]) -> bool {
+    let name: String = sha1.iter().map(|b| format!("{b:02X}")).collect();
+    let path = wide(&format!(r"SOFTWARE\Microsoft\SystemCertificates\Remote Desktop\Certificates\{name}"));
+    let mut key: HKEY = std::ptr::null_mut();
+    // SAFETY: valid string and out-pointer.
+    let found = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut key) } == ERROR_SUCCESS;
+    if found {
+        unsafe { RegCloseKey(key) };
+    }
+    found
+}
+
+/// Make Remote Desktop trust the host certificate with these fingerprints for
+/// `address`. (A portal older than 0.2.24 doesn't send the SHA-1 one.)
+pub fn trust_certificate(address: &str, sha256: &[u8], sha1: Option<&[u8]>) -> Result<(), String> {
+    let fingerprint = match sha1 {
+        Some(sha1) if !remote_desktop_version().is_none_or(stores_sha256) => sha1,
+        _ => sha256,
+    };
     let path = wide(&format!(r"{CLIENT_KEY}\Servers\{address}"));
     let mut key: HKEY = std::ptr::null_mut();
     // SAFETY: valid strings and out-pointer.
@@ -106,8 +167,8 @@ pub fn trust_certificate(address: &str, fingerprint: &[u8; 32]) -> Result<(), St
         return Err(format!("Windows did not save the host's certificate ({status})."));
     }
     let name = wide("CertHash");
-    // SAFETY: `key` is open; the data is 32 bytes.
-    let status = unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_BINARY, fingerprint.as_ptr(), 32) };
+    // SAFETY: `key` is open; the length is the data's.
+    let status = unsafe { RegSetValueExW(key, name.as_ptr(), 0, REG_BINARY, fingerprint.as_ptr(), fingerprint.len() as u32) };
     unsafe { RegCloseKey(key) };
     if status != ERROR_SUCCESS {
         return Err(format!("Windows did not save the host's certificate ({status})."));
@@ -225,18 +286,17 @@ pub fn message(text: &str) {
     unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND) };
 }
 
-/// The portal this program file was downloaded from, if the browser noted it
-/// (Edge and Chrome record the download's address next to the file, in its
-/// `Zone.Identifier` stream).
-pub fn downloaded_from() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let text = std::fs::read_to_string(format!("{}:Zone.Identifier", exe.display())).ok()?;
-    let url = text
-        .lines()
-        .find_map(|l| l.strip_prefix("HostUrl="))
-        .filter(|u| u.contains("/client/download"))
-        .or_else(|| text.lines().find_map(|l| l.strip_prefix("ReferrerUrl=")))?;
-    let rest = url.trim().strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    (!authority.is_empty()).then(|| authority.to_string())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_kinds() {
+        for short in [(14393, 0), (17763, 4492), (18362, 2274), (19041, 153), (19041, 3155), (22000, 1574), (22621, 1848), (9600, 21000)] {
+            assert!(!stores_sha256(short), "{short:?}");
+        }
+        for long in [(14393, 9782), (17763, 4644), (19041, 3208), (19041, 7844), (22000, 2538), (22621, 1992), (26100, 1), (28000, 3086)] {
+            assert!(stores_sha256(long), "{long:?}");
+        }
+    }
 }

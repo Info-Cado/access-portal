@@ -796,9 +796,13 @@ browser. The sign-in page offers it as **Download Windows app**; the
 Access Portal app ships it (`AccessPortalClient.exe` next to the app) and the
 portal serves it at `/client/download`.
 
-The user enters the portal's address (filled in when the file came from the
-portal's own download link), username, password and two-step code, then clicks
+The user enters the portal's address (filled in from the downloaded file's name,
+`Access Portal (portal.example.com).exe`), username, password and two-step code, then clicks
 an app. Remote Desktop opens on it with no password prompt and no warnings.
+
+It needs Windows 10 or 11 with the WebView2 runtime (part of Windows 11). On the
+app's own host PC it asks to use the browser: Windows would take over the session
+Remote Desktop was started from.
 
 How it works:
 
@@ -807,13 +811,14 @@ How it works:
    user's apps (`/client/apps`). Its token is a normal portal sign-in, sent as
    `Authorization: Bearer`, never a cookie.
 2. For the chosen app, `/client/open/<app>` returns the user's Windows account
-   and password and the SHA-256 fingerprint of the host's Remote Desktop
+   and password and the fingerprints of the host's Remote Desktop
    certificate (the portal reads it from a TLS handshake with the host).
 3. The app listens on a private address of the user's PC (`127.77.x.y`, a free
    port). It saves the Windows password for that address in Windows' credential
    store (a "domain password": Windows signs in with it but never shows it) and
    the fingerprint under `HKCU\Software\Microsoft\Terminal Server
-   Client\Servers\<address>` (what "Don't ask me again" stores), then starts
+   Client\Servers\<address>` (what "Don't ask me again" stores: SHA-256 since
+   Microsoft's update of 11 July 2023, SHA-1 before it), then starts
    `mstsc /v:<address>:<port>`. No `.rdp` file is used: Windows warns about
    every opened `.rdp` file that is not signed.
 4. Each connection Remote Desktop makes is carried over a WebSocket

@@ -126,7 +126,7 @@ pub(crate) fn allowed(user: &User, headers: &HeaderMap) -> Result<(), String> {
 }
 
 /// True when the browser reached the portal over HTTPS through a front end.
-fn behind_https(headers: &HeaderMap) -> bool {
+pub(crate) fn behind_https(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())

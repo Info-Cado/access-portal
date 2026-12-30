@@ -35,6 +35,9 @@ struct OpenInfo {
     password: String,
     /// SHA-256 of the host's certificate, hex.
     cert: String,
+    /// Its SHA-1 (portals before 0.2.24 don't send it).
+    #[serde(default)]
+    cert_sha1: String,
 }
 
 /// Why a connection was ended by the portal, shared by the connections of one
@@ -45,13 +48,8 @@ type Ended = Arc<Mutex<Option<String>>>;
 /// `done` is called when it has closed (with the portal's reason, if any).
 pub async fn open(portal: Portal, key: String, done: impl FnOnce(Option<String>) + Send + 'static) -> Result<(), String> {
     let info: OpenInfo = portal.post(&format!("/client/open/{key}"), None).await?;
-    let fingerprint: [u8; 32] = hex::decode(&info.cert)
-        .ok()
-        .and_then(|b| b.try_into().ok())
-        .ok_or("The portal sent a bad certificate fingerprint.")?;
-
     let (listener, address, port) = listen().await?;
-    if let Err(e) = prepare(&address, &info, &fingerprint) {
+    if let Err(e) = prepare(&address, &info) {
         forget(&address);
         return Err(e);
     }
@@ -112,13 +110,20 @@ async fn listen() -> Result<(TcpListener, String, u16), String> {
 }
 
 #[cfg(windows)]
-fn prepare(address: &str, info: &OpenInfo, fingerprint: &[u8; 32]) -> Result<(), String> {
+fn prepare(address: &str, info: &OpenInfo) -> Result<(), String> {
+    let decode = |text: &str, len: usize| hex::decode(text).ok().filter(|b| b.len() == len);
+    let sha256 = decode(&info.cert, 32).ok_or("The portal sent a bad certificate fingerprint.")?;
+    let sha1 = decode(&info.cert_sha1, 20);
+    // Windows would take over the session Remote Desktop was started from.
+    if sha1.as_deref().is_some_and(crate::win::is_this_pc) {
+        return Err("This app runs on this PC. Open it in the browser here.".into());
+    }
     crate::win::save_credential(address, &info.username, &info.password)?;
-    crate::win::trust_certificate(address, fingerprint)
+    crate::win::trust_certificate(address, &sha256, sha1.as_deref())
 }
 
 #[cfg(not(windows))]
-fn prepare(_: &str, _: &OpenInfo, _: &[u8; 32]) -> Result<(), String> {
+fn prepare(_: &str, _: &OpenInfo) -> Result<(), String> {
     Err("Remote Desktop needs Windows.".into())
 }
 

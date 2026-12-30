@@ -55,6 +55,17 @@ pub fn normalize(address: &str) -> Result<(String, String), String> {
     Ok((format!("https://{}", authority.to_lowercase()), host.to_lowercase()))
 }
 
+/// The portal's address in the name of the downloaded program, "Access Portal
+/// (portal.example.com).exe". A port follows `_`, and a browser adds " (1)" to a
+/// second download.
+pub fn address_in_name(file: &str) -> Option<String> {
+    let found = file.split_once('(')?.1.rsplit('(').filter_map(|part| part.split_once(')').map(|(inside, _)| inside));
+    found
+        .filter(|a| a.contains(|c: char| !c.is_ascii_digit()))
+        .find(|a| a.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .map(|a| a.replacen('_', ":", 1))
+}
+
 /// Addresses whose portal uses its own certificate: local network, Tailscale,
 /// this PC, and plain computer names.
 fn local_address(host: &str) -> bool {
@@ -230,6 +241,13 @@ mod tests {
         assert_eq!(normalize("https://p.example.com/login?x").unwrap().0, "https://p.example.com");
         assert_eq!(normalize("http://192.168.1.5:8443/").unwrap(), ("https://192.168.1.5:8443".into(), "192.168.1.5".into()));
         assert!(normalize("  ").is_err());
+        assert_eq!(address_in_name("Access Portal (p.example.com).exe").as_deref(), Some("p.example.com"));
+        assert_eq!(address_in_name("Access Portal (p.example.com) (2).exe").as_deref(), Some("p.example.com"));
+        assert_eq!(address_in_name("Access Portal (192.168.1.5_8443).exe").as_deref(), Some("192.168.1.5:8443"));
+        assert_eq!(address_in_name("Access Portal (office-pc) - Copy.exe").as_deref(), Some("office-pc"));
+        for plain in ["Access Portal.exe", "Access Portal (1).exe", "Access Portal ().exe", "Access Portal (a b).exe", "a)b(c.exe"] {
+            assert_eq!(address_in_name(plain), None, "{plain}");
+        }
         assert!(local_address("192.168.1.5"));
         assert!(local_address("100.82.214.46"));
         assert!(local_address("office-pc"));
