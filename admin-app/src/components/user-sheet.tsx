@@ -234,7 +234,7 @@ function SessionRow({
         </div>
         <div className="text-xs text-muted-foreground">
           {s.device} · from {s.address === "local" ? "this computer" : s.address} ·{" "}
-          {s.link === "direct" ? "direct link" : "through the portal"}
+          {s.link === "direct" ? "direct link" : s.link === "rdp" ? "Remote Desktop app" : "through the portal"}
         </div>
       </div>
       <div className="flex flex-wrap gap-1.5">

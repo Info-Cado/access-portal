@@ -1,13 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Access Portal",
-  "version": "0.2.23",
+  "version": "0.2.24",
   "identifier": "com.accessportal.admin",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
-    "beforeDevCommand": "node scripts/fetch-cloudflared.mjs && npm run ui:dev",
-    "beforeBuildCommand": "node scripts/fetch-cloudflared.mjs && npm run ui:build"
+    "beforeDevCommand": "node scripts/fetch-cloudflared.mjs && node scripts/build-client.mjs && npm run ui:dev",
+    "beforeBuildCommand": "node scripts/fetch-cloudflared.mjs && node scripts/build-client.mjs && npm run ui:build"
   },
   "app": {
     "withGlobalTauri": false,
@@ -42,7 +42,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "resources/AccessPortalClient.exe": "AccessPortalClient.exe"
+    }
   },
   "plugins": {
     "updater": {

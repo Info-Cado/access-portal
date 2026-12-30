@@ -1,0 +1,80 @@
+@import "@fontsource-variable/geist";
+
+:root {
+  --paper: #ffffff;
+  --mist: #eef1f5;
+  --line: #dfe3ea;
+  --ink: #1b2330;
+  --quiet: #667085;
+  --signal: #2453d6;
+  --signal-ink: #ffffff;
+  --error: #c4321f;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #14181f;
+    --mist: #1d232c;
+    --line: #2a313c;
+    --ink: #e8ecf3;
+    --quiet: #98a2b3;
+    --signal: #4b74f0;
+    --error: #ff7a66;
+    color-scheme: dark;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  font-family: "Geist Variable", "Segoe UI", system-ui, sans-serif;
+  font-size: 15px;
+  line-height: 1.45;
+  background: var(--paper);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+#root { min-height: 100%; display: flex; flex-direction: column; padding: 28px 24px 24px; }
+
+h1 { font-size: 26px; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 28px; }
+
+form { display: flex; flex-direction: column; gap: 14px; }
+label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 500; color: var(--quiet); }
+input {
+  font: inherit; font-size: 15px; color: var(--ink);
+  background: var(--paper); border: 1px solid var(--line); border-radius: 8px;
+  height: 42px; padding: 0 12px; user-select: text;
+}
+input:focus { outline: 2px solid var(--signal); outline-offset: -1px; border-color: transparent; }
+button.primary {
+  font: inherit; font-weight: 600; height: 44px; margin-top: 8px;
+  border: 0; border-radius: 8px; background: var(--signal); color: var(--signal-ink); cursor: pointer;
+}
+button.primary:disabled { opacity: .6; cursor: default; }
+button:focus-visible, .app:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+.error { color: var(--error); font-size: 14px; margin: 4px 0 0; min-height: 20px; }
+
+.top { display: flex; align-items: baseline; justify-content: space-between; margin-bottom: 20px; }
+.top h1 { margin: 0; }
+.link { font: inherit; font-size: 14px; color: var(--quiet); background: none; border: 0; padding: 4px 0; cursor: pointer; }
+.link:hover { color: var(--ink); }
+.who { color: var(--quiet); font-size: 14px; margin: -14px 0 18px; }
+
+.apps { display: flex; flex-direction: column; gap: 8px; }
+.app {
+  display: flex; align-items: center; gap: 14px; width: 100%;
+  min-height: 64px; padding: 10px 14px; text-align: left;
+  font: inherit; color: var(--ink); background: var(--mist);
+  border: 1px solid transparent; border-radius: 12px; cursor: pointer;
+}
+.app:hover { border-color: var(--line); }
+.app:disabled { cursor: default; }
+.mark {
+  flex: none; width: 44px; height: 44px; border-radius: 10px;
+  display: grid; place-items: center;
+  font-size: 19px; font-weight: 650; color: #fff;
+}
+.name { flex: 1; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
+.state { font-size: 13px; color: var(--quiet); }
+.empty { color: var(--quiet); }

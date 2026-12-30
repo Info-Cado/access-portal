@@ -273,6 +273,10 @@ pub fn run() {
             if let Some(base) = tunnel::service_base() {
                 std::env::set_var("ACCESS_PORTAL_SERVICE_URL", base);
             }
+            // The Windows app for Remote Desktop, offered on the sign-in page.
+            if let Ok(dir) = app.path().resource_dir() {
+                std::env::set_var("CLIENT_EXE", dir.join("AccessPortalClient.exe"));
+            }
 
             let server = match tauri::async_runtime::block_on(access_portal::start(&dir)) {
                 Ok(portal) => Server::Running(portal),

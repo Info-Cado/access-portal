@@ -5,3 +5,4 @@ src-tauri/gen
 src-tauri/binaries
 src-tauri/provision.env
 src-tauri/updater.key
+src-tauri/resources

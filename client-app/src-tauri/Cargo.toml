@@ -1,0 +1,48 @@
+[package]
+name = "access-portal-client"
+version = "0.1.0"
+edition = "2021"
+description = "Access Portal Client: opens the portal's apps in Windows' own Remote Desktop."
+
+# Not part of the portal crate's build: this app builds on its own.
+[workspace]
+
+[lib]
+name = "access_portal_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros", "process"] }
+futures-util = { version = "0.3", features = ["sink"] }
+# HTTPS and WebSocket share one TLS setup (rustls with ring), so a portal on
+# the local network with its own certificate can be pinned (see portal.rs).
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider", "http2"] }
+tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
+sha2 = "0.10"
+hex = "0.4"
+rand = "0.8"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

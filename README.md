@@ -31,6 +31,8 @@ Windows licensing (see the end of this file).
 - **Files** — each user has a transfer folder. Dropping files on the page (or
   using the Files panel) uploads into it; inside the session it is the drive
   `\\tsclient\P`; anything saved there can be downloaded from the Files panel.
+- **Windows Remote Desktop** — users who prefer Windows' own Remote Desktop
+  instead of the browser use the small Windows app (see below).
 
 ## How the pieces fit
 
@@ -786,6 +788,69 @@ the first character of longer names sent by the RDP library.
 Uploads are limited by `MAX_UPLOAD_MB` (default 2048). Existing files are never
 overwritten; a second `report.pdf` becomes `report (1).pdf`.
 
+## Windows Remote Desktop app (`client-app/`, `src/client.rs`)
+
+**Access Portal Client** is a small Windows program (one file, no installer) for
+users who want Windows' own Remote Desktop Connection (mstsc) instead of the
+browser. The sign-in page offers it as **Download Windows app**; the
+Access Portal app ships it (`AccessPortalClient.exe` next to the app) and the
+portal serves it at `/client/download`.
+
+The user enters the portal's address (filled in from the downloaded file's name,
+`Access Portal (portal.example.com).exe`), username, password and two-step code, then clicks
+an app. Remote Desktop opens on it with no password prompt and no warnings.
+
+It needs Windows 10 or 11 with the WebView2 runtime (part of Windows 11). On the
+app's own host PC it asks to use the browser: Windows would take over the session
+Remote Desktop was started from.
+
+How it works:
+
+1. The app signs in with the same checks as the sign-in page (`/client/login`:
+   lockout, sign-in limits, two-step code, blocks, access hours) and lists the
+   user's apps (`/client/apps`). Its token is a normal portal sign-in, sent as
+   `Authorization: Bearer`, never a cookie.
+2. For the chosen app, `/client/open/<app>` returns the user's Windows account
+   and password and the fingerprints of the host's Remote Desktop
+   certificate (the portal reads it from a TLS handshake with the host).
+3. The app listens on a private address of the user's PC (`127.77.x.y`, a free
+   port). It saves the Windows password for that address in Windows' credential
+   store (a "domain password": Windows signs in with it but never shows it) and
+   the fingerprint under `HKCU\Software\Microsoft\Terminal Server
+   Client\Servers\<address>` (what "Don't ask me again" stores: SHA-256 since
+   Microsoft's update of 11 July 2023, SHA-1 before it), then starts
+   `mstsc /v:<address>:<port>`. No `.rdp` file is used: Windows warns about
+   every opened `.rdp` file that is not signed.
+4. Each connection Remote Desktop makes is carried over a WebSocket
+   (`/client/tunnel/<app>`) to the portal, which passes the bytes unchanged to
+   the app's host. So Remote Desktop works over the public link, and port 3389
+   stays closed to the internet.
+5. When Remote Desktop closes, the saved password and fingerprint are removed
+   (and anything a crash left behind is removed at the next start).
+
+The portal checks every 30 seconds that the user is still signed in, not
+blocked and inside their access hours. When an administrator disconnects or
+signs out the user, or a check fails, the portal closes the link with code 4001
+and the reason; the app then closes Remote Desktop (so it does not reconnect)
+and shows the reason. These connections appear in the app's user details as
+"Remote Desktop app".
+
+A portal reached by a local-network or Tailscale address has a self-signed
+certificate. The Windows app trusts the one it sees on the first sign-in to
+that address and refuses a different one afterwards.
+
+What Remote Desktop redirects (clipboard, printers, drives) follows the user's
+own Remote Desktop settings. The Windows password does reach the user's PC: it
+is not shown, but a skilled user could read it from the credential store. From
+outside it is useless without the portal sign-in, as long as port 3389 is not
+open to the internet (see below); on the local network, block 3389 except from
+the portal host.
+
+Build it on Windows: `cd client-app && npm ci && npx tauri build --no-bundle`
+(`src-tauri/target/release/access-portal-client.exe`). The Access Portal
+app's build does this by itself (`admin-app/scripts/build-client.mjs`), also on
+Linux with `cargo-xwin`.
+
 ## Security notes (read before exposing it)
 
 - **Only expose HTTPS (443).** Put the portal behind a reverse proxy with TLS and
@@ -827,6 +892,7 @@ get around per-user Windows licensing.
 | `src/transport.rs` | link to the browser: WebRTC data channel, or WebSocket fallback |
 | `src/session.html` | the browser page for a session |
 | `src/web.rs` | router, auth extractors, pages, handlers, file transfer endpoints |
+| `src/client.rs` | the Windows app's sign-in, app list and Remote Desktop tunnel |
 | `src/api.rs` | admin API, called in-process by the app |
 | `src/host.rs` | Windows accounts: create/delete, Full desktop switch, sign-out; Windows sessions (list, sign out, view); host tuning |
 | `src/miracle_backup.rs` | who may use Miracle's backup folder |
@@ -845,4 +911,5 @@ get around per-user Windows licensing.
 | `scripts/release.ps1` | builds, signs and publishes an update |
 | `provision/` | the sign-up service (Cloudflare Worker) and its deploy script |
 | `admin-app/` | the Access Portal app (Tauri): `src-tauri/` starts the portal, tray icon; `src/` the window's page (React + shadcn/ui) |
+| `client-app/` | Access Portal Client (Tauri): opens the portal's apps in Windows' Remote Desktop |
 | `migrations/` | SQLite schema |

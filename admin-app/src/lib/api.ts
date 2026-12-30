@@ -12,7 +12,7 @@ export type LiveSession = {
   since: number
   address: string
   device: string
-  link: "direct" | "relayed"
+  link: "direct" | "relayed" | "rdp"
 }
 
 /** When and from where a user may sign in; empty means any time, anywhere. */
