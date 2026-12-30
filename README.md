@@ -499,8 +499,9 @@ with a Miracle app write backups but not open the finished ones
 
 Each user also has a **Full desktop** switch (`src/host.rs`). It changes the
 user's Windows account on this machine: off, Run, the command prompt,
-PowerShell, Task Manager, the registry editor, Control Panel and drive C: are
-blocked and the user can open only the apps assigned to them; on, exactly those
+PowerShell, Task Manager, the registry editor, Control Panel, drive C: and
+switching this computer off (Shut down, Restart, Sleep, and Lock, whose screen has
+them too) are blocked and the user can open only the apps assigned to them; on, exactly those
 settings are removed and the portal also offers them **Desktop** (this
 computer's normal Windows desktop, `DESKTOP_HOST`, default `127.0.0.1:3389`).
 After signing in, a user with only the desktop or only one app goes straight

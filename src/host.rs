@@ -4,9 +4,9 @@
 //! one of two modes:
 //!
 //! - **app** (restricted): Run, the command prompt, PowerShell, Task Manager,
-//!   the registry editor, Control Panel and drive C: are blocked by
-//!   per-account policies, and the portal offers the user only the apps
-//!   assigned to them, never a desktop;
+//!   the registry editor, Control Panel, drive C: and switching the computer
+//!   off are blocked by per-account policies, and the portal offers the user
+//!   only the apps assigned to them, never a desktop;
 //! - **full**: a normal Windows desktop, which the portal offers the user as
 //!   "Desktop" next to their apps.
 //!
@@ -912,6 +912,10 @@ mod imp {
     const SYSTEM: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
     const CMD_POLICY: &str = r"Software\Policies\Microsoft\Windows\System";
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+    /// Policies that keep the account from switching the computer off: they take
+    /// Shut down, Restart and Sleep off the Ctrl+Alt+Del screen, and Lock with
+    /// them (the lock screen has a power button of its own).
+    const NO_POWER: [(&str, &str); 2] = [(EXPLORER, "NoClose"), (SYSTEM, "DisableLockWorkstation")];
     const BLOCKED: [&str; 8] = ["cmd.exe", "powershell.exe", "pwsh.exe", "powershell_ise.exe", "regedit.exe", "mmc.exe", "taskmgr.exe", "wt.exe"];
 
     /// PowerShell's `-like` for patterns with `*` only: whole string, any case.
@@ -1158,6 +1162,10 @@ mod imp {
             Err(e) => out.problems.push(format!("{e:#}")),
         }
         if let Some(hive) = hive {
+            // Accounts restricted by a version before 0.2.25 don't have it yet.
+            if let Err(e) = keep_power_on(hive.root()) {
+                out.problems.push(format!("{e:#}"));
+            }
             remove_sign_in_commands(hive.root(), out);
         }
         disable_sign_in_tasks(name, sid, out);
@@ -1562,6 +1570,10 @@ mod imp {
         Ok(())
     }
 
+    fn keep_power_on(root: &Key) -> Result<()> {
+        NO_POWER.iter().try_for_each(|(key, value)| root.create_sub(key)?.set_dword(value, 1))
+    }
+
     fn restrict(root: &Key, program: Option<&Program>) -> Result<()> {
         root.create_sub(MARKER)?.set_dword("Restricted", 1)?;
         let k = root.create_sub(EXPLORER)?;
@@ -1583,6 +1595,7 @@ mod imp {
         }
         drop(k);
         root.create_sub(CMD_POLICY)?.set_dword("DisableCMD", 2)?;
+        keep_power_on(root)?;
 
         // With a program, the account's shell becomes the launcher (black screen,
         // just that program). An account that never had one gets no custom shell:
@@ -1635,7 +1648,7 @@ mod imp {
             (SYSTEM, &["DisableTaskMgr", "DisableRegistryTools"]),
             (CMD_POLICY, &["DisableCMD"]),
         ];
-        for (path, values) in remove {
+        for (path, values) in remove.into_iter().chain(NO_POWER.iter().map(|(key, value)| (*key, std::slice::from_ref(value)))) {
             if let Some(k) = root.open_sub(path, true)? {
                 for v in values {
                     k.delete_value(v)?;
@@ -1727,8 +1740,12 @@ mod imp {
             restrict(root, Some(&program("notepad.exe"))).unwrap();
             assert!(account.get(MARKER, "Program").unwrap().ends_with("notepad.exe"));
 
+            let power = || NO_POWER.map(|(key, value)| root.open_sub(key, false).unwrap().and_then(|k| k.get_dword(value)));
+            assert_eq!(power(), [Some(1); 2]);
+
             remove_shell(root).unwrap();
             unrestrict(root).unwrap();
+            assert_eq!(power(), [None; 2]);
             assert_eq!(account.get(WINLOGON, "Shell"), None);
             assert_eq!(account.get(MARKER, "Program"), None);
             assert!(!account.restricted());
