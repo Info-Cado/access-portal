@@ -44,6 +44,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "sqlx",
  "tokio",
@@ -59,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "access-portal-admin"
-version = "0.2.23"
+version = "0.2.24"
 dependencies = [
  "access-portal",
  "anyhow",
