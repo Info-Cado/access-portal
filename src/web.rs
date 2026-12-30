@@ -612,7 +612,7 @@ async fn rdp_socket(
 /// Whether the user's Windows account may be signed in (`None`: not), and then
 /// whether it is restricted: what it could have left behind to get out of that
 /// is taken away first.
-async fn account_is_ready(state: &AppState, user: &User, headers: &HeaderMap) -> Option<bool> {
+pub(crate) async fn account_is_ready(state: &AppState, user: &User, headers: &HeaderMap) -> Option<bool> {
     let address = client_address(headers);
     crate::activity::prepare_sign_in(&state.pool, Some(user.id), &user.username, &user.win_username, &address).await
 }
@@ -622,7 +622,7 @@ async fn account_is_ready(state: &AppState, user: &User, headers: &HeaderMap) ->
 /// session made for this connection can be ended. `hold` keeps everything else
 /// away from the account's settings file until Windows has loaded it; `over`
 /// is closed when the connection ends.
-async fn watch_sign_in(
+pub(crate) async fn watch_sign_in(
     sign_in: host::SignIn,
     hold: tokio::sync::OwnedMutexGuard<()>,
     restricted: bool,
@@ -675,7 +675,7 @@ async fn watch_sign_in(
 
 /// Whether the user's Windows account can open its program. A refusal is noted
 /// for the administrator.
-async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
+pub(crate) async fn program_can_start(state: &AppState, user: &User, headers: &HeaderMap) -> bool {
     let account = &user.win_username;
     // The same program the account is set up with.
     let program = matches!(crate::api::account_launch(state, account).await, Ok(Some(_)));

@@ -40,8 +40,10 @@ use tokio::net::TcpStream;
 use crate::activity::Actor;
 use crate::error::AppError;
 use crate::models::User;
-use crate::web::{allowed, allowed_app, client_address, full_desktop, DESKTOP_KEY};
-use crate::{auth, db, presence, AppState};
+use crate::web::{
+    account_is_ready, allowed, allowed_app, client_address, full_desktop, program_can_start, watch_sign_in, DESKTOP_KEY,
+};
+use crate::{auth, db, host, presence, AppState};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -287,6 +289,12 @@ async fn tunnel(
         Ok(app) => app,
         Err(status) => return Ok(fail(status, "You don't have access to this app.")),
     };
+    // As for a session in the browser: a restricted account is secured before
+    // Windows signs it in, and is not signed in when that can't be done.
+    let ready = if program_can_start(&state, &user, &headers).await { account_is_ready(&state, &user, &headers).await } else { None };
+    let Some(restricted) = ready else {
+        return Ok(fail(StatusCode::FORBIDDEN, "Your program can't be opened right now. Tell your administrator."));
+    };
     let port: u16 = app.port.parse().unwrap_or(3389);
     let tcp = match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect((app.hostname.as_str(), port))).await {
         Ok(Ok(tcp)) => tcp,
@@ -317,7 +325,14 @@ async fn tunnel(
         let actor = Actor::new(&state.pool, &user, &address);
         actor.log("session_start", &format!("Opened {} in Remote Desktop", app.name)).await;
         let started = db::now();
+        // Also as in the browser: a session Windows made without the account's
+        // restriction is signed out again. The host gets no bytes before this
+        // has noted the sessions that were there already.
+        let (sign_in, hold) = host::SignIn::begin(&user.win_username).await;
+        let (connected, over) = tokio::sync::oneshot::channel();
+        tokio::spawn(watch_sign_in(sign_in, hold, restricted, over, Some(actor.clone())));
         let why = relay(socket, tcp, &state, &listed, &client.token, &headers).await;
+        drop(connected);
         actor
             .log("session_end", &format!("Closed {} after {}: {why}", app.name, crate::activity::duration(db::now() - started)))
             .await;
