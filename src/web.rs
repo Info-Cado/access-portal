@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/files/upload", post(files_upload).layer(DefaultBodyLimit::disable()))
         .route("/files/dl/:name", get(files_download))
         .route("/files/printed/:id", post(print_done))
+        .merge(crate::client::router())
         .layer(axum::middleware::from_fn(refuse_cross_site))
         .with_state(state)
 }
@@ -70,7 +71,7 @@ impl LoginLimiter {
     }
 
     /// True when this address has failed too often recently.
-    fn blocked(&self, address: &str) -> bool {
+    pub(crate) fn blocked(&self, address: &str) -> bool {
         let mut map = self.failures.lock().unwrap();
         match map.get(address) {
             Some((_, since)) if since.elapsed() > ADDRESS_WINDOW => {
@@ -82,7 +83,7 @@ impl LoginLimiter {
         }
     }
 
-    fn failed(&self, address: &str) {
+    pub(crate) fn failed(&self, address: &str) {
         let mut map = self.failures.lock().unwrap();
         map.retain(|_, (_, since)| since.elapsed() <= ADDRESS_WINDOW);
         let entry = map.entry(address.to_string()).or_insert((0, std::time::Instant::now()));
@@ -94,7 +95,7 @@ impl LoginLimiter {
 /// portal (Cloudflare, then any other proxy). For browsers on the local network
 /// or Tailscale, which connect directly, `network.rs` replaces these headers
 /// with the connection's own address, so they can't be made up.
-fn client_address(headers: &HeaderMap) -> String {
+pub(crate) fn client_address(headers: &HeaderMap) -> String {
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok()).map(str::trim);
     header("cf-connecting-ip")
         .or_else(|| header("x-forwarded-for").and_then(|v| v.split(',').next()).map(str::trim))
@@ -114,7 +115,7 @@ fn client_country(headers: &HeaderMap) -> Option<String> {
 
 /// Whether `user` may use the portal now, from where this request came from.
 /// An administrator's block comes first, then the user's own access rules.
-fn allowed(user: &User, headers: &HeaderMap) -> Result<(), String> {
+pub(crate) fn allowed(user: &User, headers: &HeaderMap) -> Result<(), String> {
     if let Some(why) = user.block_reason() {
         return Err(why);
     }
@@ -276,7 +277,7 @@ pub const DESKTOP_KEY: &str = "desktop";
 /// Whether the user's Windows account has the full desktop switched on, so the
 /// portal offers them "Desktop". False when it can't be told (no account, or
 /// the portal is not running as an administrator).
-async fn full_desktop(user: &User) -> bool {
+pub(crate) async fn full_desktop(user: &User) -> bool {
     match crate::host::desktop_mode_cached(&user.win_username).await {
         Ok(mode) => mode == "full",
         Err(e) => {
@@ -289,7 +290,7 @@ async fn full_desktop(user: &User) -> bool {
 /// The app `key` names, if `user` may open it: "Desktop" (this computer, see
 /// `DESKTOP_HOST`) when the key is [`DESKTOP_KEY`] and their account has the
 /// full desktop, else an app assigned to them.
-async fn allowed_app(state: &AppState, user: &User, key: &str) -> Result<Result<crate::models::App, StatusCode>, AppError> {
+pub(crate) async fn allowed_app(state: &AppState, user: &User, key: &str) -> Result<Result<crate::models::App, StatusCode>, AppError> {
     if key == DESKTOP_KEY {
         if !full_desktop(user).await {
             return Ok(Err(StatusCode::FORBIDDEN));
@@ -341,8 +342,14 @@ fn login_page(error: Option<&str>) -> Html<String> {
          <form method=\"post\" action=\"/login\" class=\"card\">\
          <label>Username</label><input name=\"username\" autofocus autocomplete=\"username\">\
          <label>Password</label><input name=\"password\" type=\"password\" autocomplete=\"current-password\">\
-         <div style=\"margin-top:16px\"><button class=\"btn\">Continue</button></div></form>",
-        err
+         <div style=\"margin-top:16px\"><button class=\"btn\">Continue</button></div></form>{}",
+        err,
+        // The Windows app opens the same apps in Windows' own Remote Desktop.
+        if crate::client::client_exe().is_some() {
+            "<p class=\"muted\"><a href=\"/client/download\">Download the Windows app</a></p>"
+        } else {
+            ""
+        }
     );
     page("Sign in", &body)
 }

@@ -11,6 +11,7 @@ mod activity;
 mod api;
 mod auth;
 mod backup;
+mod client;
 mod clipimage;
 mod clock;
 mod config;
